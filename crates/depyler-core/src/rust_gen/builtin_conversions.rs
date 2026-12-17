@@ -178,7 +178,8 @@ fn convert_int_cast_index(
         _ => false,
     };
     if is_string_base {
-        return Ok(parse_quote! { #arg.parse::<i32>().unwrap_or_default() });
+        // Python's `int()` ignores surrounding whitespace; Rust's `parse` rejects it
+        return Ok(parse_quote! { #arg.trim().parse::<i32>().unwrap_or_default() });
     }
     Ok(parse_quote! { (#arg) as i32 })
 }
