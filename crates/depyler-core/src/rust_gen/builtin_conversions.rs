@@ -167,12 +167,18 @@ fn convert_int_cast_index(
     base: &HirExpr,
     arg: &syn::Expr,
 ) -> Result<syn::Expr> {
-    if let HirExpr::Var(base_name) = base {
-        let is_string_base =
-            ctx.var_types.get(base_name.as_str()).is_some_and(|t| matches!(t, Type::String));
-        if is_string_base {
-            return Ok(parse_quote! { #arg.parse::<i32>().unwrap_or_default() });
+    let is_string_base = match base {
+        HirExpr::Var(base_name) => ctx.var_types.get(base_name.as_str()).is_some_and(|t| {
+            matches!(t, Type::String) || matches!(t, Type::List(e) if **e == Type::String)
+        }),
+        // `sys.argv` is always a list of strings
+        HirExpr::Attribute { value, attr } => {
+            attr == "argv" && matches!(value.as_ref(), HirExpr::Var(m) if m == "sys")
         }
+        _ => false,
+    };
+    if is_string_base {
+        return Ok(parse_quote! { #arg.parse::<i32>().unwrap_or_default() });
     }
     Ok(parse_quote! { (#arg) as i32 })
 }
@@ -675,6 +681,39 @@ mod tests {
             "Expected parse for string-like var, got: {}",
             result_str
         );
+    }
+
+    fn index_cast(ctx: &CodeGenContext, base: HirExpr, arg: syn::Expr) -> String {
+        let hir_args =
+            vec![HirExpr::Index { base: Box::new(base), index: Box::new(HirExpr::Literal(Literal::Int(2))) }];
+        let result = convert_int_cast(ctx, &hir_args, &[arg], |_, _, _| false, |_| None).unwrap();
+        quote::quote!(#result).to_string()
+    }
+
+    #[test]
+    fn test_convert_int_cast_index_of_sys_argv_parses() {
+        let base = HirExpr::Attribute {
+            value: Box::new(HirExpr::Var("sys".to_string())),
+            attr: "argv".to_string(),
+        };
+        let out = index_cast(&CodeGenContext::default(), base, parse_quote! { argv_item });
+        assert!(out.contains("parse"), "int(sys.argv[i]) must parse text, got: {}", out);
+    }
+
+    #[test]
+    fn test_convert_int_cast_index_of_list_of_str_parses() {
+        let mut ctx = CodeGenContext::default();
+        ctx.var_types.insert("parts".to_string(), Type::List(Box::new(Type::String)));
+        let out = index_cast(&ctx, HirExpr::Var("parts".to_string()), parse_quote! { parts_item });
+        assert!(out.contains("parse"), "int(list_of_str[i]) must parse text, got: {}", out);
+    }
+
+    #[test]
+    fn test_convert_int_cast_index_of_list_of_int_casts() {
+        let mut ctx = CodeGenContext::default();
+        ctx.var_types.insert("nums".to_string(), Type::List(Box::new(Type::Int)));
+        let out = index_cast(&ctx, HirExpr::Var("nums".to_string()), parse_quote! { nums_item });
+        assert!(out.contains("as i32") && !out.contains("parse"), "got: {}", out);
     }
 
     #[test]
