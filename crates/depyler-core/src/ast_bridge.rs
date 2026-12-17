@@ -1721,6 +1721,39 @@ fn propagate_can_fail_through_calls(functions: &mut [HirFunction]) {
             }
         }
     }
+    propagate_error_types_through_calls(functions);
+}
+
+/// A caller inherits the error kinds of every failing function it calls, even when it can
+/// already fail for its own reasons. Otherwise its `Result` error type names only its own
+/// kinds and the `?` on a callee's different error cannot convert.
+fn propagate_error_types_through_calls(functions: &mut [HirFunction]) {
+    const MAX_ITERATIONS: usize = 100;
+    for _ in 0..MAX_ITERATIONS {
+        let callee_kinds: Vec<(String, Vec<String>)> = functions
+            .iter()
+            .filter(|f| f.properties.can_fail && !f.properties.error_types.is_empty())
+            .map(|f| (f.name.clone(), f.properties.error_types.clone()))
+            .collect();
+        let mut changed = false;
+        for func in functions.iter_mut() {
+            for (callee, kinds) in &callee_kinds {
+                let only_callee = std::collections::HashMap::from([(callee.clone(), true)]);
+                if !calls_failing_function(&func.body, &only_callee) {
+                    continue;
+                }
+                for kind in kinds {
+                    if !func.properties.error_types.contains(kind) {
+                        func.properties.error_types.push(kind.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Check if a statement sequence contains calls to functions that can fail
@@ -3798,6 +3831,49 @@ def calls_failing() -> int:
         let hir = parse_python_to_hir(source);
         // Both functions should be present
         assert!(hir.functions.len() >= 2);
+    }
+
+    #[test]
+    fn test_propagate_error_types_to_caller_that_already_fails() {
+        // `main` can fail on its own (list index) AND calls `read_text` (file error);
+        // it must report both kinds, or its Rust `Result` error type cannot cover the `?`.
+        let source = r#"
+def read_text(path: str) -> str:
+    with open(path, "r") as f:
+        return f.read()
+
+def main() -> int:
+    args = ["a"]
+    first = args[5]
+    text = read_text(first)
+    return 0
+"#;
+        let hir = parse_python_to_hir(source);
+        let read_text = hir.functions.iter().find(|f| f.name == "read_text").unwrap();
+        let main = hir.functions.iter().find(|f| f.name == "main").unwrap();
+        assert!(!read_text.properties.error_types.is_empty());
+        for kind in &read_text.properties.error_types {
+            assert!(
+                main.properties.error_types.contains(kind),
+                "main lost callee error kind {kind}: {:?}",
+                main.properties.error_types
+            );
+        }
+        assert!(main.properties.error_types.len() > 1, "{:?}", main.properties.error_types);
+    }
+
+    #[test]
+    fn test_propagate_error_types_no_duplicates() {
+        let source = r#"
+def a() -> int:
+    raise ValueError("x")
+
+def b() -> int:
+    return a() + a()
+"#;
+        let hir = parse_python_to_hir(source);
+        let b = hir.functions.iter().find(|f| f.name == "b").unwrap();
+        assert_eq!(b.properties.error_types, vec!["ValueError".to_string()]);
     }
 
     #[test]
