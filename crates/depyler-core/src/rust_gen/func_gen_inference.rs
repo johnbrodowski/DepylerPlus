@@ -261,7 +261,13 @@ impl RustCodeGen for HirFunction {
         let effective_ret = compute_effective_return_type(self, ctx);
         let can_fail = self.properties.can_fail;
         let error_type = determine_error_type(self);
-        let return_type = build_return_type_tokens(&effective_ret, can_fail, &error_type);
+        // Python's `main() -> int` returns an exit code, which the body already turns into
+        // `Ok(())` / `process::exit`; Rust's entry point cannot be declared to return `i32`
+        let signature_ret = match effective_ret {
+            Type::Int if self.name == "main" => Type::None,
+            _ => effective_ret.clone(),
+        };
+        let return_type = build_return_type_tokens(&signature_ret, can_fail, &error_type);
 
         // Argparser setup
         if ctx.argparser_tracker.has_parsers() {
@@ -351,5 +357,51 @@ impl RustCodeGen for HirFunction {
         };
 
         Ok(func_tokens)
+    }
+}
+
+#[cfg(test)]
+mod main_signature_tests {
+    use crate::DepylerPipeline;
+
+    fn signature(code: &str) -> String {
+        let out = DepylerPipeline::new().transpile(code).expect("transpile");
+        let flat: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+        let start = flat.find("pubfnmain(").expect("main emitted");
+        let end = start + flat[start..].find('{').expect("body");
+        flat[start..end].to_string()
+    }
+
+    #[test]
+    fn test_main_returning_int_is_not_declared_to_return_int() {
+        let sig = signature("def main() -> int:\n    print('hi')\n    return 0\n");
+        assert!(!sig.contains("i32"), "Rust main cannot return i32: {sig}");
+    }
+
+    #[test]
+    fn test_fallible_main_returning_int_declares_unit_result() {
+        let sig = signature(
+            "def main() -> int:\n    with open('f') as f:\n        print(f.read())\n    return 0\n",
+        );
+        assert!(sig.contains("->Result<(),"), "expected Result<(), _>: {sig}");
+    }
+
+    fn flat(code: &str) -> String {
+        let out = DepylerPipeline::new().transpile(code).expect("transpile");
+        out.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn test_main_returning_computed_int_keeps_exit_code() {
+        let out = flat("def run() -> int:\n    return 3\n\ndef main() -> int:\n    return run()\n");
+        assert!(out.contains("std::process::exit(run("), "{out}");
+    }
+
+    #[test]
+    fn test_general_error_caller_converts_tail_call_error() {
+        let out = flat(
+            "def a() -> int:\n    raise ValueError('a')\n\ndef f(p: str) -> int:\n    text = open(p).read()\n    return a()\n",
+        );
+        assert!(out.contains("Ok(a()?)"), "{out}");
     }
 }
