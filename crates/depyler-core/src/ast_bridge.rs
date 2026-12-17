@@ -1736,7 +1736,9 @@ fn propagate_error_types_through_calls(functions: &mut [HirFunction]) {
             .map(|f| (f.name.clone(), f.properties.error_types.clone()))
             .collect();
         let mut changed = false;
-        for func in functions.iter_mut() {
+        // A caller with no kinds of its own already returns Box<dyn Error>. Narrowing it
+        // would break its other `?` sites, whose kinds are not all recorded.
+        for func in functions.iter_mut().filter(|f| !f.properties.error_types.is_empty()) {
             for (callee, kinds) in &callee_kinds {
                 let only_callee = std::collections::HashMap::from([(callee.clone(), true)]);
                 if !calls_failing_function(&func.body, &only_callee) {
@@ -3868,12 +3870,31 @@ def main() -> int:
 def a() -> int:
     raise ValueError("x")
 
-def b() -> int:
+def b(n: int) -> int:
+    if n < 0:
+        raise ValueError("y")
     return a() + a()
 "#;
         let hir = parse_python_to_hir(source);
         let b = hir.functions.iter().find(|f| f.name == "b").unwrap();
         assert_eq!(b.properties.error_types, vec!["ValueError".to_string()]);
+    }
+
+    #[test]
+    fn test_propagate_error_types_leaves_pure_caller_general() {
+        // `open()` records no kind, so narrowing `f` to ValueError would break its `?`
+        let source = r#"
+def g() -> int:
+    raise ValueError("x")
+
+def f(p: str) -> int:
+    text = open(p).read()
+    return g()
+"#;
+        let hir = parse_python_to_hir(source);
+        let f = hir.functions.iter().find(|f| f.name == "f").unwrap();
+        assert!(f.properties.can_fail);
+        assert!(f.properties.error_types.is_empty(), "{:?}", f.properties.error_types);
     }
 
     #[test]

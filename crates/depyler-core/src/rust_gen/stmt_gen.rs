@@ -966,6 +966,19 @@ fn codegen_return_main_exit(
             return Ok(quote! { #expr_tokens });
         }
     }
+    // Any other value returned by `main() -> int` is still the process exit code
+    if matches!(ctx.current_return_type, Some(Type::Int)) && !matches!(e, HirExpr::Literal(_)) {
+        let needs_try = wrap_ok
+            && is_call_to_result_returning_fn(e, ctx)
+            && !expr_tokens.to_string().ends_with('?');
+        let code =
+            if needs_try { quote! { #expr_tokens? } } else { quote! { #expr_tokens } };
+        return Ok(if use_return_keyword {
+            quote! { std::process::exit(#code); }
+        } else {
+            quote! { std::process::exit(#code) }
+        });
+    }
     if let HirExpr::Literal(Literal::Int(exit_code)) = e {
         if *exit_code == 0 {
             if wrap_ok {
@@ -1043,10 +1056,20 @@ fn codegen_return_fallible(
     } else if ctx.is_main_function {
         codegen_return_main_exit(e, &et, use_return_keyword, true, ctx)
     } else if is_call_to_result_returning_fn(e, ctx) {
-        if use_return_keyword {
-            Ok(quote! { return #et; })
+        // A callee's concrete error converts into our `Box<dyn Error>` only through `?`
+        let result = if matches!(
+            ctx.current_error_type,
+            Some(crate::rust_gen::context::ErrorType::DynBox)
+        ) && !et.to_string().ends_with('?')
+        {
+            quote! { Ok(#et?) }
         } else {
-            Ok(quote! { #et })
+            et
+        };
+        if use_return_keyword {
+            Ok(quote! { return #result; })
+        } else {
+            Ok(result)
         }
     } else if use_return_keyword {
         Ok(quote! { return Ok(#et); })
