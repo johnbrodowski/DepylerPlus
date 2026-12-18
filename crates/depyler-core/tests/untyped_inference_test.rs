@@ -64,3 +64,67 @@ fn test_optional_tuple_return_is_inferred() {
     );
     assert!(out.contains("->Option<(String,f64)>"), "{out}");
 }
+
+const GRADES: &str = r#"
+def load(rows):
+    scores = {}
+    for row in rows.splitlines():
+        parts = row.split(",")
+        name = parts[0]
+        if name not in scores:
+            scores[name] = []
+        scores[name].append(int(parts[1]))
+    return scores
+
+def letter(average):
+    if average >= 90:
+        return "A"
+    return "F"
+
+def averages(scores):
+    result = []
+    for name, values in scores.items():
+        result.append((name, sum(values) / len(values)))
+    return result
+
+def run():
+    for name, average in averages(load("ann,91")):
+        print(f"{name}: {average:.1f} {letter(average)}")
+"#;
+
+#[test]
+fn test_lists_inside_a_dict_and_their_sum_are_typed() {
+    let out = flat(GRADES);
+    assert!(out.contains("HashMap<String,Vec<i32>>"), "{out}");
+    assert!(out.contains("Vec<(String,f64)>"), "{out}");
+}
+
+#[test]
+fn test_call_inside_fstring_types_the_parameter() {
+    let out = flat(GRADES);
+    assert!(out.contains("fnletter(average:f64)"), "{out}");
+}
+
+#[test]
+fn test_list_append_becomes_push() {
+    let out = flat(GRADES);
+    assert!(out.contains("result.push("), "{out}");
+    assert!(out.contains("scores.get_mut(&name)"), "{out}");
+    assert!(!out.contains(".append("), "{out}");
+}
+
+#[test]
+fn test_sorting_by_a_float_key_compares_partially() {
+    let out = flat(
+        "def top(pairs):\n    items = []\n    for name in pairs.split():\n        items.append((name, len(name) / 2))\n    items.sort(key=lambda kv: -kv[1])\n    return items\n",
+    );
+    assert!(out.contains("partial_cmp"), "{out}");
+}
+
+#[test]
+fn test_indexed_argument_is_borrowed_for_a_str_parameter() {
+    let out = flat(
+        "import sys\n\ndef size(text):\n    return len(text)\n\ndef run():\n    return size(sys.argv[1])\n",
+    );
+    assert!(out.contains("size(&std::env::args()"), "{out}");
+}

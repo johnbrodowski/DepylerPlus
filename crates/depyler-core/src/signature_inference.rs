@@ -6,7 +6,8 @@
 //! later use. A type is written only once it is fully known.
 
 use crate::hir::{
-    AssignTarget, BinOp, HirExpr, HirFunction, HirModule, HirStmt, Literal, Type, UnaryOp,
+    AssignTarget, BinOp, FStringPart, HirExpr, HirFunction, HirModule, HirStmt, Literal, Type,
+    UnaryOp,
 };
 use std::collections::HashMap;
 
@@ -312,6 +313,7 @@ impl Walk<'_> {
                 Type::List(Box::new(ty))
             }
             HirExpr::Tuple(items) => Type::Tuple(self.exprs(items)),
+            HirExpr::FString { parts } => self.fstring(parts),
             HirExpr::Dict(items) if items.is_empty() => {
                 Type::Dict(Box::new(Type::Unknown), Box::new(Type::Unknown))
             }
@@ -321,6 +323,27 @@ impl Walk<'_> {
                 merge(&a, &b)
             }
             _ => Type::Unknown,
+        }
+    }
+
+    /// Calls written inside an f-string still tell us about parameters
+    fn fstring(&mut self, parts: &[FStringPart]) -> Type {
+        for part in parts {
+            if let FStringPart::Expr(e) = part {
+                self.expr(e);
+            }
+        }
+        Type::String
+    }
+
+    /// `d[key].append(item)`: the dictionary holds lists of `item`
+    fn append_to_entry(&mut self, object: &HirExpr, item: Type) {
+        let HirExpr::Index { base, index } = object else { return };
+        let HirExpr::Var(name) = base.as_ref() else { return };
+        if matches!(self.env.get(name), Some(Type::Dict(..))) {
+            let key = self.expr(index);
+            let list = Type::List(Box::new(item));
+            self.bind(name, Type::Dict(Box::new(key), Box::new(list)));
         }
     }
 
@@ -338,6 +361,12 @@ impl Walk<'_> {
             "float" => Type::Float,
             "str" => Type::String,
             "sorted" | "list" | "reversed" => Type::List(Box::new(element_of(&first))),
+            "sum" => element_of(&first),
+            "min" | "max" if types.len() == 1 => element_of(&first),
+            "min" | "max" => types.iter().fold(Type::Unknown, |a, b| merge(&a, b)),
+            "abs" => first,
+            "round" if types.len() == 1 => Type::Int,
+            "round" => Type::Float,
             _ => Type::Unknown,
         }
     }
@@ -348,6 +377,10 @@ impl Walk<'_> {
         let first = types.first().cloned().unwrap_or(Type::Unknown);
         if let (HirExpr::Var(name), "append") = (object, method) {
             self.bind(name, Type::List(Box::new(first)));
+            return Type::Unknown;
+        }
+        if method == "append" {
+            self.append_to_entry(object, first);
             return Type::Unknown;
         }
         match (method, owner) {

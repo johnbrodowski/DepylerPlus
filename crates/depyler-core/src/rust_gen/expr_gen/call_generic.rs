@@ -892,6 +892,14 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 self.should_borrow_call_result(func, param_idx, inner_func)
             }
             HirExpr::Slice { .. } => false,
+            // `f(items[i])`: the element is an owned copy, so lend it to a `&` parameter
+            HirExpr::Index { .. } => self
+                .ctx
+                .emitted_ref_params
+                .get(func)
+                .and_then(|flags| flags.get(param_idx))
+                .copied()
+                .unwrap_or(false),
             _ => false,
         }
     }
