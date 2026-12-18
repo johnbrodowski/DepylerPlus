@@ -888,9 +888,27 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                     false
                 }
             }
-            HirExpr::Slice { .. } | HirExpr::Call { .. } => false,
+            HirExpr::Call { func: inner_func, .. } => {
+                self.should_borrow_call_result(func, param_idx, inner_func)
+            }
+            HirExpr::Slice { .. } => false,
             _ => false,
         }
+    }
+
+    /// Borrow an owned call result (`f(g(x))`) when `f` was emitted with a reference parameter
+    fn should_borrow_call_result(&self, func: &str, param_idx: usize, inner_func: &str) -> bool {
+        let flag = |map: &std::collections::HashMap<String, Vec<bool>>| {
+            map.get(func).and_then(|flags| flags.get(param_idx)).copied().unwrap_or(false)
+        };
+        let returns_owned = matches!(
+            self.ctx.function_return_types.get(inner_func),
+            Some(Type::String | Type::List(_) | Type::Dict(_, _) | Type::Set(_))
+        );
+        returns_owned
+            && flag(&self.ctx.emitted_ref_params)
+            && !flag(&self.ctx.function_param_optionals)
+            && !self.ctx.vararg_functions.contains(func)
     }
 
     /// CB-200 Batch 15: Apply borrow (&/&mut) to an argument expression

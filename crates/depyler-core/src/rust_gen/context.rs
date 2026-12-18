@@ -141,6 +141,10 @@ pub struct CodeGenContext<'a> {
     /// Maps function name -> Vec of booleans (true if param is borrowed, false if owned)
     /// Used to determine whether to add & when passing List/Dict/Set arguments
     pub function_param_borrows: HashMap<String, Vec<bool>>,
+
+    /// Which parameters of already generated functions were emitted as references
+    /// (`&str`, `&Vec<T>`, ...). Used to borrow owned call results passed as arguments.
+    pub emitted_ref_params: HashMap<String, Vec<bool>>,
     /// DEPYLER-0574: Track function parameters that need &mut (mutable borrow)
     /// Maps function name -> Vec of booleans (true if param is &mut, false if &)
     /// Used to determine whether to add &mut when passing arguments
@@ -735,6 +739,7 @@ pub mod test_helpers {
             property_methods: HashSet::new(),
             function_return_types: HashMap::new(),
             function_param_borrows: HashMap::new(),
+            emitted_ref_params: HashMap::new(),
             function_param_muts: HashMap::new(),
             function_param_defaults: HashMap::new(),
             class_field_defaults: HashMap::new(),

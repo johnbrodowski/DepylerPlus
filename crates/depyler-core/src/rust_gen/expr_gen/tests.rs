@@ -4980,3 +4980,32 @@ def remove_key(d: dict, key: str):
     assert!(rust.contains("fn remove_key"), "output: {}", rust);
     assert!(rust.contains("remove"), "Should contain remove: {}", rust);
 }
+
+#[test]
+fn test_owned_call_result_borrowed_for_ref_param() {
+    let code = r#"
+def make_text(path: str) -> str:
+    return path + "x"
+
+def tally_text(text: str) -> int:
+    return len(text)
+
+def run(path: str) -> int:
+    return tally_text(make_text(path))
+"#;
+    let rust: String = transpile(code).split_whitespace().collect();
+    assert!(rust.contains("tally_text(&make_text("), "output: {}", rust);
+}
+
+#[test]
+fn test_not_string_method_uses_is_empty() {
+    let code = r#"
+def blank(line: str) -> bool:
+    if not line.strip():
+        return True
+    return False
+"#;
+    let rust: String = transpile(code).split_whitespace().collect();
+    assert!(!rust.contains("if!line"), "output: {}", rust);
+    assert!(rust.contains(".is_empty()"), "output: {}", rust);
+}
