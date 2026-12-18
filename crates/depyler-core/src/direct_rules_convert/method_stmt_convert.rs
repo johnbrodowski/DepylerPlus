@@ -355,7 +355,7 @@ fn convert_method_for(
     let mut loop_param_types = param_types.clone();
     invalidate_target_names(target, &mut loop_param_types);
     invalidate_bound_names_in_stmts(body, &mut loop_param_types);
-    let elem_type = infer_loop_element_type(iter, class_field_types);
+    let elem_type = infer_loop_element_type(iter, param_types, class_field_types);
 
     if let Some(elem_type) = elem_type {
         populate_loop_param_types(target, &elem_type, &mut loop_param_types);
@@ -408,9 +408,21 @@ fn convert_for_target_pattern(target: &AssignTarget) -> Result<syn::Pat> {
 
 fn infer_loop_element_type(
     iter: &HirExpr,
+    param_types: &std::collections::HashMap<String, Type>,
     class_field_types: &std::collections::HashMap<String, Type>,
 ) -> Option<Type> {
     match iter {
+        HirExpr::Var(name) => param_types.get(name).and_then(|t| match t {
+            Type::List(elem_t) | Type::Set(elem_t) | Type::Dict(elem_t, _) => {
+                Some(*elem_t.clone())
+            }
+            _ => None,
+        }),
+        HirExpr::Call { func, args, .. }
+            if matches!(func.as_str(), "sorted" | "reversed" | "list") =>
+        {
+            infer_loop_element_type(args.first()?, param_types, class_field_types)
+        }
         HirExpr::Attribute { value, attr, .. } => {
             if matches!(value.as_ref(), HirExpr::Var(name) if name == "self") {
                 class_field_types.get(attr).and_then(|t| match t {

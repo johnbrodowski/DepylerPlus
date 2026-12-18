@@ -457,7 +457,7 @@ fn test_gh286_unproven_or_disallowed_values_are_refused() {
         ("optional", func("v: Optional[float]", "{v:.2f}")),
         ("list", func("v: List[int]", "{v:>5}")),
         ("path", func("v: Path", "{v:>20}")),
-        ("subscript", func("v: List[int]", "{v[0]:.2f}")),
+        ("subscript of unproven element", func("v: List[List[int]]", "{v[0]:.2f}")),
         ("method call", func("v: str", "{v.upper():>5}")),
         ("float without type", func("v: float", "{v:>8}")),
         ("float as hex", func("v: float", "{v:x}")),
@@ -488,6 +488,7 @@ fn test_gh286_unproven_or_disallowed_values_are_refused() {
         ("str width", func("v: str", "{v:>8}")),
         ("float fixed", func("v: float", "{v:.2f}")),
         ("class int field", method("n: int", "{n:>5}")),
+        ("subscript", func("v: List[int]", "{v[0]:.2f}")),
     ] {
         if let Err(e) = try_transpile(&py) {
             panic!("{label} must transpile: {e}");

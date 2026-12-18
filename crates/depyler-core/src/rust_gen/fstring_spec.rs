@@ -30,6 +30,7 @@ pub(crate) fn apply_format_spec(
         bail!("Unsupported f-string format spec '{spec}': the value is not provably str, int or float");
     };
     let (placeholder, adapter) = translate_for_kind_with_adapter(spec, kind)?;
+    let arg = if matches!(value, HirExpr::Index { .. }) { without_into(arg) } else { arg };
     let arg = match adapter {
         SpecAdapter::SignedRadix(RadixKind::LowerHex) => {
             signed_radix(arg, parse_quote!(LowerHex), "{:x}", "0x")
@@ -51,6 +52,16 @@ pub(crate) fn apply_format_spec(
         SpecAdapter::Direct => arg,
     };
     Ok((placeholder, arg))
+}
+
+/// A trailing `.into()` has no target type inside `format!`, so inference would fail.
+fn without_into(arg: syn::Expr) -> syn::Expr {
+    match arg {
+        syn::Expr::MethodCall(call) if call.method == "into" && call.args.is_empty() => {
+            *call.receiver
+        }
+        other => other,
+    }
 }
 
 /// Update `local_types` after executing `stmt`.
@@ -186,6 +197,7 @@ fn proven_kind(value: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueK
         HirExpr::Literal(Literal::Int(_)) => Some(SpecValueKind::Int),
         HirExpr::Literal(Literal::Float(_)) => Some(SpecValueKind::Float),
         HirExpr::Var(_) | HirExpr::Attribute { .. } => kind_of_type(&declared(value)?),
+        HirExpr::Index { base, .. } => index_kind(base, declared),
         HirExpr::Call { func, args, .. } => call_kind(func, args, value, declared),
         HirExpr::Unary { op: UnaryOp::Neg | UnaryOp::Pos, operand } => {
             proven_kind(operand, declared).filter(|k| *k != SpecValueKind::Str)
@@ -193,6 +205,18 @@ fn proven_kind(value: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueK
         HirExpr::Binary { op, left, right } => {
             binary_kind(*op, proven_kind(left, declared)?, proven_kind(right, declared)?)
         }
+        _ => None,
+    }
+}
+
+/// Kind of `base[..]` when `base` is a name or attribute with a declared container type.
+fn index_kind(base: &HirExpr, declared: DeclaredType<'_>) -> Option<SpecValueKind> {
+    if !matches!(base, HirExpr::Var(_) | HirExpr::Attribute { .. }) {
+        return None;
+    }
+    match declared(base)? {
+        Type::Dict(_, item) | Type::List(item) => kind_of_type(&item),
+        Type::String => Some(SpecValueKind::Str),
         _ => None,
     }
 }
@@ -404,6 +428,49 @@ mod tests {
         assert!(!locals.contains_key("s_mix"));
         assert!(!locals.contains_key("a"));
         assert_eq!(locals.get("keep"), Some(&Type::Int));
+    }
+
+    #[test]
+    fn index_is_proven_only_through_a_declared_container() {
+        let declared = |e: &HirExpr| match e {
+            HirExpr::Var(v) if v == "totals" => {
+                Some(Type::Dict(Box::new(Type::String), Box::new(Type::Float)))
+            }
+            HirExpr::Var(v) if v == "counts" => Some(Type::List(Box::new(Type::Int))),
+            HirExpr::Var(v) if v == "word" => Some(Type::String),
+            HirExpr::Var(v) if v == "mixed" => Some(Type::List(Box::new(Type::Unknown))),
+            _ => None,
+        };
+        let kind = |name: &str| {
+            let index = HirExpr::Index {
+                base: Box::new(HirExpr::Var(name.into())),
+                index: Box::new(HirExpr::Var("i".into())),
+            };
+            proven_type(&index, &declared)
+        };
+        assert_eq!(kind("totals"), Some(Type::Float));
+        assert_eq!(kind("counts"), Some(Type::Int));
+        assert_eq!(kind("word"), Some(Type::String));
+        assert_eq!(kind("mixed"), None);
+        assert_eq!(kind("undeclared"), None);
+    }
+
+    #[test]
+    fn method_loop_over_typed_parameter_proves_the_loop_variable() {
+        let code = r#"
+class Report:
+    def __init__(self, title: str) -> None:
+        self.title = title
+
+    def show(self, names: list[str], totals: dict[str, float]) -> None:
+        for name in names:
+            print(f"{name:<10} {totals[name]:>9.2f}")
+"#;
+        let rust = crate::DepylerPipeline::new().transpile(code).expect("transpiles");
+        let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("{:<10}{:>9.2}"), "{rust}");
+        assert!(compact.contains("totals.get(&name)"), "{rust}");
+        assert!(!compact.contains("unwrap_or_default().into()"), "{rust}");
     }
 
     #[test]
