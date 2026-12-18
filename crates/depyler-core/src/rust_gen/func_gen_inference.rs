@@ -315,7 +315,8 @@ impl RustCodeGen for HirFunction {
 
         propagate_return_type_to_vars(&self.body, &mut ctx.var_types, &effective_ret);
 
-        let body_stmts = codegen_function_body(self, can_fail, error_type, ctx)?;
+        let mut body_stmts = codegen_function_body(self, can_fail, error_type, ctx)?;
+        postprocess_argparser(ctx, &mut body_stmts);
         ctx.is_main_function = was_main;
 
         // Generate function attributes
@@ -377,6 +378,80 @@ impl RustCodeGen for HirFunction {
         Ok(func_tokens)
     }
 }
+
+/// Post-process body statements for argparser: generate Args struct, Commands enum,
+/// inject precompute statements, and apply option field substitutions.
+fn postprocess_argparser(
+    ctx: &mut CodeGenContext,
+    body_stmts: &mut Vec<proc_macro2::TokenStream>,
+) {
+    if !ctx.argparser_tracker.has_parsers() {
+        return;
+    }
+    let Some(parser_info) = ctx.argparser_tracker.get_first_parser() else {
+        return;
+    };
+
+    ctx.needs_clap = true;
+
+    // Generate Commands enum if subcommands exist
+    let commands_enum =
+        crate::rust_gen::argparse_transform::generate_commands_enum(&ctx.argparser_tracker);
+    if !commands_enum.is_empty() {
+        ctx.generated_commands_enum = Some(commands_enum);
+    }
+
+    // Generate the Args struct definition
+    let args_struct = crate::rust_gen::argparse_transform::generate_args_struct(
+        parser_info,
+        &ctx.argparser_tracker,
+    );
+    ctx.generated_args_struct = Some(args_struct);
+
+    // Inject precompute statements for Option fields
+    let precompute_stmts =
+        crate::rust_gen::argparse_transform::generate_option_precompute(parser_info);
+    if precompute_stmts.is_empty() {
+        return;
+    }
+
+    // FIRST post-process body to replace args.<field>.is_some() with has_<field>
+    let option_fields: Vec<String> = parser_info
+        .arguments
+        .iter()
+        .filter(|arg| arg.rust_type().starts_with("Option<"))
+        .map(|arg| arg.rust_field_name().to_string())
+        .collect();
+
+    if !option_fields.is_empty() {
+        *body_stmts = body_stmts
+            .iter()
+            .map(|stmt| {
+                let mut stmt_str = stmt.to_string();
+                for field in &option_fields {
+                    let pattern = format!("args . {} . is_some ()", field);
+                    let replacement = format!("has_{}", field);
+                    stmt_str = stmt_str.replace(&pattern, &replacement);
+                    let pattern_none = format!("args . {} . is_none ()", field);
+                    let replacement_none = format!("! has_{}", field);
+                    stmt_str = stmt_str.replace(&pattern_none, &replacement_none);
+                }
+                syn::parse_str(&stmt_str).unwrap_or_else(|_| stmt.clone())
+            })
+            .collect();
+    }
+
+    // THEN inject precompute statements after replacement
+    let insert_idx = body_stmts
+        .iter()
+        .position(|s| s.to_string().contains("Args :: parse"))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    for (offset, stmt) in precompute_stmts.into_iter().enumerate() {
+        body_stmts.insert(insert_idx + offset, stmt);
+    }
+}
+
 
 #[cfg(test)]
 mod main_signature_tests {

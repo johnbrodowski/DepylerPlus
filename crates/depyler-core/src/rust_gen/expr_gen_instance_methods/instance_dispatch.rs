@@ -112,6 +112,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
 
         // Fallback to method name dispatch
         match method {
+            // pop(index) / pop(key): no Rust container takes pop with an argument
+            "pop" if !arg_exprs.is_empty() => {
+                self.convert_list_method(object_expr, object, method, arg_exprs, hir_args, kwargs)
+            }
+
             // List methods (remaining)
             "extend" | "insert" | "remove" | "index" | "copy" | "clear" | "reverse" | "sort" => {
                 self.convert_list_method(object_expr, object, method, arg_exprs, hir_args, kwargs)
