@@ -181,7 +181,7 @@ fn infer_nasa_mode_type(
     ctx: &mut CodeGenContext,
 ) -> Option<proc_macro2::TokenStream> {
     match value {
-        HirExpr::Dict(_) => Some(infer_nasa_dict_type(ctx)),
+        HirExpr::Dict(items) => Some(infer_nasa_dict_type(items, ctx)),
         HirExpr::List(elems) => Some(infer_nasa_list_type(elems, ctx)),
         HirExpr::Set(elems) => Some(infer_nasa_set_type(elems, ctx)),
         HirExpr::Slice { base, .. } => Some(infer_nasa_slice_type(base, ctx)),
@@ -199,8 +199,36 @@ fn infer_nasa_mode_type(
     }
 }
 
-fn infer_nasa_dict_type(ctx: &mut CodeGenContext) -> proc_macro2::TokenStream {
+/// Key and value types of a dict literal with string keys and one kind of literal value.
+pub(super) fn str_dict_value_type(items: &[(HirExpr, HirExpr)]) -> Option<Type> {
+    let kind = |e: &HirExpr| match e {
+        HirExpr::Literal(Literal::Int(_)) => Some(Type::Int),
+        HirExpr::Literal(Literal::Float(_)) => Some(Type::Float),
+        HirExpr::Literal(Literal::String(_)) => Some(Type::String),
+        HirExpr::Literal(Literal::Bool(_)) => Some(Type::Bool),
+        _ => None,
+    };
+    let first = kind(&items.first()?.1)?;
+    items
+        .iter()
+        .all(|(k, v)| kind(k) == Some(Type::String) && kind(v).as_ref() == Some(&first))
+        .then_some(first)
+}
+
+fn infer_nasa_dict_type(
+    items: &[(HirExpr, HirExpr)],
+    ctx: &mut CodeGenContext,
+) -> proc_macro2::TokenStream {
     ctx.needs_hashmap = true;
+    if let Some(value) = str_dict_value_type(items) {
+        let value = match value {
+            Type::Int => quote! { i32 },
+            Type::Float => quote! { f64 },
+            Type::Bool => quote! { bool },
+            _ => quote! { String },
+        };
+        return quote! { std::collections::HashMap<String, #value> };
+    }
     ctx.needs_depyler_value_enum = true;
     quote! { std::collections::HashMap<DepylerValue, DepylerValue> }
 }
@@ -897,6 +925,77 @@ pub(super) fn infer_unary_type(
 /// Generate module-level constant tokens
 ///
 /// Generates `pub const` declarations for module-level constants.
+/// Translate a module constant Rust can evaluate at compile time: numbers, bools,
+/// arithmetic on earlier constants, and tuples of these. `None` means "not one of those".
+pub(super) fn const_expr(
+    expr: &HirExpr,
+    known: &std::collections::HashMap<String, Type>,
+) -> Option<(proc_macro2::TokenStream, Type)> {
+    use crate::hir::{BinOp, UnaryOp};
+    match expr {
+        HirExpr::Literal(Literal::Int(n)) => {
+            let lit = proc_macro2::Literal::i32_unsuffixed(i32::try_from(*n).ok()?);
+            Some((quote! { #lit }, Type::Int))
+        }
+        HirExpr::Literal(Literal::Float(f)) if f.is_finite() => {
+            let lit = proc_macro2::Literal::f64_suffixed(*f);
+            Some((quote! { #lit }, Type::Float))
+        }
+        HirExpr::Literal(Literal::Bool(b)) => Some((quote! { #b }, Type::Bool)),
+        HirExpr::Var(name) => {
+            let ident = syn::parse_str::<syn::Ident>(name).ok()?;
+            Some((quote! { #ident }, known.get(name)?.clone()))
+        }
+        HirExpr::Unary { op: UnaryOp::Neg, operand } => {
+            let (v, t) = const_expr(operand, known)?;
+            matches!(t, Type::Int | Type::Float).then(|| (quote! { -(#v) }, t))
+        }
+        HirExpr::Tuple(elems) if !elems.is_empty() => {
+            let parts: Option<Vec<_>> = elems.iter().map(|e| const_expr(e, known)).collect();
+            let (values, types): (Vec<_>, Vec<_>) = parts?.into_iter().unzip();
+            Some((quote! { (#(#values,)*) }, Type::Tuple(types)))
+        }
+        HirExpr::Binary { op, left, right } => {
+            let (a, ta) = const_expr(left, known)?;
+            let (b, tb) = const_expr(right, known)?;
+            let both_int = ta == Type::Int && tb == Type::Int;
+            if !both_int && ![&ta, &tb].iter().all(|t| matches!(t, Type::Int | Type::Float)) {
+                return None;
+            }
+            let float = |v: proc_macro2::TokenStream, t: &Type| {
+                if *t == Type::Int {
+                    quote! { ((#v) as f64) }
+                } else {
+                    quote! { (#v) }
+                }
+            };
+            if *op == BinOp::Div {
+                let (a, b) = (float(a, &ta), float(b, &tb));
+                return Some((quote! { #a / #b }, Type::Float));
+            }
+            let ty = if both_int { Type::Int } else { Type::Float };
+            let (a, b) = if both_int {
+                (quote! { (#a) }, quote! { (#b) })
+            } else {
+                (float(a, &ta), float(b, &tb))
+            };
+            let value = match op {
+                BinOp::Add => quote! { #a + #b },
+                BinOp::Sub => quote! { #a - #b },
+                BinOp::Mul => quote! { #a * #b },
+                // Python rounds toward minus infinity; Rust rounds toward zero
+                BinOp::FloorDiv if both_int => quote! {
+                    if #b > 0 { i32::div_euclid(#a, #b) } else { i32::div_euclid(-#a, -#b) }
+                },
+                BinOp::Mod if both_int => quote! { (#a % #b + #b) % #b },
+                _ => return None,
+            };
+            Some((value, ty))
+        }
+        _ => None,
+    }
+}
+
 /// For simple literal values (int, float, string, bool), generates const.
 /// For complex expressions (Dict, List), uses once_cell::Lazy for runtime init.
 ///
@@ -944,6 +1043,7 @@ pub(super) fn generate_constant_tokens(
     }
 
     let mut items = Vec::new();
+    let mut const_types: HashMap<String, Type> = HashMap::new();
 
     // Process in original order but only emit constants that are the "last" for each name
     let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -976,6 +1076,17 @@ pub(super) fn generate_constant_tokens(
         // This is only used for static type checking, skip in Rust code generation
         if let HirExpr::Call { func, .. } = &constant.value {
             if func == "TypeVar" {
+                continue;
+            }
+        }
+
+        if let Some((value, ty)) = const_expr(&constant.value, &const_types) {
+            let annotated = constant.type_annotation.as_ref();
+            if annotated.map_or(true, |t| *t == Type::Unknown || *t == ty) {
+                let syn_type = type_gen::rust_type_to_syn(&ctx.type_mapper.map_type(&ty))?;
+                items.push(quote! { pub const #name_ident: #syn_type = #value; });
+                const_types.insert(constant.name.clone(), ty.clone());
+                ctx.var_types.insert(constant.name.clone(), ty);
                 continue;
             }
         }

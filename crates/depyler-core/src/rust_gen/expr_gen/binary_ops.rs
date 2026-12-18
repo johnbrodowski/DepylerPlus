@@ -109,6 +109,21 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             {
                 return Ok(early);
             }
+            // `value == obj.maybe_tuple` is false while the field is None, as in Python
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                let optional_tuple = |e: &HirExpr| {
+                    matches!(self.member_expr_type(e),
+                        Some(Type::Optional(inner)) if matches!(*inner, Type::Tuple(_)))
+                };
+                let plain = |e: &HirExpr| {
+                    !matches!(e, HirExpr::Literal(Literal::None)) && !self.expr_is_option(e)
+                };
+                if optional_tuple(right) && !optional_tuple(left) && plain(left) {
+                    left_expr = parse_quote! { Some(#left_expr) };
+                } else if optional_tuple(left) && !optional_tuple(right) && plain(right) {
+                    right_expr = parse_quote! { Some(#right_expr) };
+                }
+            }
             self.apply_comparison_option_unwrap(
                 op,
                 left_is_option,

@@ -127,7 +127,7 @@ pub(super) fn fix_broken_lazylock_initializers(code: &str) -> String {
             && trimmed.contains("= std::sync::LazyLock::new")
         {
             let name = extract_static_name(trimmed);
-            if !name.is_empty() && is_screaming_snake(&name) {
+            if !name.is_empty() && is_screaming_snake(&name) && is_broken_block(i, &lines) {
                 result.push(format!(
                     "pub static {}: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| Vec::new());",
                     name
@@ -142,7 +142,7 @@ pub(super) fn fix_broken_lazylock_initializers(code: &str) -> String {
             && trimmed.ends_with('=')
         {
             let name = extract_static_name(trimmed);
-            if !name.is_empty() && is_screaming_snake(&name) {
+            if !name.is_empty() && is_screaming_snake(&name) && is_broken_block(i, &lines) {
                 result.push(format!(
                     "pub static {}: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| Vec::new());",
                     name
@@ -155,6 +155,12 @@ pub(super) fn fix_broken_lazylock_initializers(code: &str) -> String {
         i += 1;
     }
     result.join("\n")
+}
+
+/// Only the known invalid initializers may be replaced; valid ones carry real values.
+fn is_broken_block(start: usize, lines: &[&str]) -> bool {
+    let end = skip_block(start, lines);
+    lines[start..end].iter().any(|l| l.contains("::iter()") || l.contains("Arc.unwrap()"))
 }
 
 /// DEPYLER-CONVERGE-MULTI-ITER9: Fix Literal.clone().py_index(...) blocks.

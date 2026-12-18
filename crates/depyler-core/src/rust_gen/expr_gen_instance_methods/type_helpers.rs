@@ -208,7 +208,8 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             HirExpr::Tuple(_) => true,
             HirExpr::Var(sym) => {
                 // Check type system for Tuple type
-                if let Some(ty) = self.ctx.var_types.get(sym) {
+                let known = self.ctx.var_types.get(sym);
+                if let Some(ty) = known.or_else(|| self.ctx.module_constant_types.get(sym)) {
                     matches!(ty, Type::Tuple(_))
                 } else {
                     // Heuristic: common tuple variable names
@@ -228,7 +229,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 }
                 matches!(self.member_expr_type(expr), Some(Type::Tuple(_)))
             }
-            HirExpr::Attribute { .. } => matches!(self.member_expr_type(expr), Some(Type::Tuple(_))),
+            HirExpr::Attribute { .. } => {
+                matches!(self.member_expr_type(expr), Some(Type::Tuple(_)))
+            }
             _ => false,
         }
     }
@@ -975,7 +978,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             HirExpr::List(_) => true,
             // A slice of a list or tuple is generated as a Vec
             HirExpr::Slice { base, .. } => self.is_list_expr(base) || self.is_tuple_base(base),
-            HirExpr::MethodCall { .. } if matches!(self.member_expr_type(expr), Some(Type::List(_))) => {
+            HirExpr::MethodCall { .. }
+                if matches!(self.member_expr_type(expr), Some(Type::List(_))) =>
+            {
                 true
             }
             HirExpr::Call { func, .. } if func == "list" => true,
