@@ -500,6 +500,22 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             return result;
         }
 
+        // sorted(dict) iterates over the keys
+        if func == "sorted" && arg_exprs.len() == 1 {
+            if let Some(HirExpr::Var(name)) = all_hir_args.first() {
+                if matches!(self.ctx.var_types.get(name), Some(Type::Dict(_, _))) {
+                    let dict_expr = &arg_exprs[0];
+                    return Ok(parse_quote! {
+                        {
+                            let mut sorted_vec = #dict_expr.keys().cloned().collect::<Vec<_>>();
+                            sorted_vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                            sorted_vec
+                        }
+                    });
+                }
+            }
+        }
+
         // Dispatch: pure stdlib builtins
         if let Some(result) = Self::try_dispatch_pure_stdlib_builtin(func, &arg_exprs) {
             return result;
