@@ -115,6 +115,8 @@ pub fn hir_type_to_tokens_with_mode(ty: &Type, nasa_mode: bool) -> proc_macro2::
                 "bytearray" => "Vec<u8>",
                 "bytes" => "Vec<u8>",
                 "memoryview" => "&[u8]",
+                // `-> type` returns a type name, and `type` is a Rust keyword
+                "type" => "String",
                 _ => name.as_str(),
             };
             let ty: syn::Type = syn::parse_str(mapped_name).unwrap_or_else(|_| {

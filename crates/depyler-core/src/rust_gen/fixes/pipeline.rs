@@ -1068,6 +1068,15 @@ fn detect_nested_hashmap_insert(lines: &[&str], i: usize) -> Option<usize> {
     find_closing_brace(lines, i + 2, 1)
 }
 
+/// Whether the map receiving the insert at line `i` is declared to hold HashMaps itself.
+fn inserts_into_typed_nested_map(lines: &[&str], i: usize) -> bool {
+    let Some(dot) = lines[i].find(".insert(") else { return false };
+    let declaration = format!("let mut {}:", extract_receiver(lines[i], dot));
+    lines[..i].iter().rev().find(|line| line.contains(&declaration)).is_some_and(|line| {
+        line.contains(", HashMap<") || line.contains(", std::collections::HashMap<")
+    })
+}
+
 /// Wrap nested HashMap block expressions as DepylerValue::Dict.
 ///
 /// When an outer HashMap<String, DepylerValue> inserts a value that's a block
@@ -1082,7 +1091,9 @@ fn fix_nested_hashmap_to_depyler_value(code: &str) -> String {
     let mut i = 0;
 
     while i < lines.len() {
-        if let Some(close_idx) = detect_nested_hashmap_insert(&lines, i) {
+        if let Some(close_idx) = detect_nested_hashmap_insert(&lines, i)
+            .filter(|_| !inserts_into_typed_nested_map(&lines, i))
+        {
             result.push(lines[i].to_string());
             for (j, line) in lines.iter().enumerate().take(close_idx).skip(i + 1) {
                 result.push(process_inner_hashmap_line(line, j, close_idx));
