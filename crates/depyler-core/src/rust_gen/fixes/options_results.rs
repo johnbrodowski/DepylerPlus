@@ -208,6 +208,9 @@ fn try_fix_double_wrap_line(
                 continue;
             }
             if let Some(cp) = find_call_close_paren(line, prefix, fname) {
+                if line[cp + 1..].starts_with('?') {
+                    continue;
+                }
                 let mut fixed = String::with_capacity(line.len() + 1);
                 fixed.push_str(&line[..cp + 1]);
                 fixed.push('?');
