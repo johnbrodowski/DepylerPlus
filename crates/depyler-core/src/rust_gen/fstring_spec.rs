@@ -469,7 +469,10 @@ class Report:
         let rust = crate::DepylerPipeline::new().transpile(code).expect("transpiles");
         let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(compact.contains("{:<10}{:>9.2}"), "{rust}");
-        assert!(compact.contains("totals.get(&name)"), "{rust}");
+        assert!(
+            compact.contains("totals.get(&name)") || compact.contains("totals.get(&(name))"),
+            "{rust}"
+        );
         assert!(!compact.contains("unwrap_or_default().into()"), "{rust}");
     }
 

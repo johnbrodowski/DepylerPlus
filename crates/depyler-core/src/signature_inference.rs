@@ -6,21 +6,27 @@
 //! later use. A type is written only once it is fully known.
 
 use crate::hir::{
-    AssignTarget, BinOp, FStringPart, HirExpr, HirFunction, HirModule, HirStmt, Literal, Type,
-    UnaryOp,
+    AssignTarget, BinOp, FStringPart, HirClass, HirExpr, HirModule, HirParam, HirStmt, Literal,
+    Type, UnaryOp,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Longest call chain the fixed point has to cross
 const MAX_ROUNDS: usize = 6;
 
 type Env = HashMap<String, Type>;
 
-/// What is known about every function in the module
+/// What is known about every function and class in the module. Methods are
+/// keyed `Class.method` and fields `Class.field`.
 #[derive(Default, Clone, PartialEq)]
 struct Signatures {
     params: HashMap<String, Vec<Type>>,
     returns: HashMap<String, Type>,
+    fields: HashMap<String, Type>,
+    classes: HashSet<String>,
+    enums: HashSet<String>,
+    properties: HashSet<String>,
+    constants: Env,
 }
 
 /// State while walking one function body
@@ -30,58 +36,122 @@ struct Walk<'a> {
     returned: Type,
 }
 
-/// Fill in the unannotated parts of every function signature in `module`
+/// Fill in the unannotated parts of every signature and class in `module`
 pub fn infer_signatures(module: &mut HirModule) {
-    let mut sigs = Signatures::default();
-    for func in &module.functions {
-        let params = func.params.iter().map(|p| p.ty.clone()).collect();
-        sigs.params.insert(func.name.clone(), params);
-        sigs.returns.insert(func.name.clone(), func.ret_type.clone());
-    }
+    let mut sigs = collect(module);
     let mut envs: Vec<Env> = Vec::new();
     for _ in 0..MAX_ROUNDS {
         let before = sigs.clone();
-        envs = module.functions.iter().map(|f| walk_function(f, &mut sigs)).collect();
+        envs = walk_module(module, &mut sigs);
         if before == sigs {
             break;
         }
     }
-    for (func, env) in module.functions.iter_mut().zip(envs) {
-        apply(func, &env, &sigs);
+    let mut envs = envs.into_iter();
+    for func in &mut module.functions {
+        let env = envs.next().unwrap_or_default();
+        apply_signature(&func.name, &mut func.params, &mut func.ret_type, &sigs);
+        annotate_empty_containers(&mut func.body, &env);
     }
-}
-
-fn walk_function(func: &HirFunction, sigs: &mut Signatures) -> Env {
-    let known = sigs.params.get(&func.name).cloned().unwrap_or_default();
-    let env = func.params.iter().map(|p| p.name.clone()).zip(known).collect();
-    let mut walk = Walk { sigs, env, returned: Type::Unknown };
-    // Two passes, so a container filled inside a loop is known where it is read
-    walk.block(&func.body);
-    walk.returned = Type::Unknown;
-    walk.block(&func.body);
-    let returned = walk.returned.clone();
-    if func.ret_type == Type::Unknown || func.ret_type == Type::None {
-        if is_known(&returned) {
-            walk.sigs.returns.insert(func.name.clone(), returned);
+    for class in &mut module.classes {
+        apply_fields(class, &sigs);
+        for method in &mut class.methods {
+            let env = envs.next().unwrap_or_default();
+            let key = format!("{}.{}", class.name, method.name);
+            apply_signature(&key, &mut method.params, &mut method.ret_type, &sigs);
+            annotate_empty_containers(&mut method.body, &env);
         }
     }
-    walk.env
 }
 
-fn apply(func: &mut HirFunction, env: &Env, sigs: &Signatures) {
-    if let Some(params) = sigs.params.get(&func.name) {
-        for (param, ty) in func.params.iter_mut().zip(params) {
+/// Start from what the source states
+fn collect(module: &HirModule) -> Signatures {
+    let mut sigs = Signatures::default();
+    for func in &module.functions {
+        declare(&mut sigs, func.name.clone(), &func.params, &func.ret_type);
+    }
+    for class in &module.classes {
+        sigs.classes.insert(class.name.clone());
+        if class.base_classes.iter().any(|b| b.ends_with("Enum")) {
+            sigs.enums.insert(class.name.clone());
+        }
+        for field in &class.fields {
+            let key = format!("{}.{}", class.name, field.name);
+            sigs.fields.insert(key, field.field_type.clone());
+        }
+        for method in &class.methods {
+            let key = format!("{}.{}", class.name, method.name);
+            if method.is_property {
+                sigs.properties.insert(key.clone());
+            }
+            // An unannotated method arrives as None; treat that as not known yet,
+            // or a field set from its result is merged with None into Optional.
+            let ret = match method.ret_type {
+                Type::None => Type::Unknown,
+                ref other => other.clone(),
+            };
+            declare(&mut sigs, key, &method.params, &ret);
+        }
+    }
+    for constant in &module.constants {
+        let mut walk = Walk::new(&mut sigs, Env::new());
+        let ty = constant.type_annotation.clone().unwrap_or_else(|| walk.expr(&constant.value));
+        sigs.constants.insert(constant.name.clone(), ty);
+    }
+    sigs
+}
+
+fn declare(sigs: &mut Signatures, key: String, params: &[HirParam], ret: &Type) {
+    let types = params.iter().map(|p| p.ty.clone()).collect();
+    sigs.params.insert(key.clone(), types);
+    sigs.returns.insert(key, ret.clone());
+}
+
+/// One pass over every body, returning the locals of each in module order
+fn walk_module(module: &HirModule, sigs: &mut Signatures) -> Vec<Env> {
+    let mut envs = Vec::new();
+    for f in &module.functions {
+        let walk = Walk::new(sigs, Env::new());
+        envs.push(walk.function(&f.name, &f.params, &f.ret_type, &f.body));
+    }
+    for class in &module.classes {
+        for m in &class.methods {
+            let mut env = Env::new();
+            if !m.is_static {
+                env.insert("self".to_string(), Type::Custom(class.name.clone()));
+            }
+            let key = format!("{}.{}", class.name, m.name);
+            let walk = Walk::new(sigs, env);
+            envs.push(walk.function(&key, &m.params, &m.ret_type, &m.body));
+        }
+    }
+    envs
+}
+
+fn apply_signature(key: &str, params: &mut [HirParam], ret_type: &mut Type, sigs: &Signatures) {
+    if let Some(types) = sigs.params.get(key) {
+        for (param, ty) in params.iter_mut().zip(types) {
             if param.ty == Type::Unknown && is_known(ty) {
                 param.ty = ty.clone();
             }
         }
     }
-    if let Some(ret) = sigs.returns.get(&func.name) {
-        if matches!(func.ret_type, Type::Unknown | Type::None) && is_known(ret) {
-            func.ret_type = ret.clone();
+    if let Some(ret) = sigs.returns.get(key) {
+        if matches!(ret_type, Type::Unknown | Type::None) && is_known(ret) {
+            *ret_type = ret.clone();
         }
     }
-    annotate_empty_containers(&mut func.body, env);
+}
+
+fn apply_fields(class: &mut HirClass, sigs: &Signatures) {
+    for field in &mut class.fields {
+        let key = format!("{}.{}", class.name, field.name);
+        if let Some(ty) = sigs.fields.get(&key).filter(|ty| is_known(ty)) {
+            if !is_known(&field.field_type) {
+                field.field_type = ty.clone();
+            }
+        }
+    }
 }
 
 /// Write the inferred type onto `x = {}` and `x = []`
@@ -144,6 +214,17 @@ fn merge(old: &Type, new: &Type) -> Type {
     }
 }
 
+/// The type of `tuple[index]`
+fn tuple_item(items: &[Type], index: &HirExpr) -> Type {
+    match index {
+        HirExpr::Literal(Literal::Int(i)) => usize::try_from(*i)
+            .ok()
+            .and_then(|i| items.get(i).cloned())
+            .unwrap_or(Type::Unknown),
+        _ => Type::Unknown,
+    }
+}
+
 /// The type of one element when iterating over `ty`
 fn element_of(ty: &Type) -> Type {
     match ty {
@@ -183,7 +264,72 @@ fn binary_type(op: &BinOp, left: Type, right: Type) -> Type {
     }
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(sigs: &'a mut Signatures, env: Env) -> Self {
+        Walk { sigs, env, returned: Type::Unknown }
+    }
+
+    /// Walk a body and record what it returns
+    fn function(mut self, key: &str, params: &[HirParam], ret: &Type, body: &[HirStmt]) -> Env {
+        let known = self.sigs.params.get(key).cloned().unwrap_or_default();
+        for (param, ty) in params.iter().zip(known) {
+            self.env.insert(param.name.clone(), ty);
+        }
+        // Two passes, so a container filled inside a loop is known where it is read
+        self.block(body);
+        self.returned = Type::Unknown;
+        self.block(body);
+        if matches!(ret, Type::Unknown | Type::None) && is_known(&self.returned) {
+            self.sigs.returns.insert(key.to_string(), self.returned.clone());
+        }
+        self.env
+    }
+
+    /// The class of an expression that holds one of this module's objects
+    fn class_of(&mut self, expr: &HirExpr) -> Option<String> {
+        match self.expr(expr) {
+            Type::Custom(name) if self.sigs.classes.contains(&name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Record that `object.attr` holds a value of type `ty`
+    fn bind_field(&mut self, object: &HirExpr, attr: &str, ty: &Type) {
+        if let Some(class) = self.class_of(object) {
+            if let Some(old) = self.sigs.fields.get_mut(&format!("{class}.{attr}")) {
+                *old = merge(old, ty);
+            }
+        }
+    }
+
+    fn attribute(&mut self, value: &HirExpr, attr: &str) -> Type {
+        if let HirExpr::Var(name) = value {
+            if name == "sys" && attr == "argv" {
+                return Type::List(Box::new(Type::String));
+            }
+            if self.sigs.enums.contains(name) {
+                return Type::Custom(name.clone());
+            }
+        }
+        let Some(class) = self.class_of(value) else { return Type::Unknown };
+        let key = format!("{class}.{attr}");
+        let table = if self.sigs.properties.contains(&key) {
+            &self.sigs.returns
+        } else {
+            &self.sigs.fields
+        };
+        table.get(&key).cloned().unwrap_or(Type::Unknown)
+    }
+
+    /// Merge argument types into the parameters of `key` and give its return type
+    fn pass_args(&mut self, key: &str, types: &[Type]) -> Option<Type> {
+        let params = self.sigs.params.get_mut(key)?;
+        for (param, ty) in params.iter_mut().zip(types) {
+            *param = merge(param, ty);
+        }
+        Some(self.sigs.returns.get(key).cloned().unwrap_or(Type::Unknown))
+    }
+
     fn bind(&mut self, name: &str, ty: Type) {
         let old = self.env.get(name).cloned().unwrap_or(Type::Unknown);
         self.env.insert(name.to_string(), merge(&old, &ty));
@@ -206,6 +352,7 @@ impl Walk<'_> {
                     }
                 }
             }
+            (AssignTarget::Attribute { value, attr }, _) => self.bind_field(value, attr, ty),
             _ => {}
         }
     }
@@ -270,7 +417,12 @@ impl Walk<'_> {
     fn expr(&mut self, expr: &HirExpr) -> Type {
         match expr {
             HirExpr::Literal(lit) => literal_type(lit),
-            HirExpr::Var(name) => self.env.get(name).cloned().unwrap_or(Type::Unknown),
+            HirExpr::Var(name) => self
+                .env
+                .get(name)
+                .or_else(|| self.sigs.constants.get(name))
+                .cloned()
+                .unwrap_or(Type::Unknown),
             HirExpr::Binary { op, left, right } => {
                 let (l, r) = (self.expr(left), self.expr(right));
                 binary_type(op, l, r)
@@ -285,13 +437,7 @@ impl Walk<'_> {
             }
             HirExpr::Call { func, args, .. } => self.call(func, args),
             HirExpr::MethodCall { object, method, args, .. } => self.method(object, method, args),
-            HirExpr::Attribute { value, attr } => {
-                if attr == "argv" && matches!(value.as_ref(), HirExpr::Var(v) if v == "sys") {
-                    Type::List(Box::new(Type::String))
-                } else {
-                    Type::Unknown
-                }
-            }
+            HirExpr::Attribute { value, attr } => self.attribute(value, attr),
             other => self.container(other),
         }
     }
@@ -302,7 +448,7 @@ impl Walk<'_> {
                 self.expr(index);
                 match self.expr(base) {
                     Type::Dict(_, val) => *val,
-                    Type::Tuple(_) => Type::Unknown,
+                    Type::Tuple(items) => tuple_item(&items, index),
                     other => element_of(&other),
                 }
             }
@@ -349,17 +495,18 @@ impl Walk<'_> {
 
     fn call(&mut self, func: &str, args: &[HirExpr]) -> Type {
         let types = self.exprs(args);
-        if let Some(params) = self.sigs.params.get_mut(func) {
-            for (param, ty) in params.iter_mut().zip(&types) {
-                *param = merge(param, ty);
-            }
-            return self.sigs.returns.get(func).cloned().unwrap_or(Type::Unknown);
+        if self.sigs.classes.contains(func) {
+            self.pass_args(&format!("{func}.__init__"), &types);
+            return Type::Custom(func.to_string());
+        }
+        if let Some(returns) = self.pass_args(func, &types) {
+            return returns;
         }
         let first = types.first().cloned().unwrap_or(Type::Unknown);
         match func {
             "int" | "len" => Type::Int,
             "float" => Type::Float,
-            "str" => Type::String,
+            "str" | "input" => Type::String,
             "sorted" | "list" | "reversed" => Type::List(Box::new(element_of(&first))),
             "sum" => element_of(&first),
             "min" | "max" if types.len() == 1 => element_of(&first),
@@ -375,9 +522,32 @@ impl Walk<'_> {
         let owner = self.expr(object);
         let types = self.exprs(args);
         let first = types.first().cloned().unwrap_or(Type::Unknown);
-        if let (HirExpr::Var(name), "append") = (object, method) {
-            self.bind(name, Type::List(Box::new(first)));
-            return Type::Unknown;
+        if let Type::Custom(class) = &owner {
+            if let Some(returns) = self.pass_args(&format!("{class}.{method}"), &types) {
+                return returns;
+            }
+        }
+        if matches!(object, HirExpr::Var(v) if v == "random") && method == "randint" {
+            return Type::Int;
+        }
+        let pushed = match method {
+            "append" => Some(first.clone()),
+            "insert" => types.get(1).cloned(),
+            _ => None,
+        };
+        if let Some(item) = pushed {
+            let list = Type::List(Box::new(item));
+            match object {
+                HirExpr::Var(name) => {
+                    self.bind(name, list);
+                    return Type::Unknown;
+                }
+                HirExpr::Attribute { value, attr } => {
+                    self.bind_field(value, attr, &list);
+                    return Type::Unknown;
+                }
+                _ => {}
+            }
         }
         if method == "append" {
             self.append_to_entry(object, first);

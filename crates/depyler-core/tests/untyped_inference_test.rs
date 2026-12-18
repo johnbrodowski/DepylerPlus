@@ -128,3 +128,53 @@ fn test_indexed_argument_is_borrowed_for_a_str_parameter() {
     );
     assert!(out.contains("size(&std::env::args()"), "{out}");
 }
+
+const SNAKE: &str = r#"
+from enum import Enum
+
+COLS = 40
+
+class State(Enum):
+    MENU = 1
+    PLAYING = 2
+
+class Snake:
+    def __init__(self):
+        x = COLS // 2
+        self.segments = [(x, 3)]
+        self.direction = (0, -1)
+
+    @property
+    def head(self):
+        return self.segments[0]
+
+    def turn(self, new_dir):
+        if new_dir != self.direction:
+            self.direction = new_dir
+
+    def off(self):
+        return self.head[0] >= COLS
+
+class Game:
+    def __init__(self):
+        self.state = State.MENU
+        self.snake = Snake()
+
+    def step(self, command):
+        if command == "w":
+            self.snake.turn((0, -1))
+
+    def run(self):
+        self.step(input("> "))
+"#;
+
+#[test]
+fn test_class_fields_and_method_parameters_are_typed() {
+    let out = flat(SNAKE);
+    assert!(out.contains("pubsegments:Vec<(i32,i32)>"), "{out}");
+    assert!(out.contains("pubdirection:(i32,i32)"), "{out}");
+    assert!(out.contains("pubsnake:Snake"), "{out}");
+    assert!(out.contains("pubstate:State"), "{out}");
+    assert!(out.contains("new_dir:(i32,i32)"), "{out}");
+    assert!(out.contains("command:String") || out.contains("command:&str"), "{out}");
+}

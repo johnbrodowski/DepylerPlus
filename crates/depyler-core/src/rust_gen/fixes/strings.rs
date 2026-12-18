@@ -571,7 +571,8 @@ fn collect_vec_returning_fns(lines: &[&str]) -> Vec<String> {
     let mut fns = Vec::new();
     for line in lines {
         let trimmed = line.trim();
-        let is_fn_def = trimmed.starts_with("pub fn ") || trimmed.starts_with("fn ");
+        // Free functions only: methods and trait impls (e.g. py_mul) are indented.
+        let is_fn_def = line.starts_with("pub fn ") || line.starts_with("fn ");
         if !is_fn_def || !trimmed.contains("-> Vec<") {
             continue;
         }
@@ -620,18 +621,30 @@ fn replace_display_with_debug(line: &str, vec_fns: &[String], vec_vars: &[String
     }
     for fn_name in vec_fns {
         let call_pat = format!("{fn_name}(");
-        if new_line.contains(&call_pat) && new_line.contains("{}") {
+        if contains_word(&new_line, &call_pat) && new_line.contains("{}") {
             new_line = new_line.replacen("{}", "{:?}", new_line.matches("{}").count());
             return new_line;
         }
     }
     for var in vec_vars {
-        if new_line.contains("{}") && new_line.contains(var.as_str()) {
+        if new_line.contains("{}") && contains_word(&new_line, var) {
             new_line = new_line.replacen("{}", "{:?}", new_line.matches("{}").count());
             return new_line;
         }
     }
     new_line
+}
+
+/// `pat` occurs in `line` as a whole name: not preceded by a name character or
+/// `.` (a method call), and, unless it ends in `(`, not followed by one.
+fn contains_word(line: &str, pat: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(pat).any(|(i, _)| {
+        let before = line[..i].chars().next_back();
+        let after = line[i + pat.len()..].chars().next();
+        !before.is_some_and(|c| is_name(c) || c == '.')
+            && (pat.ends_with('(') || !after.is_some_and(is_name))
+    })
 }
 
 pub(super) fn fix_format_vec_display(code: &str) -> String {

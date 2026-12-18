@@ -226,8 +226,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 if method == "items" && self.is_dict_expr(object) {
                     return true;
                 }
-                false
+                matches!(self.member_expr_type(expr), Some(Type::Tuple(_)))
             }
+            HirExpr::Attribute { .. } => matches!(self.member_expr_type(expr), Some(Type::Tuple(_))),
             _ => false,
         }
     }
@@ -243,6 +244,57 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 } else {
                     None // Default will be used
                 }
+            }
+            _ => match self.member_expr_type(expr) {
+                Some(Type::Tuple(types)) => Some(types.len()),
+                _ => None,
+            },
+        }
+    }
+
+    /// A field of a module class instance passed by value whose type is not
+    /// Copy: it must be cloned, as moving it out of the object is not allowed.
+    pub(crate) fn attr_arg_needs_clone(&self, arg: &HirExpr) -> bool {
+        let HirExpr::Attribute { value, attr } = arg else {
+            return false;
+        };
+        if self.ctx.property_methods.contains(attr) || self.user_class_of(value).is_none() {
+            return false;
+        }
+        match self.ctx.class_field_types.get(attr) {
+            Some(Type::Custom(name)) => self.ctx.class_names.contains(name),
+            Some(ty) => !matches!(ty, Type::Unknown) && !ty.is_copy(),
+            None => false,
+        }
+    }
+
+    /// Module class an expression holds: a variable (or `self`) typed with a
+    /// class, or a field / method result of one.
+    pub(crate) fn user_class_of(&self, expr: &HirExpr) -> Option<String> {
+        let ty = match expr {
+            HirExpr::Var(name) => self.ctx.var_types.get(name).cloned(),
+            _ => self.member_expr_type(expr),
+        };
+        match ty {
+            Some(Type::Custom(name)) if self.ctx.class_names.contains(&name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Type of a field, property or method result on a module class instance:
+    /// `obj.field`, `obj.prop`, `obj.method(..)`.
+    pub(crate) fn member_expr_type(&self, expr: &HirExpr) -> Option<Type> {
+        match expr {
+            HirExpr::Attribute { value, attr } => {
+                let class = self.user_class_of(value)?;
+                if self.ctx.property_methods.contains(attr) {
+                    return self.ctx.class_method_return_types.get(&(class, attr.clone())).cloned();
+                }
+                self.ctx.class_field_types.get(attr).cloned()
+            }
+            HirExpr::MethodCall { object, method, .. } => {
+                let class = self.user_class_of(object)?;
+                self.ctx.class_method_return_types.get(&(class, method.clone())).cloned()
             }
             _ => None,
         }
@@ -921,6 +973,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
     pub(crate) fn is_list_expr(&self, expr: &HirExpr) -> bool {
         match expr {
             HirExpr::List(_) => true,
+            // A slice of a list or tuple is generated as a Vec
+            HirExpr::Slice { base, .. } => self.is_list_expr(base) || self.is_tuple_base(base),
+            HirExpr::MethodCall { .. } if matches!(self.member_expr_type(expr), Some(Type::List(_))) => {
+                true
+            }
             HirExpr::Call { func, .. } if func == "list" => true,
             // DEPYLER-0811: Function calls that return list types
             HirExpr::Call { func, .. } => {
@@ -1690,6 +1747,10 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             HirExpr::Call { func, .. } => {
                 // Direct constructor call like Calculator(10)
                 self.ctx.class_names.contains(func)
+            }
+            // A field or method result holding a module class (`self.snake`)
+            HirExpr::Attribute { .. } | HirExpr::MethodCall { .. } => {
+                self.user_class_of(expr).is_some()
             }
             _ => false,
         }

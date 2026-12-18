@@ -363,13 +363,22 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         hir_args: &[HirExpr],
     ) -> Result<Option<syn::Expr>> {
         match method {
-            "read" if arg_exprs.is_empty() => Ok(Some(parse_quote! {
-                {
-                    let mut content = String::new();
-                    #object_expr.read_to_string(&mut content)?;
-                    content
-                }
-            })),
+            "read" if arg_exprs.is_empty() => {
+                // `?` only where the function returns Result (see open())
+                let read: syn::Expr = parse_quote! { #object_expr.read_to_string(&mut content) };
+                let read: syn::Expr = if self.ctx.current_function_can_fail || self.ctx.in_generator {
+                    parse_quote! { #read? }
+                } else {
+                    parse_quote! { #read.expect("read failed") }
+                };
+                Ok(Some(parse_quote! {
+                    {
+                        let mut content = String::new();
+                        #read;
+                        content
+                    }
+                }))
+            }
             "read" if arg_exprs.len() == 1 => {
                 let size = &arg_exprs[0];
                 Ok(Some(parse_quote! {
@@ -738,6 +747,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 } else if let HirExpr::Literal(Literal::String(s)) = hir_arg {
                     let lit = syn::LitStr::new(s, proc_macro2::Span::call_site());
                     parse_quote! { #lit.to_string() }
+                } else if self.attr_arg_needs_clone(hir_arg) {
+                    // Parameters are taken by value: copy fields, do not move them
+                    parse_quote! { #arg_expr.clone() }
                 } else {
                     arg_expr.clone()
                 }

@@ -65,6 +65,7 @@ mod fixes;
 
 // Phase 2: Pre-pipeline helpers (DEPYLER-DECOMPOSE: Extracted from rust_gen.rs)
 mod class_gen;
+mod method_gen; // Class method bodies through the main generator
 mod constant_gen;
 mod module_gen;
 mod validator_analysis;
@@ -615,11 +616,8 @@ fn generate_rust_file_internal(
     register_module_constant_types(module, &mut ctx);
 
     // Phase 5: Convert classes and functions
-    let (classes, adt_child_to_parent) = class_gen::convert_classes_to_rust(
-        &module.classes,
-        ctx.type_mapper,
-        &ctx.vararg_functions,
-    )?;
+    let (classes, adt_child_to_parent) =
+        class_gen::convert_classes_to_rust(&module.classes, &mut ctx)?;
     ctx.adt_child_to_parent = adt_child_to_parent;
 
     let functions = convert_functions_to_rust(&module.functions, &mut ctx)?;

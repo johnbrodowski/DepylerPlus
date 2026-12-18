@@ -249,46 +249,59 @@ fn replace_negation_with_is_empty(line: &str, sorted_vars: &[String]) -> String 
 }
 
 pub(super) fn fix_field_access_truthiness(code: &str) -> String {
+    let bool_fields = extract_bool_struct_fields(code);
     let lines: Vec<&str> = code.lines().collect();
     let mut result: Vec<String> = Vec::with_capacity(lines.len());
     for line in &lines {
-        let fixed = fix_field_negation_in_line(line);
+        let fixed = fix_field_negation_in_line_with(line, &bool_fields);
         result.push(fixed);
     }
     result.join("\n")
 }
 
+/// Fields declared `bool` in a struct of the generated code.
+fn extract_bool_struct_fields(code: &str) -> std::collections::HashSet<String> {
+    code.lines()
+        .filter_map(|l| {
+            let (name, ty) = l.trim().trim_start_matches("pub ").split_once(": ")?;
+            (ty.trim_end_matches(',') == "bool").then(|| name.to_string())
+        })
+        .collect()
+}
+
 pub(super) fn fix_field_negation_in_line(line: &str) -> String {
+    fix_field_negation_in_line_with(line, &std::collections::HashSet::new())
+}
+
+fn fix_field_negation_in_line_with(
+    line: &str,
+    bool_fields: &std::collections::HashSet<String>,
+) -> String {
     let mut result = line.to_string();
-    loop {
-        let current = result.clone();
-        if let Some(replacement) = find_and_replace_field_negation(&current) {
-            result = replacement;
-        } else {
-            break;
-        }
+    while let Some(replacement) = find_field_negation(&result, bool_fields) {
+        result = replacement;
     }
     result
 }
 
 pub(super) fn find_and_replace_field_negation(line: &str) -> Option<String> {
+    find_field_negation(line, &std::collections::HashSet::new())
+}
+
+fn find_field_negation(line: &str, bool_fields: &std::collections::HashSet<String>) -> Option<String> {
     let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'!' {
-            if let Some(replacement) = try_replace_field_negation_at(line, i) {
-                return Some(replacement);
-            }
-        }
-        i += 1;
-    }
-    None
+    (0..bytes.len())
+        .filter(|&i| bytes[i] == b'!')
+        .find_map(|i| try_replace_field_negation_at(line, i, bool_fields))
 }
 
 /// Try to replace a `!ident.field` negation starting at position `bang_pos`.
 /// Returns `Some(replaced_line)` if a replacement was made, `None` otherwise.
-fn try_replace_field_negation_at(line: &str, bang_pos: usize) -> Option<String> {
+fn try_replace_field_negation_at(
+    line: &str,
+    bang_pos: usize,
+    bool_fields: &std::collections::HashSet<String>,
+) -> Option<String> {
     let bytes = line.as_bytes();
     let len = bytes.len();
 
@@ -298,6 +311,10 @@ fn try_replace_field_negation_at(line: &str, bang_pos: usize) -> Option<String> 
 
     // Parse first identifier after `!`
     let (_ident1, dot_pos) = parse_ident_before_dot(bytes, line, bang_pos + 1, len)?;
+    // Inside methods the typed generator already chose truthiness for self fields.
+    if &line[bang_pos + 1..dot_pos] == "self" {
+        return None;
+    }
 
     // Parse second identifier (field) after `.`
     let field_start = dot_pos + 1;
@@ -318,7 +335,7 @@ fn try_replace_field_negation_at(line: &str, bang_pos: usize) -> Option<String> 
         return None;
     }
     // Skip known bool-returning or bool-typed fields
-    if is_likely_bool_field(field) {
+    if is_likely_bool_field(field) || bool_fields.contains(field) {
         return None;
     }
 

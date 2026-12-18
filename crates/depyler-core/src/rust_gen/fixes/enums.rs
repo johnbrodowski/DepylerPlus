@@ -445,7 +445,14 @@ pub(super) fn fix_enum_display(code: &str) -> String {
                         break;
                     }
                     let vname = vline.trim_end_matches(',').trim();
-                    if !vname.is_empty() && !vname.starts_with("//") {
+                    // A unit variant with a discriminant (`NAME = 1`) is named NAME.
+                    let vname = match vname.find('=') {
+                        Some(eq) if !vname.contains('(') && !vname.contains('{') => {
+                            vname[..eq].trim()
+                        }
+                        _ => vname,
+                    };
+                    if !vname.is_empty() && !vname.starts_with("//") && !vname.starts_with("#[") {
                         variants.push(vname.to_string());
                     }
                     i += 1;

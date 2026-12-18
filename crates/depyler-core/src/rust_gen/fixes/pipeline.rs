@@ -4,6 +4,7 @@
 //! Each fix targets a specific rustc error pattern.
 
 use super::collections::*;
+use std::collections::HashSet;
 use super::depyler_value::*;
 use super::enums::*;
 use super::misc::*;
@@ -1302,9 +1303,17 @@ fn fix_with_block_scope(code: &str) -> String {
 ///
 /// Wraps `p.field = 5.0;` → `p.field = DepylerValue::Float(5.0);` for stub struct fields.
 fn fix_struct_field_literal_assignment(code: &str) -> String {
+    // Only fields declared as DepylerValue; typed fields keep their literal.
+    let value_fields: HashSet<&str> = code
+        .lines()
+        .filter_map(|l| {
+            let (name, ty) = l.trim().trim_start_matches("pub ").split_once(": ")?;
+            (ty.trim_end_matches(',') == "DepylerValue").then_some(name)
+        })
+        .collect();
     let mut result = String::with_capacity(code.len());
     for line in code.lines() {
-        if let Some(new_line) = try_wrap_field_literal(line) {
+        if let Some(new_line) = try_wrap_field_literal(line, &value_fields) {
             result.push_str(&new_line);
         } else {
             result.push_str(line);
@@ -1318,13 +1327,16 @@ fn fix_struct_field_literal_assignment(code: &str) -> String {
 ///
 /// Returns `Some(new_line)` if the line matches `ident.field = LITERAL;` and was wrapped,
 /// `None` if the line does not match or no wrapping is needed.
-fn try_wrap_field_literal(line: &str) -> Option<String> {
+fn try_wrap_field_literal(line: &str, value_fields: &HashSet<&str>) -> Option<String> {
     let trimmed = line.trim();
     let eq_pos = trimmed.find(" = ")?;
     let lhs = &trimmed[..eq_pos];
     let rhs = trimmed[eq_pos + 3..].trim_end_matches(';').trim();
 
     if !lhs.contains('.') || lhs.contains("::") {
+        return None;
+    }
+    if !value_fields.contains(lhs.rsplit('.').next()?) {
         return None;
     }
 

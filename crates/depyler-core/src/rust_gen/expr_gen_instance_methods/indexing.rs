@@ -192,7 +192,12 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                         false
                     }
                 } else {
-                    false
+                    // Field, property or method result of a module class
+                    match self.member_expr_type(base) {
+                        Some(Type::Tuple(_)) => true,
+                        Some(Type::Optional(inner)) => matches!(*inner, Type::Tuple(_)),
+                        _ => false,
+                    }
                 }
             } else {
                 false
