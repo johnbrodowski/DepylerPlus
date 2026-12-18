@@ -15,7 +15,8 @@ impl<'a> ExprConverter<'a> {
         }
 
         let is_dict_access = self.index_looks_like_dict_key(index);
-        let base_is_dict = self.base_looks_like_dict(base);
+        let base_is_dict = self.base_looks_like_dict(base)
+            || matches!(self.declared_type(base), Some(Type::Dict(_, _)));
         let is_depyler_value_dict = self.base_has_depyler_value_keys(base);
 
         if is_dict_access || base_is_dict {

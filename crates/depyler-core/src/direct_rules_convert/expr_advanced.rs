@@ -215,7 +215,7 @@ impl<'a> ExprConverter<'a> {
     }
 
     /// Declared type of a parameter or `self.field`, for f-string format specs
-    fn declared_type(&self, expr: &HirExpr) -> Option<Type> {
+    pub(super) fn declared_type(&self, expr: &HirExpr) -> Option<Type> {
         match expr {
             HirExpr::Var(name) => self.param_types.get(name).cloned(),
             HirExpr::Attribute { value, attr } => match value.as_ref() {
