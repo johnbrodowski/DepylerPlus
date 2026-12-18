@@ -118,7 +118,8 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             }
 
             // List methods (remaining)
-            "extend" | "insert" | "remove" | "index" | "copy" | "clear" | "reverse" | "sort" => {
+            "append" | "extend" | "insert" | "remove" | "index" | "copy" | "clear" | "reverse"
+            | "sort" => {
                 self.convert_list_method(object_expr, object, method, arg_exprs, hir_args, kwargs)
             }
 

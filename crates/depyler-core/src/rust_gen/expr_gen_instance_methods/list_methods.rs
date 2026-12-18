@@ -11,6 +11,36 @@ use anyhow::{bail, Result};
 use quote::quote;
 use syn::parse_quote;
 
+/// Whether the elements hold a float, which has no total order in Rust
+fn holds_float(ty: &Type) -> bool {
+    match ty {
+        Type::Float => true,
+        Type::Tuple(items) => items.iter().any(holds_float),
+        Type::List(inner) | Type::Optional(inner) => holds_float(inner),
+        _ => false,
+    }
+}
+
+/// Comparison closure for `sort_by` when the key may be a float
+pub(crate) fn float_key_compare(
+    param: &syn::Ident,
+    body: &syn::Expr,
+    reverse: bool,
+) -> syn::ExprClosure {
+    let (left, right): (syn::Ident, syn::Ident) = if reverse {
+        (parse_quote!(__b), parse_quote!(__a))
+    } else {
+        (parse_quote!(__a), parse_quote!(__b))
+    };
+    parse_quote! {
+        |__a, __b| {
+            let __ka = { let #param = #left; #body };
+            let __kb = { let #param = #right; #body };
+            __ka.partial_cmp(&__kb).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    }
+}
+
 impl<'a, 'b> ExpressionConverter<'a, 'b> {
     /// Handle list methods (append, extend, pop, insert, remove, sort)
     #[inline]
@@ -128,6 +158,10 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         }
         let arg = &arg_exprs[0];
 
+        // d[key].append(x) must change the list held by the dict, not a copy of it
+        let entry = self.dict_entry_mut(object)?;
+        let object_expr = entry.as_ref().unwrap_or(object_expr);
+
         // DEPYLER-1134: Check for CONCRETE element type FIRST
         let concrete_element_type = self.resolve_list_element_type(object);
         if let Some(elem_type) = concrete_element_type {
@@ -156,8 +190,47 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         }
     }
 
+    /// Whether sorting `object` has to compare floats
+    pub(crate) fn sorts_floats(&mut self, object: &HirExpr) -> bool {
+        self.infer_iterable_element_type(object).is_some_and(|t| holds_float(&t))
+    }
+
+    /// `d[key]` as a mutable borrow of the value stored in the dict
+    fn dict_entry_mut(&mut self, object: &HirExpr) -> Result<Option<syn::Expr>> {
+        let HirExpr::Index { base, index } = object else { return Ok(None) };
+        let HirExpr::Var(name) = base.as_ref() else { return Ok(None) };
+        if !matches!(self.ctx.var_types.get(name), Some(Type::Dict(..))) {
+            return Ok(None);
+        }
+        let map = base.to_rust_expr(self.ctx)?;
+        let key = index.to_rust_expr(self.ctx)?;
+        let is_ref = matches!(index.as_ref(), HirExpr::Literal(Literal::String(_)))
+            || matches!(index.as_ref(), HirExpr::Var(v) if self.ctx.fn_str_params.contains(v));
+        Ok(Some(if is_ref {
+            parse_quote! { #map.get_mut(#key).expect("KeyError") }
+        } else {
+            parse_quote! { #map.get_mut(&#key).expect("KeyError") }
+        }))
+    }
+
+    /// Element type of the list stored in each value of the dict `d` in `d[key]`
+    fn dict_entry_element_type(&self, object: &HirExpr) -> Option<Type> {
+        let HirExpr::Index { base, .. } = object else { return None };
+        let HirExpr::Var(name) = base.as_ref() else { return None };
+        let Some(Type::Dict(_, value)) = self.ctx.var_types.get(name) else { return None };
+        match value.as_ref() {
+            Type::List(elem) if !matches!(**elem, Type::Unknown | Type::UnificationVar(_)) => {
+                Some(elem.as_ref().clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Resolve the concrete element type for a list variable or class field
     fn resolve_list_element_type(&self, object: &HirExpr) -> Option<Type> {
+        if let Some(elem) = self.dict_entry_element_type(object) {
+            return Some(elem);
+        }
         if let HirExpr::Attribute { value: _, attr } = object {
             self.ctx.class_field_types.get(attr).and_then(|t| {
                 if let Type::List(elem) = t {
@@ -432,6 +505,10 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
 
         let key_body = key_result?;
         let param_ident = crate::rust_gen::keywords::safe_ident(param);
+        if self.sorts_floats(object) {
+            let compare = float_key_compare(&param_ident, &key_body, reverse);
+            return Ok(parse_quote! { #object_expr.sort_by(#compare) });
+        }
         if reverse {
             Ok(
                 parse_quote! { #object_expr.sort_by_key(|#param_ident| std::cmp::Reverse(#key_body)) },

@@ -740,6 +740,24 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             bail!("sorted() key lambda must have exactly one parameter");
         };
 
+        if self.sorts_floats(iterable) {
+            let param = crate::rust_gen::keywords::safe_ident(&key_params[0]);
+            let compare =
+                crate::rust_gen::expr_gen_instance_methods::list_methods::float_key_compare(
+                    &param, &body_expr, false,
+                );
+            return Ok(parse_quote! {
+                {
+                    let mut __sorted_result = #iter_expr.clone();
+                    __sorted_result.sort_by(#compare);
+                    if #reverse_rust_expr {
+                        __sorted_result.reverse();
+                    }
+                    __sorted_result
+                }
+            });
+        }
+
         // DEPYLER-0502: Generate code with runtime conditional reverse
         // { let mut result = iterable.clone(); result.sort_by_key(|param| body); if reverse_expr { result.reverse(); } result }
         Ok(parse_quote! {
