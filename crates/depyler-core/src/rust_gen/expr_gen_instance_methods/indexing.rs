@@ -54,7 +54,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
 
         // DEPYLER-1106: Use PyOps trait methods for DepylerValue indexing
         let base_is_depyler = self.expr_returns_depyler_value(base);
-        if base_is_depyler && self.ctx.type_mapper.nasa_mode {
+        let constant_tuple = matches!(base, HirExpr::Var(n)
+            if matches!(self.ctx.module_constant_types.get(n), Some(Type::Tuple(_))));
+        if base_is_depyler && !constant_tuple && self.ctx.type_mapper.nasa_mode {
             return self.convert_depyler_value_index(base, index, &base_expr);
         }
 
@@ -172,7 +174,10 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         let should_use_tuple_syntax = if let HirExpr::Literal(Literal::Int(idx)) = index {
             if *idx >= 0 {
                 if let HirExpr::Var(var_name) = base {
-                    if let Some(var_type) = self.ctx.var_types.get(var_name) {
+                    let known = self.ctx.var_types.get(var_name);
+                    if let Some(var_type) =
+                        known.or_else(|| self.ctx.module_constant_types.get(var_name))
+                    {
                         matches!(var_type, Type::Tuple(_))
                             || matches!(var_type, Type::Optional(inner) if matches!(&**inner, Type::Tuple(_)))
                     } else {
@@ -218,6 +223,14 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                     if matches!(&**inner, Type::Tuple(_)) {
                         return Ok(Some(parse_quote! { #base_expr.unwrap().#field_idx }));
                     }
+                }
+            }
+            // An optional tuple held in a field or property is unwrapped too
+            if !matches!(base, HirExpr::Var(_)) {
+                if let Some(Type::Optional(_)) = self.member_expr_type(base) {
+                    return Ok(Some(
+                        parse_quote! { #base_expr.clone().expect("value is None").#field_idx },
+                    ));
                 }
             }
             return Ok(Some(parse_quote! { #base_expr.#field_idx }));

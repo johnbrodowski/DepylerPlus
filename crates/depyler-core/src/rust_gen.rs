@@ -65,8 +65,8 @@ mod fixes;
 
 // Phase 2: Pre-pipeline helpers (DEPYLER-DECOMPOSE: Extracted from rust_gen.rs)
 mod class_gen;
-mod method_gen; // Class method bodies through the main generator
 mod constant_gen;
+mod method_gen; // Class method bodies through the main generator
 mod module_gen;
 mod validator_analysis;
 
@@ -550,9 +550,18 @@ pub fn generate_rust_file(
 
 /// DEPYLER-1060: Pre-register module-level constant types BEFORE function conversion
 fn register_module_constant_types(module: &HirModule, ctx: &mut CodeGenContext) {
+    let mut computed = std::collections::HashMap::new();
     for constant in &module.constants {
+        if let Some((_, ty)) = constant_gen::const_expr(&constant.value, &computed) {
+            computed.insert(constant.name.clone(), ty.clone());
+            ctx.module_constant_types.insert(constant.name.clone(), ty);
+            continue;
+        }
         let const_type = match &constant.value {
-            HirExpr::Dict(_) => Some(Type::Dict(Box::new(Type::Unknown), Box::new(Type::Unknown))),
+            HirExpr::Dict(items) => Some(match constant_gen::str_dict_value_type(items) {
+                Some(value) => Type::Dict(Box::new(Type::String), Box::new(value)),
+                None => Type::Dict(Box::new(Type::Unknown), Box::new(Type::Unknown)),
+            }),
             HirExpr::List(_) => Some(Type::List(Box::new(Type::Unknown))),
             HirExpr::Set(_) => Some(Type::Set(Box::new(Type::Unknown))),
             HirExpr::Literal(Literal::Int(_)) => Some(Type::Int),
