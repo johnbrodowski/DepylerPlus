@@ -157,6 +157,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             return Ok(parse_quote! { "__main__" });
         }
 
+        // Inside a class method body `self` is typed with its class.
+        if name == "self" && self.ctx.var_types.contains_key("self") {
+            return Ok(parse_quote! { self });
+        }
+
         // Check for special keywords that cannot be raw identifiers
         if keywords::is_non_raw_keyword(name) {
             bail!(

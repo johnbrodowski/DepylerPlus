@@ -32,6 +32,19 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         );
 
         let operand_expr = operand.to_rust_expr(self.ctx)?;
+        // Keep a binary operand grouped: `!(a && b)`, not `!(a) && (b)`.
+        let operand_expr = if matches!(
+            operand_expr,
+            syn::Expr::Binary(_) | syn::Expr::Cast(_) | syn::Expr::Range(_) | syn::Expr::Closure(_)
+        ) {
+            syn::Expr::Paren(syn::ExprParen {
+                attrs: vec![],
+                paren_token: Default::default(),
+                expr: Box::new(operand_expr),
+            })
+        } else {
+            operand_expr
+        };
         match op {
             UnaryOp::Not => {
                 // DEPYLER-0266: Check if operand is a collection type
@@ -171,7 +184,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                     let lit = syn::LitStr::new(s, proc_macro2::Span::call_site());
                     return Ok(parse_quote! { #lit.to_string() });
                 }
-                arg.to_rust_expr(self.ctx)
+                let expr = arg.to_rust_expr(self.ctx)?;
+                if self.attr_arg_needs_clone(arg) {
+                    return Ok(parse_quote! { #expr.clone() });
+                }
+                Ok(expr)
             })
             .collect::<Result<Vec<_>>>()
     }
@@ -1228,52 +1245,23 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             Self::borrow_if_needed(path)
         };
 
-        // DEPYLER-0561: In generator context, use .ok()? since next() returns Option, not Result
-        let in_generator = self.ctx.in_generator;
-
-        match mode {
-            "r" | "rb" => {
-                // Read mode → std::fs::File::open(path)?
-                if in_generator {
-                    Ok(parse_quote! { std::fs::File::open(#borrowed_path).ok()? })
-                } else {
-                    Ok(parse_quote! { std::fs::File::open(#borrowed_path)? })
-                }
-            }
-            "w" | "wb" => {
-                // Write mode → std::fs::File::create(path)?
-                if in_generator {
-                    Ok(parse_quote! { std::fs::File::create(#borrowed_path).ok()? })
-                } else {
-                    Ok(parse_quote! { std::fs::File::create(#borrowed_path)? })
-                }
-            }
-            "a" | "ab" => {
-                // Append mode → OpenOptions with append
-                if in_generator {
-                    Ok(parse_quote! {
-                        std::fs::OpenOptions::new()
-                            .append(true)
-                            .create(true)
-                            .open(#borrowed_path).ok()?
-                    })
-                } else {
-                    Ok(parse_quote! {
-                        std::fs::OpenOptions::new()
-                            .append(true)
-                            .create(true)
-                            .open(#borrowed_path)?
-                    })
-                }
-            }
-            _ => {
-                // Unsupported mode, default to read
-                if in_generator {
-                    Ok(parse_quote! { std::fs::File::open(#borrowed_path).ok()? })
-                } else {
-                    Ok(parse_quote! { std::fs::File::open(#borrowed_path)? })
-                }
-            }
+        let opened: syn::Expr = match mode {
+            "w" | "wb" => parse_quote! { std::fs::File::create(#borrowed_path) },
+            "a" | "ab" => parse_quote! {
+                std::fs::OpenOptions::new().append(true).create(true).open(#borrowed_path)
+            },
+            // Read mode, and unsupported modes default to read
+            _ => parse_quote! { std::fs::File::open(#borrowed_path) },
+        };
+        // DEPYLER-0561: In generator context, use .ok()? since next() returns Option, not Result.
+        // `?` needs a Result-returning function; elsewhere an error ends the
+        // program, as an uncaught IOError does in Python.
+        if self.ctx.in_generator {
+            Ok(parse_quote! { #opened.ok()? })
+        } else if self.ctx.current_function_can_fail {
+            Ok(parse_quote! { #opened? })
+        } else {
+            Ok(parse_quote! { #opened.expect("open failed") })
         }
     }
 

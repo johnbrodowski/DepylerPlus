@@ -88,7 +88,8 @@ fn convert_int_cast_from_hir(
         HirExpr::Var(var_name) => convert_int_cast_var(ctx, var_name, arg),
         HirExpr::MethodCall { object, method, args: method_args, .. } => {
             if is_string_method_call_fn(object, method, method_args) {
-                Ok(parse_quote! { #arg.parse::<i32>().unwrap_or_default() })
+                // Python int() ignores surrounding whitespace (a read line ends in \n)
+                Ok(parse_quote! { #arg.trim().parse::<i32>().unwrap_or_default() })
             } else {
                 Ok(parse_quote! { (#arg) as i32 })
             }
@@ -509,7 +510,19 @@ pub fn is_string_method_call(
     // String methods that return String
     matches!(
         method,
-        "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "title" | "replace" | "format"
+        "upper"
+            | "lower"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "title"
+            | "replace"
+            | "format"
+            | "read"
+            | "readline"
+            | "read_text"
+            | "join"
+            | "decode"
     )
 }
 

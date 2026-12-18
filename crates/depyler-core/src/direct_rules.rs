@@ -496,6 +496,49 @@ pub fn convert_class_to_struct(
     type_mapper: &TypeMapper,
     vararg_functions: &std::collections::HashSet<String>,
 ) -> Result<Vec<syn::Item>> {
+    convert_class_to_struct_with(class, type_mapper, vararg_functions, None)
+}
+
+/// Supplies method bodies from the main code generator (`rust_gen`), which
+/// translates statements and expressions far more completely than this
+/// module. A `None` answer keeps this module's own translation.
+pub(crate) trait MethodBodyGen {
+    /// Body of an ordinary, static or class method.
+    fn method_body(&mut self, class: &HirClass, method: &HirMethod, ret: &Type)
+        -> Option<syn::Block>;
+    /// Body of `new` from `__init__`; `string_params` arrive as `impl Into<String>`.
+    fn init_body(
+        &mut self,
+        class: &HirClass,
+        init: &HirMethod,
+        string_params: &std::collections::HashSet<String>,
+    ) -> Option<syn::Block>;
+    /// Whether the method needs `&mut self`, following calls it makes.
+    fn mutates_self(&self, class: &HirClass, method: &HirMethod) -> bool;
+}
+
+/// Zero value for a field with no value yet.
+pub(crate) fn field_zero_value(ty: &Type) -> proc_macro2::TokenStream {
+    match ty {
+        Type::Int => quote! { 0 },
+        Type::Float => quote! { 0.0 },
+        Type::String => quote! { String::new() },
+        Type::Bool => quote! { false },
+        Type::List(_) => quote! { Vec::new() },
+        Type::Dict(_, _) => quote! { std::collections::HashMap::new() },
+        Type::Set(_) => quote! { std::collections::HashSet::new() },
+        Type::Optional(_) => quote! { None },
+        _ => quote! { Default::default() },
+    }
+}
+
+/// [`convert_class_to_struct`], with method bodies from `gen` when given.
+pub(crate) fn convert_class_to_struct_with(
+    class: &HirClass,
+    type_mapper: &TypeMapper,
+    vararg_functions: &std::collections::HashSet<String>,
+    gen: Option<&mut dyn MethodBodyGen>,
+) -> Result<Vec<syn::Item>> {
     let safe_name = safe_class_name(&class.name);
     let struct_name = make_ident(&safe_name);
 
@@ -523,8 +566,14 @@ pub fn convert_class_to_struct(
         class.is_dataclass,
     );
 
-    let impl_items =
-        build_class_impl_items(class, &struct_name, type_mapper, vararg_functions, &class_fields)?;
+    let impl_items = build_class_impl_items(
+        class,
+        &struct_name,
+        type_mapper,
+        vararg_functions,
+        &class_fields,
+        gen,
+    )?;
 
     let mut items = vec![struct_item];
     if !impl_items.is_empty() {
@@ -729,6 +778,7 @@ fn build_class_impl_items(
     type_mapper: &TypeMapper,
     vararg_functions: &std::collections::HashSet<String>,
     class_fields: &[&HirField],
+    mut gen: Option<&mut dyn MethodBodyGen>,
 ) -> Result<Vec<syn::ImplItem>> {
     let mut impl_items = Vec::new();
 
@@ -750,16 +800,22 @@ fn build_class_impl_items(
     if has_init {
         for method in &class.methods {
             if method.name == "__init__" {
-                let new_method =
-                    convert_init_to_new(method, class, struct_name, type_mapper, vararg_functions)?;
+                let new_method = convert_init_to_new(
+                    method,
+                    class,
+                    struct_name,
+                    type_mapper,
+                    vararg_functions,
+                    gen.as_mut().map(|g| &mut **g as &mut dyn MethodBodyGen),
+                )?;
                 impl_items.push(syn::ImplItem::Fn(new_method));
             } else {
                 let rust_method = convert_method_to_impl_item(
                     method,
                     type_mapper,
                     vararg_functions,
-                    &class.fields,
-                    &class.type_params,
+                    class,
+                    gen.as_mut().map(|g| &mut **g as &mut dyn MethodBodyGen),
                 )?;
                 impl_items.push(syn::ImplItem::Fn(rust_method));
             }
@@ -777,8 +833,8 @@ fn build_class_impl_items(
                 method,
                 type_mapper,
                 vararg_functions,
-                &class.fields,
-                &class.type_params,
+                class,
+                gen.as_mut().map(|g| &mut **g as &mut dyn MethodBodyGen),
             )?;
             impl_items.push(syn::ImplItem::Fn(rust_method));
         }
@@ -1052,7 +1108,9 @@ fn convert_init_to_new(
     _struct_name: &syn::Ident,
     type_mapper: &TypeMapper,
     _vararg_functions: &std::collections::HashSet<String>,
+    gen: Option<&mut dyn MethodBodyGen>,
 ) -> Result<syn::ImplItemFn> {
+    let generates_body = gen.is_some();
     // DEPYLER-0957: Check if class inherits from Exception
     // Exception classes should default Unknown types to String (not serde_json::Value)
     let is_exception_class = class.base_classes.iter().any(|base| {
@@ -1087,7 +1145,8 @@ fn convert_init_to_new(
 
     for param in &init_method.params {
         // DEPYLER-0697: Prefix unused constructor parameters with _ to avoid warnings
-        let param_name = if field_names.contains(param.name.as_str()) {
+        // A generated body may use any parameter, so only the old body prefixes.
+        let param_name = if generates_body || field_names.contains(param.name.as_str()) {
             param.name.clone()
         } else {
             format!("_{}", param.name)
@@ -1166,13 +1225,16 @@ fn convert_init_to_new(
         }
     }
 
-    let body = parse_quote! {
-        {
-            Self {
-                #(#field_inits),*
+    let generated = gen.and_then(|g| g.init_body(class, init_method, &string_param_names));
+    let body = generated.unwrap_or_else(|| {
+        parse_quote! {
+            {
+                Self {
+                    #(#field_inits),*
+                }
             }
         }
-    };
+    });
 
     Ok(syn::ImplItemFn {
         attrs: vec![],
@@ -1548,13 +1610,18 @@ fn convert_method_to_impl_item(
     method: &HirMethod,
     type_mapper: &TypeMapper,
     vararg_functions: &std::collections::HashSet<String>,
-    fields: &[HirField],
-    class_type_params: &[String],
+    class: &HirClass,
+    mut gen: Option<&mut dyn MethodBodyGen>,
 ) -> Result<syn::ImplItemFn> {
+    let fields = &class.fields;
     let (method_name, method_level_type_params) =
-        resolve_method_name_and_generics(method, class_type_params);
+        resolve_method_name_and_generics(method, &class.type_params);
 
-    let inputs = build_method_inputs(method, type_mapper, fields)?;
+    let mutates = match gen.as_deref() {
+        Some(g) => g.mutates_self(class, method),
+        None => method_mutates_self(method),
+    };
+    let inputs = build_method_inputs(method, type_mapper, fields, mutates)?;
 
     let effective_ret_type = infer_effective_return_type(method, fields);
     let rust_ret_type = type_mapper.map_type(&effective_ret_type);
@@ -1565,14 +1632,19 @@ fn convert_method_to_impl_item(
     let class_field_types: std::collections::HashMap<String, Type> =
         fields.iter().map(|f| (f.name.clone(), f.field_type.clone())).collect();
 
-    let body = build_method_body(
-        method,
-        type_mapper,
-        vararg_functions,
-        &param_types,
-        &class_field_types,
-        &effective_ret_type,
-    )?;
+    let generated =
+        gen.as_mut().map(|g| &mut **g as &mut dyn MethodBodyGen).and_then(|g| g.method_body(class, method, &effective_ret_type));
+    let body = match generated {
+        Some(block) => block,
+        None => build_method_body(
+            method,
+            type_mapper,
+            vararg_functions,
+            &param_types,
+            &class_field_types,
+            &effective_ret_type,
+        )?,
+    };
 
     let generics = build_method_generics(&method_level_type_params);
 
@@ -1661,13 +1733,14 @@ fn resolve_method_name_and_generics(
 fn build_method_self_param(
     method: &HirMethod,
     inputs: &mut syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>,
+    mutates: bool,
 ) {
     if method.is_static || method.is_classmethod {
         return;
     }
     if method.is_property {
         inputs.push(parse_quote! { &self });
-    } else if method_mutates_self(method) {
+    } else if mutates {
         inputs.push(parse_quote! { &mut self });
     } else {
         inputs.push(parse_quote! { &self });
@@ -1678,9 +1751,10 @@ fn build_method_inputs(
     method: &HirMethod,
     type_mapper: &TypeMapper,
     fields: &[HirField],
+    mutates: bool,
 ) -> Result<syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>> {
     let mut inputs = syn::punctuated::Punctuated::new();
-    build_method_self_param(method, &mut inputs);
+    build_method_self_param(method, &mut inputs, mutates);
 
     for param in &method.params {
         if matches!(param.ty, Type::Unknown)
@@ -1748,7 +1822,7 @@ fn build_method_inputs(
     Ok(inputs)
 }
 
-fn infer_effective_return_type(method: &HirMethod, fields: &[HirField]) -> Type {
+pub(crate) fn infer_effective_return_type(method: &HirMethod, fields: &[HirField]) -> Type {
     if matches!(method.ret_type, Type::Unknown | Type::None) {
         infer_method_return_type(&method.body, fields).unwrap_or_else(|| method.ret_type.clone())
     } else {

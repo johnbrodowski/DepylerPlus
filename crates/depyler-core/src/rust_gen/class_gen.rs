@@ -29,9 +29,13 @@ pub(super) struct AdtPatternInfo {
 /// Complexity: 6 (within <=10 target)
 pub(super) fn convert_classes_to_rust(
     classes: &[HirClass],
-    type_mapper: &crate::type_mapper::TypeMapper,
-    vararg_functions: &std::collections::HashSet<String>, // DEPYLER-0648: Track vararg functions
+    ctx: &mut super::context::CodeGenContext,
 ) -> Result<(Vec<proc_macro2::TokenStream>, HashMap<String, String>)> {
+    let type_mapper = ctx.type_mapper;
+    // DEPYLER-0648: Track vararg functions for call sites in methods
+    let vararg_functions = ctx.vararg_functions.clone();
+    let vararg_functions = &vararg_functions;
+    record_method_return_types(classes, ctx);
     // DEPYLER-0839: Phase 1 - Detect ADT patterns
     let adt_info = detect_adt_patterns(classes);
 
@@ -60,9 +64,14 @@ pub(super) fn convert_classes_to_rust(
             }
         }
 
-        // DEPYLER-0648: Pass vararg_functions for proper call site generation in methods
-        let items =
-            crate::direct_rules::convert_class_to_struct(class, type_mapper, vararg_functions)?;
+        // Method bodies come from the main generator, as for free functions.
+        let mut methods = super::method_gen::MainGenMethods { ctx: &mut *ctx };
+        let items = crate::direct_rules::convert_class_to_struct_with(
+            class,
+            type_mapper,
+            vararg_functions,
+            Some(&mut methods),
+        )?;
         for item in items {
             let tokens = item.to_token_stream();
             class_items.push(tokens);
@@ -70,6 +79,21 @@ pub(super) fn convert_classes_to_rust(
     }
     // DEPYLER-0936: Return both class items and child->parent mapping
     Ok((class_items, adt_info.child_to_parent))
+}
+
+/// Record each method's return type (as its signature will show it), so
+/// `obj.method()` and properties have a known type wherever they are used.
+fn record_method_return_types(classes: &[HirClass], ctx: &mut super::context::CodeGenContext) {
+    for class in classes {
+        for method in class.methods.iter().filter(|m| m.name != "__init__") {
+            let ty = crate::direct_rules::infer_effective_return_type(method, &class.fields);
+            if !matches!(ty, Type::Unknown | Type::None) {
+                ctx.class_method_return_types
+                    .entry((class.name.clone(), method.name.clone()))
+                    .or_insert(ty);
+            }
+        }
+    }
 }
 
 /// Detect ADT patterns in the class hierarchy.

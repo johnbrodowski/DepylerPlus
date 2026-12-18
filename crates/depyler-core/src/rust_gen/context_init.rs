@@ -180,17 +180,8 @@ fn extract_class_names(module: &HirModule) -> HashSet<String> {
 /// # Complexity
 /// 4 (nested loop + mutation check)
 fn extract_mutating_methods(module: &HirModule) -> HashMap<String, HashSet<String>> {
-    let mut result = HashMap::new();
-    for class in &module.classes {
-        let mut mut_methods = HashSet::new();
-        for method in &class.methods {
-            if crate::direct_rules::method_mutates_self(method) {
-                mut_methods.insert(method.name.clone());
-            }
-        }
-        result.insert(class.name.clone(), mut_methods);
-    }
-    result
+    // Follows calls on self and on fields holding module classes.
+    super::method_gen::mutating_methods(module)
 }
 
 /// Collect @property method names from all classes (DEPYLER-0737)

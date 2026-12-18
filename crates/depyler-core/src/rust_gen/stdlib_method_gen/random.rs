@@ -278,6 +278,25 @@ fn convert_triangular(arg_exprs: &[syn::Expr]) -> Result<syn::Expr> {
     })
 }
 
+/// A fresh random `u64` from std alone: each `RandomState` is seeded
+/// randomly by the standard library, so its empty hash differs per call.
+fn std_random_u64() -> syn::Expr {
+    parse_quote! {
+        {
+            use std::hash::{BuildHasher, Hasher};
+            std::collections::hash_map::RandomState::new().build_hasher().finish()
+        }
+    }
+}
+
+/// An `i32` in `low..high` (high exclusive, given as an i64 expression).
+fn std_random_range(r: &syn::Expr, low: &syn::Expr, high: &syn::Expr) -> syn::Expr {
+    // One expression, no locals: later text passes rewrite `{ let ..` blocks.
+    parse_quote! {
+        (((#low) as i64) + (#r % ((#high) - ((#low) as i64)).max(1) as u64) as i64) as i32
+    }
+}
+
 /// DEPYLER-1018: NASA mode stub for random methods
 ///
 /// Returns deterministic values to enable std-only compilation.
@@ -290,47 +309,54 @@ fn convert_random_method_nasa_stub(
     let arg_exprs: Vec<syn::Expr> =
         args.iter().map(|arg| arg.to_rust_expr(ctx)).collect::<Result<Vec<_>>>()?;
 
+    // The common calls get real (std-only) randomness: a constant there makes
+    // a program compile but behave wrongly, or loop forever.
+    let r = std_random_u64();
     let result = match method {
-        // random() returns 0.5 (middle of [0, 1))
-        "random" => parse_quote! { 0.5_f64 },
-        // randint(a, b) returns a (first value in range)
-        "randint" => {
-            if !arg_exprs.is_empty() {
-                let a = &arg_exprs[0];
-                parse_quote! { #a }
-            } else {
-                parse_quote! { 0 }
+        // random() in [0, 1) from the top 53 bits
+        "random" => parse_quote! { ((#r >> 11) as f64 / (1u64 << 53) as f64) },
+        // randint(a, b): a..=b
+        "randint" if arg_exprs.len() == 2 => {
+            let (a, b) = (&arg_exprs[0], &arg_exprs[1]);
+            std_random_range(&r, a, &parse_quote! { (#b) as i64 + 1 })
+        }
+        // randrange(stop) / randrange(start, stop): start..stop
+        "randrange" if arg_exprs.len() == 1 => {
+            let stop = &arg_exprs[0];
+            std_random_range(&r, &parse_quote! { 0 }, &parse_quote! { (#stop) as i64 })
+        }
+        "randrange" if arg_exprs.len() == 2 => {
+            let (start, stop) = (&arg_exprs[0], &arg_exprs[1]);
+            std_random_range(&r, start, &parse_quote! { (#stop) as i64 })
+        }
+        "randint" | "randrange" => bail!("random.{}() needs 1 or 2 integer arguments", method),
+        // uniform(a, b): a + (b - a) * random()
+        "uniform" if arg_exprs.len() == 2 => {
+            let (a, b) = (&arg_exprs[0], &arg_exprs[1]);
+            parse_quote! {
+                ((#a) as f64 + ((#b) as f64 - (#a) as f64) * ((#r >> 11) as f64 / (1u64 << 53) as f64))
             }
         }
-        // randrange returns start value
-        "randrange" => {
-            if arg_exprs.len() >= 2 {
-                let start = &arg_exprs[0];
-                parse_quote! { #start }
-            } else {
-                // Both single arg (0..stop) and no args return 0
-                parse_quote! { 0 }
-            }
-        }
-        // uniform(a, b) returns a
-        "uniform" => {
-            if !arg_exprs.is_empty() {
-                let a = &arg_exprs[0];
-                parse_quote! { #a as f64 }
-            } else {
-                parse_quote! { 0.0_f64 }
-            }
-        }
-        // choice returns first element
+        "uniform" => bail!("random.uniform() requires 2 arguments"),
+        // choice(seq): a random element
         "choice" => {
             if !arg_exprs.is_empty() {
                 let seq = &arg_exprs[0];
-                parse_quote! { #seq[0].clone() }
+                parse_quote! { #seq[(#r % (#seq.len() as u64)) as usize].clone() }
             } else {
                 bail!("random.choice() requires a sequence argument")
             }
         }
-        // shuffle is no-op (already shuffled... not)
+        // shuffle(seq): Fisher-Yates in place
+        "shuffle" if !arg_exprs.is_empty() => {
+            let seq = &arg_exprs[0];
+            parse_quote! {
+                for i in (1..#seq.len()).rev() {
+                    let j = (#r % ((i + 1) as u64)) as usize;
+                    #seq.swap(i, j);
+                }
+            }
+        }
         "shuffle" => parse_quote! { () },
         // sample returns first k elements
         "sample" => {
@@ -636,7 +662,7 @@ mod tests {
 
     // NASA mode stub tests
     #[test]
-    fn test_nasa_mode_random_returns_stub() {
+    fn test_nasa_mode_random_uses_std_randomness() {
         let mut ctx = CodeGenContext::default(); // Default is NASA mode
         let args: Vec<HirExpr> = vec![];
         let result = convert_random_method("random", &args, &mut ctx);
@@ -644,6 +670,16 @@ mod tests {
         assert!(!ctx.needs_rand); // No rand crate needed in NASA mode
         let expr = result.unwrap().unwrap();
         let code = quote::quote!(#expr).to_string();
-        assert!(code.contains("0.5")); // Stub value
+        assert!(code.contains("RandomState"), "{code}");
+        assert!(!code.contains("0.5"), "{code}"); // no longer a constant
+    }
+
+    #[test]
+    fn test_nasa_mode_randint_is_not_a_constant() {
+        let mut ctx = CodeGenContext::default();
+        let args = vec![HirExpr::Literal(Literal::Int(1)), HirExpr::Literal(Literal::Int(6))];
+        let expr = convert_random_method("randint", &args, &mut ctx).unwrap().unwrap();
+        let code = quote::quote!(#expr).to_string();
+        assert!(code.contains("RandomState") && code.contains("% "), "{code}");
     }
 }

@@ -154,9 +154,18 @@ pub(crate) fn codegen_try_stmt(
 ) -> Result<TokenStream> {
     let new_names = new_try_body_names(body, ctx);
 
-    // Generate body statements
-    let body_stmts: Vec<TokenStream> =
-        body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>()?;
+    // With a handler the body runs in a closure returning Result, so `?` and
+    // raise inside it reach the handler whatever the function returns.
+    let in_closure = handlers.first().is_some_and(|h| !h.body.is_empty());
+    let outer_can_fail = ctx.current_function_can_fail;
+    ctx.current_function_can_fail = outer_can_fail || in_closure;
+    let body_stmts = body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>();
+    ctx.current_function_can_fail = outer_can_fail;
+    let body_stmts: Vec<TokenStream> = body_stmts?;
+
+    if in_closure && body.iter().any(crate::rust_gen::control_flow_analysis::stmt_always_returns) {
+        return codegen_try_returning(body, body_stmts, handlers, finalbody, outer_can_fail, ctx);
+    }
 
     let returned: Vec<String> = if all_handlers_diverge(handlers) {
         new_names.into_iter().filter(|n| can_return_from_try(n, body, ctx)).collect()
@@ -232,6 +241,44 @@ pub(crate) fn codegen_try_stmt(
     };
 
     Ok(result)
+}
+
+/// try/except whose body always returns: the closure yields the returned
+/// value, which the function then returns; the handler runs on an error.
+fn codegen_try_returning(
+    body: &[HirStmt],
+    body_stmts: Vec<TokenStream>,
+    handlers: &[crate::hir::ExceptHandler],
+    finalbody: &Option<Vec<HirStmt>>,
+    outer_can_fail: bool,
+    ctx: &mut CodeGenContext,
+) -> Result<TokenStream> {
+    let handler = &handlers[0];
+    let handler_stmts: Vec<TokenStream> =
+        handler.body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>()?;
+    let finally_stmts: Vec<TokenStream> = match finalbody {
+        Some(stmts) => stmts.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>()?,
+        None => vec![],
+    };
+    let exc_ident = safe_ident(handler.name.as_deref().unwrap_or("_e"));
+    let body_stmts: Vec<TokenStream> =
+        body.iter().zip(body_stmts).map(|(s, t)| propagate_parse_error(s, t)).collect();
+    // In a fallible function the closure's value is already the Ok payload.
+    let ok_arm = if outer_can_fail { quote! { return Ok(value); } } else { quote! { return value; } };
+    Ok(quote! {
+        match (|| -> Result<_, Box<dyn std::error::Error>> {
+            #(#body_stmts)*
+        })() {
+            Ok(value) => {
+                #(#finally_stmts)*
+                #ok_arm
+            }
+            Err(#exc_ident) => {
+                #(#handler_stmts)*
+            }
+        }
+        #(#finally_stmts)*
+    })
 }
 
 /// Check if a closure/nested function captures outer scope variables.
