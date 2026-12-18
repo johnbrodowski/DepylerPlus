@@ -3,10 +3,10 @@
 //! Contains `impl RustCodeGen for HirStmt` dispatch and try/except codegen.
 
 use anyhow::Result;
-use proc_macro2::TokenStream;
+use proc_macro2::{TokenStream, TokenTree};
 use quote::quote;
 
-use crate::hir::{HirExpr, HirParam, HirStmt, Type};
+use crate::hir::{AssignTarget, ExceptHandler, HirExpr, HirParam, HirStmt, Type};
 use crate::rust_gen::context::{CodeGenContext, RustCodeGen, ToRustExpr};
 use crate::rust_gen::control_stmt_helpers::{
     codegen_break_stmt, codegen_continue_stmt, codegen_pass_stmt,
@@ -76,6 +76,71 @@ pub(crate) fn try_generate_subcommand_match(
     Ok(None)
 }
 
+/// Check that every handler leaves the enclosing block, so code after the try
+/// only runs when the body succeeded.
+fn all_handlers_diverge(handlers: &[ExceptHandler]) -> bool {
+    !handlers.is_empty()
+        && handlers.iter().all(|h| {
+            matches!(
+                h.body.last(),
+                Some(
+                    HirStmt::Return(_)
+                        | HirStmt::Raise { .. }
+                        | HirStmt::Break { .. }
+                        | HirStmt::Continue { .. }
+                )
+            )
+        })
+}
+
+/// Names first assigned at the top level of a try body.
+fn new_try_body_names(body: &[HirStmt], ctx: &CodeGenContext) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for stmt in body {
+        if let HirStmt::Assign { target: AssignTarget::Symbol(name), .. } = stmt {
+            if !ctx.is_declared(name) && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Whether a try-body name can be returned from the closure: it is known to be
+/// used later, is `Copy`, or is assigned last and so cannot have been moved.
+fn can_return_from_try(name: &str, body: &[HirStmt], ctx: &CodeGenContext) -> bool {
+    ctx.vars_used_later.contains(name)
+        || matches!(ctx.var_types.get(name), Some(Type::Int | Type::Float | Type::Bool))
+        || matches!(
+            body.last(),
+            Some(HirStmt::Assign { target: AssignTarget::Symbol(last), .. }) if last == name
+        )
+}
+
+/// Make `x = float(s)` / `x = int(s)` in a try body propagate the parse error
+/// with `?`, so the except branch runs instead of a panic or a silent default.
+fn propagate_parse_error(stmt: &HirStmt, tokens: TokenStream) -> TokenStream {
+    let is_cast = matches!(
+        stmt,
+        HirStmt::Assign { value: HirExpr::Call { func, .. }, .. } if func == "float" || func == "int"
+    );
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    if !is_cast || trees.len() < 4 {
+        return tokens;
+    }
+    let (head, tail) = trees.split_at(trees.len() - 4);
+    match tail {
+        [TokenTree::Punct(dot), TokenTree::Ident(method), TokenTree::Group(_), TokenTree::Punct(semi)]
+            if dot.as_char() == '.'
+                && semi.as_char() == ';'
+                && (method == "expect" || method == "unwrap_or_default") =>
+        {
+            quote! { #(#head)* ?; }
+        }
+        _ => tokens,
+    }
+}
+
 /// Generate a try/except statement (Python -> Rust Result/match).
 ///
 /// Converts Python try/except/finally into Rust match on Result.
@@ -87,9 +152,17 @@ pub(crate) fn codegen_try_stmt(
     finalbody: &Option<Vec<HirStmt>>,
     ctx: &mut CodeGenContext,
 ) -> Result<TokenStream> {
+    let new_names = new_try_body_names(body, ctx);
+
     // Generate body statements
     let body_stmts: Vec<TokenStream> =
         body.iter().map(|s| s.to_rust_tokens(ctx)).collect::<Result<Vec<_>>>()?;
+
+    let returned: Vec<String> = if all_handlers_diverge(handlers) {
+        new_names.into_iter().filter(|n| can_return_from_try(n, body, ctx)).collect()
+    } else {
+        vec![]
+    };
 
     // Generate handler bodies (use first handler as catch-all)
     let handler_stmts: Vec<TokenStream> = if let Some(handler) = handlers.first() {
@@ -115,6 +188,35 @@ pub(crate) fn codegen_try_stmt(
             #(#finally_stmts)*
         }
     } else {
+        let body_stmts: Vec<TokenStream> =
+            body.iter().zip(body_stmts).map(|(s, t)| propagate_parse_error(s, t)).collect();
+        if !returned.is_empty() {
+            let idents: Vec<_> = returned.iter().map(|n| safe_ident(n)).collect();
+            let pats = returned.iter().zip(&idents).map(|(n, id)| {
+                if ctx.mutable_vars.contains(n) {
+                    quote! { mut #id }
+                } else {
+                    quote! { #id }
+                }
+            });
+            let (pat, value) = if idents.len() == 1 {
+                (quote! { #(#pats)* }, quote! { #(#idents)* })
+            } else {
+                (quote! { (#(#pats),*) }, quote! { (#(#idents),*) })
+            };
+            return Ok(quote! {
+                let #pat = match (|| -> Result<_, Box<dyn std::error::Error>> {
+                    #(#body_stmts)*
+                    Ok(#value)
+                })() {
+                    Ok(values) => values,
+                    Err(#exc_ident) => {
+                        #(#handler_stmts)*
+                    }
+                };
+                #(#finally_stmts)*
+            });
+        }
         quote! {
             match (|| -> Result<(), Box<dyn std::error::Error>> {
                 #(#body_stmts)*
@@ -220,4 +322,23 @@ fn codegen_nested_function_def(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod try_hoist_tests {
+    fn transpile(code: &str) -> String {
+        let rust = crate::DepylerPipeline::new().transpile(code).expect("transpile");
+        rust.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn test_try_assigned_name_is_visible_after_try() {
+        let rust = transpile(
+            "def f(text: str) -> float:\n    try:\n        amount = float(text)\n    except ValueError:\n        return 0.0\n    return amount + 1.0\n",
+        );
+        assert!(rust.contains("amount=match(||->Result<_,"), "{rust}");
+        assert!(rust.contains("Ok(amount)"), "{rust}");
+        assert!(rust.contains(".parse::<f64>()?;"), "{rust}");
+        assert!(!rust.contains("parsefailed"), "{rust}");
+    }
 }
