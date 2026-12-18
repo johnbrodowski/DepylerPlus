@@ -184,6 +184,7 @@ pub mod direct_rules;
 mod direct_rules_convert; // DEPYLER-COVERAGE-95: Split from direct_rules.rs
 pub mod lsp;
 pub mod rust_gen;
+mod signature_inference;
 pub mod union_enum_gen;
 
 use anyhow::Result;
@@ -477,6 +478,7 @@ impl DepylerPipeline {
         let (mut hir, _type_env) = ast_bridge::AstBridge::new()
             .with_source(python_source.to_string())
             .python_to_hir(ast)?;
+        signature_inference::infer_signatures(&mut hir);
 
         // Apply const generic inference
         let mut const_inferencer = const_generic_inference::ConstGenericInferencer::new();
@@ -650,6 +652,7 @@ impl DepylerPipeline {
         let (mut hir, _type_env) = ast_bridge::AstBridge::new()
             .with_source(python_source.to_string())
             .python_to_hir(ast)?;
+        signature_inference::infer_signatures(&mut hir);
 
         // Apply const generic inference
         let mut const_inferencer = const_generic_inference::ConstGenericInferencer::new();
