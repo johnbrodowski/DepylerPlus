@@ -4087,6 +4087,13 @@ fn track_type_from_dict(
     type_annotation: &Option<Type>,
     ctx: &mut CodeGenContext,
 ) {
+    // Keep the type already worked out from how an empty dict is used later
+    if items.is_empty()
+        && type_annotation.is_none()
+        && matches!(ctx.var_types.get(var_name), Some(Type::Dict(_, v)) if **v != Type::Unknown)
+    {
+        return;
+    }
     let (key_type, val_type, is_optional) = if let Some(Type::Dict(k, v)) = type_annotation {
         (k.as_ref().clone(), v.as_ref().clone(), false)
     } else if let Some(Type::Optional(inner)) = type_annotation {

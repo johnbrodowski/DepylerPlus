@@ -42,6 +42,8 @@ pub struct ConstraintCollector {
     next_var: VarId,
     /// Function signatures for call-site inference
     function_signatures: HashMap<String, (Vec<VarId>, VarId)>, // (param_vars, return_var)
+    /// Names assigned so far in the current function
+    local_names: std::collections::HashSet<String>,
 }
 
 impl ConstraintCollector {
@@ -53,6 +55,7 @@ impl ConstraintCollector {
             param_type_vars: HashMap::new(),
             next_var: 0,
             function_signatures: HashMap::new(),
+            local_names: std::collections::HashSet::new(),
         }
     }
 
@@ -117,6 +120,7 @@ impl ConstraintCollector {
     fn collect_function(&mut self, func: &HirFunction) {
         // Clear local variable mappings for this function scope
         // (keep param mappings from registration)
+        self.local_names.clear();
 
         for stmt in &func.body {
             self.collect_statement(stmt, &func.name);
@@ -132,6 +136,7 @@ impl ConstraintCollector {
                 match target {
                     AssignTarget::Symbol(name) => {
                         let target_var = self.get_or_create_var(name);
+                        self.local_names.insert(name.clone());
 
                         // Constrain target = value
                         self.constraints.push(Constraint::Equality(
@@ -174,8 +179,7 @@ impl ConstraintCollector {
 
             HirStmt::If { condition, then_body, else_body } => {
                 let cond_var = self.collect_expr(condition);
-                // Condition must be Bool
-                self.constraints.push(Constraint::Instance(cond_var, Type::Bool));
+                self.constrain_condition(condition, cond_var);
 
                 for stmt in then_body {
                     self.collect_statement(stmt, func_name);
@@ -189,7 +193,7 @@ impl ConstraintCollector {
 
             HirStmt::While { condition, body } => {
                 let cond_var = self.collect_expr(condition);
-                self.constraints.push(Constraint::Instance(cond_var, Type::Bool));
+                self.constrain_condition(condition, cond_var);
 
                 for stmt in body {
                     self.collect_statement(stmt, func_name);
@@ -276,7 +280,7 @@ impl ConstraintCollector {
                 let cond_var = self.collect_expr(test);
                 let then_var = self.collect_expr(body);
                 let else_var = self.collect_expr(orelse);
-                self.constraints.push(Constraint::Instance(cond_var, Type::Bool));
+                self.constrain_condition(test, cond_var);
                 self.constraints.push(Constraint::Equality(
                     Type::UnificationVar(then_var),
                     Type::UnificationVar(else_var),
@@ -287,6 +291,16 @@ impl ConstraintCollector {
                 self.collect_slice_expr(base, start, stop, step)
             }
             _ => self.fresh_var(),
+        }
+    }
+
+    fn is_local(&self, expr: &HirExpr) -> bool {
+        matches!(expr, HirExpr::Var(name) if self.local_names.contains(name))
+    }
+
+    fn constrain_condition(&mut self, condition: &HirExpr, cond_var: VarId) {
+        if !self.is_local(condition) {
+            self.constraints.push(Constraint::Instance(cond_var, Type::Bool));
         }
     }
 
@@ -539,6 +553,11 @@ impl ConstraintCollector {
             self.constraints.push(Constraint::Instance(step_var, Type::Int));
         }
 
+        // A slice of a local keeps whatever type its value gave it
+        if self.is_local(base) {
+            return base_var;
+        }
+
         // DEPYLER-1173: Slicing is most commonly on String in Python
         self.constraints.push(Constraint::Instance(base_var, Type::String));
         self.constraints.push(Constraint::Instance(result_var, Type::String));
@@ -601,7 +620,7 @@ impl ConstraintCollector {
             if let Some((_, ret_var)) = self.function_signatures.get(func.name.as_str()) {
                 if matches!(func.ret_type, Type::Unknown) {
                     if let Some(inferred) = solution.get(ret_var) {
-                        if !matches!(inferred, Type::UnificationVar(_)) {
+                        if !is_unresolved(inferred) {
                             func.ret_type = inferred.clone();
                             applied_count += 1;
                         }
@@ -630,7 +649,7 @@ impl ConstraintCollector {
                     if type_annotation.is_none() {
                         if let Some(&var_id) = self.var_to_type_var.get(var_name) {
                             if let Some(inferred) = solution.get(&var_id) {
-                                if !matches!(inferred, Type::UnificationVar(_) | Type::Unknown) {
+                                if !is_unresolved(inferred) {
                                     *type_annotation = Some(inferred.clone());
                                     applied_count += 1;
                                 }
@@ -680,6 +699,16 @@ impl ConstraintCollector {
 impl Default for ConstraintCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// An unsolved type, or a dict or tuple with an unsolved part
+fn is_unresolved(ty: &Type) -> bool {
+    match ty {
+        Type::UnificationVar(_) | Type::Unknown => true,
+        Type::Dict(key, val) => is_unresolved(key) || is_unresolved(val),
+        Type::Tuple(items) => items.iter().any(is_unresolved),
+        _ => false,
     }
 }
 

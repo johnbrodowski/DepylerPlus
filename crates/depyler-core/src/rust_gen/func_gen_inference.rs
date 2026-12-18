@@ -115,14 +115,24 @@ fn preload_stmt_type_annotations(stmt: &HirStmt, ctx: &mut CodeGenContext) {
     }
 }
 
+/// A dict or tuple type that still has an unsolved part
+fn has_open_part(ty: &Type) -> bool {
+    let open = |t: &Type| matches!(t, Type::Unknown | Type::UnificationVar(_)) || has_open_part(t);
+    match ty {
+        Type::Dict(key, val) => open(key) || open(val),
+        Type::Tuple(items) => items.iter().any(open),
+        _ => false,
+    }
+}
+
 /// Compute effective return type, inferring from body if needed.
 fn compute_effective_return_type(func: &HirFunction, ctx: &mut CodeGenContext) -> Type {
     let mut effective_ret = func.ret_type.clone();
 
-    if matches!(effective_ret, Type::Unknown | Type::None) {
+    if matches!(effective_ret, Type::Unknown | Type::None) || has_open_part(&effective_ret) {
         // Try to infer return type from body
         if let Some(inferred) = infer_return_type_from_body_with_params(func, ctx) {
-            if !matches!(inferred, Type::Unknown) {
+            if !matches!(inferred, Type::Unknown) && !has_open_part(&inferred) {
                 effective_ret = inferred;
             }
         }
