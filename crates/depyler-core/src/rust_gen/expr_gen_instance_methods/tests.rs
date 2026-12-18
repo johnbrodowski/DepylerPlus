@@ -7472,6 +7472,31 @@ def sort_by_length():
 }
 
 #[test]
+fn test_list_sort_lambda_tuple_key_uses_field_access() {
+    let code = r#"
+def rank(d: dict[str, int]) -> list[tuple[str, int]]:
+    items = list(d.items())
+    items.sort(key=lambda kv: (-kv[1], kv[0]))
+    return items
+"#;
+    let rust: String = transpile(code).split_whitespace().collect();
+    assert!(rust.contains("items.sort_by_key(|kv|("), "output: {}", rust);
+    assert!(!rust.contains("move|kv"), "output: {}", rust);
+    assert!(!rust.contains("py_index(1"), "output: {}", rust);
+}
+
+#[test]
+fn test_list_sort_lambda_reverse_is_inlined() {
+    let code = r#"
+def rank(pairs: list[tuple[str, int]]) -> None:
+    pairs.sort(key=lambda p: p[1], reverse=True)
+"#;
+    let rust: String = transpile(code).split_whitespace().collect();
+    assert!(rust.contains("pairs.sort_by_key(|p|std::cmp::Reverse("), "output: {}", rust);
+    assert!(!rust.contains("py_index(1"), "output: {}", rust);
+}
+
+#[test]
 fn test_cov_list_sort_key_reverse() {
     let code = r#"
 def sort_by_length_desc():

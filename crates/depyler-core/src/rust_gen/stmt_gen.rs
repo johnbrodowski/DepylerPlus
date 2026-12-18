@@ -3912,8 +3912,11 @@ fn track_type_from_value_expr(
     }
 
     match value {
-        HirExpr::Call { func, .. } => {
+        HirExpr::Call { func, args, .. } => {
             track_type_from_call(var_name, func, type_annotation, ctx);
+            if func == "list" {
+                track_type_from_dict_items(var_name, args, ctx);
+            }
         }
         HirExpr::Binary { .. } => {
             if expr_infers_float(value, ctx) {
@@ -3967,6 +3970,23 @@ fn track_type_from_value_expr(
         _ => {
             track_type_from_catchall(var_name, value, ctx);
         }
+    }
+}
+
+/// Track `x = list(d.items())` as a list of (key, value) tuples when d is a known dict
+fn track_type_from_dict_items(var_name: &str, args: &[HirExpr], ctx: &mut CodeGenContext) {
+    let [HirExpr::MethodCall { object, method, .. }] = args else {
+        return;
+    };
+    let HirExpr::Var(dict_name) = object.as_ref() else {
+        return;
+    };
+    if method != "items" {
+        return;
+    }
+    if let Some(Type::Dict(key, val)) = ctx.var_types.get(dict_name) {
+        let item_type = Type::Tuple(vec![key.as_ref().clone(), val.as_ref().clone()]);
+        ctx.var_types.insert(var_name.to_string(), Type::List(Box::new(item_type)));
     }
 }
 

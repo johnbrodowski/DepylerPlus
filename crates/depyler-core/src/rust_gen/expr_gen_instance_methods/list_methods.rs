@@ -110,7 +110,7 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 }
                 Ok(parse_quote! { #object_expr.reverse() })
             }
-            "sort" => self.convert_list_sort(object_expr, arg_exprs, kwargs),
+            "sort" => self.convert_list_sort(object_expr, object, arg_exprs, kwargs),
             _ => bail!("Unknown list method: {}", method),
         }
     }
@@ -368,6 +368,7 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
     fn convert_list_sort(
         &mut self,
         object_expr: &syn::Expr,
+        object: &HirExpr,
         arg_exprs: &[syn::Expr],
         kwargs: &[(String, HirExpr)],
     ) -> Result<syn::Expr> {
@@ -388,6 +389,12 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             bail!("sort() does not accept positional arguments");
         }
 
+        if let Some(HirExpr::Lambda { params, body }) = key_func {
+            if let [param] = params.as_slice() {
+                return self.convert_list_sort_lambda(object_expr, object, param, body, reverse);
+            }
+        }
+
         match (key_func, reverse) {
             (Some(key_expr), false) => {
                 let key_rust = key_expr.to_rust_expr(self.ctx)?;
@@ -399,6 +406,56 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             }
             (None, false) => Ok(parse_quote! { #object_expr.sort() }),
             (None, true) => Ok(parse_quote! { #object_expr.sort_by(|a, b| b.cmp(a)) }),
+        }
+    }
+
+    /// Handle list.sort(key=lambda param: body) by inlining the lambda as the key closure.
+    /// The parameter takes the list's element type so tuple elements use field access.
+    fn convert_list_sort_lambda(
+        &mut self,
+        object_expr: &syn::Expr,
+        object: &HirExpr,
+        param: &str,
+        body: &HirExpr,
+        reverse: bool,
+    ) -> Result<syn::Expr> {
+        let elem_type = self.infer_iterable_element_type(object);
+        let saved_type = self.ctx.var_types.remove(param);
+        if let Some(elem_type) = elem_type.filter(|t| !matches!(t, Type::Unknown)) {
+            self.ctx.var_types.insert(param.to_string(), elem_type);
+        }
+        let key_result = self.convert_owned_sort_key(body);
+        self.ctx.var_types.remove(param);
+        if let Some(saved_type) = saved_type {
+            self.ctx.var_types.insert(param.to_string(), saved_type);
+        }
+
+        let key_body = key_result?;
+        let param_ident = crate::rust_gen::keywords::safe_ident(param);
+        if reverse {
+            Ok(
+                parse_quote! { #object_expr.sort_by_key(|#param_ident| std::cmp::Reverse(#key_body)) },
+            )
+        } else {
+            Ok(parse_quote! { #object_expr.sort_by_key(|#param_ident| #key_body) })
+        }
+    }
+
+    /// Convert a sort key to an owned value: the key closure only borrows the element,
+    /// so places read from it must be cloned.
+    fn convert_owned_sort_key(&mut self, key: &HirExpr) -> Result<syn::Expr> {
+        if let HirExpr::Tuple(elems) = key {
+            let keys = elems
+                .iter()
+                .map(|elem| self.convert_owned_sort_key(elem))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(parse_quote! { (#(#keys,)*) });
+        }
+        let key_expr = key.to_rust_expr(self.ctx)?;
+        if matches!(key, HirExpr::Var(_) | HirExpr::Index { .. } | HirExpr::Attribute { .. }) {
+            Ok(parse_quote! { #key_expr.clone() })
+        } else {
+            Ok(key_expr)
         }
     }
 
