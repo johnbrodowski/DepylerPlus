@@ -47,3 +47,20 @@ fn test_slicing_a_local_list_does_not_make_it_a_string() {
     let signature = out.split("fnhead(").nth(1).and_then(|rest| rest.split('{').next());
     assert!(signature.is_some_and(|sig| sig.contains("->Vec<")), "{out}");
 }
+
+#[test]
+fn test_types_follow_calls_between_unannotated_functions() {
+    let out = flat(
+        "def shout(text):\n    return text.upper()\n\ndef count(words):\n    n = 0\n    for w in words:\n        n += len(shout(w))\n    return n\n\ndef run():\n    return count(\"a b\".split())\n",
+    );
+    assert!(out.contains("fnshout(text:&str)->String"), "{out}");
+    assert!(out.contains("->i32"), "{out}");
+}
+
+#[test]
+fn test_optional_tuple_return_is_inferred() {
+    let out = flat(
+        "def pair(line):\n    parts = line.split(\",\")\n    if len(parts) != 2:\n        return None\n    return (parts[0], float(parts[1]))\n\ndef run():\n    return pair(\"a,1\")\n",
+    );
+    assert!(out.contains("->Option<(String,f64)>"), "{out}");
+}
