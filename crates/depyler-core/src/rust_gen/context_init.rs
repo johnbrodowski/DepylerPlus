@@ -341,6 +341,7 @@ pub(super) fn build_codegen_context<'a>(
         function_return_types: HashMap::new(),
         class_method_return_types: HashMap::new(),
         function_param_borrows: HashMap::new(),
+        emitted_ref_params: HashMap::new(),
         function_param_muts: HashMap::new(),
         function_param_defaults: HashMap::new(),
         class_field_defaults: analysis.class_field_defaults,

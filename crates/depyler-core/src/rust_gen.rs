@@ -872,6 +872,7 @@ mod tests {
             function_return_types: std::collections::HashMap::new(), // DEPYLER-0269: Track function return types
             class_method_return_types: std::collections::HashMap::new(), // DEPYLER-1007: Track class method return types
             function_param_borrows: std::collections::HashMap::new(), // DEPYLER-0270: Track parameter borrowing
+            emitted_ref_params: std::collections::HashMap::new(),
             function_param_muts: std::collections::HashMap::new(), // DEPYLER-0574: Track &mut parameters
             tuple_iter_vars: HashSet::new(), // DEPYLER-0307 Fix #9: Track tuple iteration variables
             iterator_vars: HashSet::new(), // DEPYLER-0520: Track variables assigned from iterators

@@ -62,6 +62,15 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                     } else {
                         false
                     }
+                } else if let HirExpr::MethodCall { object, method, args, .. } = operand {
+                    // `not line.strip()`: str-returning methods need `.is_empty()`
+                    method != "get"
+                        && (builtin_conversions::is_string_method_call(
+                            self.ctx, object, method, args,
+                        ) || matches!(
+                            method.as_str(),
+                            "join" | "capitalize" | "swapcase" | "casefold"
+                        ))
                 } else {
                     false
                 };

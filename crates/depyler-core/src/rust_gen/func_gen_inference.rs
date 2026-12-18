@@ -249,6 +249,14 @@ impl RustCodeGen for HirFunction {
 
         crate::rust_gen::analyze_mutable_vars(&self.body, ctx, &self.params);
         let params = codegen_function_params(self, &lifetime_result, ctx)?;
+        let ref_params = params
+            .iter()
+            .map(|p| {
+                matches!(syn::parse2::<syn::FnArg>(p.clone()), Ok(syn::FnArg::Typed(t))
+                    if matches!(t.ty.as_ref(), syn::Type::Reference(_)))
+            })
+            .collect();
+        ctx.emitted_ref_params.insert(self.name.clone(), ref_params);
 
         // Track parameter metadata
         for param in &self.params {

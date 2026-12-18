@@ -460,6 +460,7 @@ mod tests {
             function_return_types: std::collections::HashMap::new(),
             class_method_return_types: std::collections::HashMap::new(), // DEPYLER-1007
             function_param_borrows: std::collections::HashMap::new(),
+            emitted_ref_params: std::collections::HashMap::new(),
             tuple_iter_vars: std::collections::HashSet::new(),
             iterator_vars: std::collections::HashSet::new(), // DEPYLER-0520: Track iterator vars
             ref_params: std::collections::HashSet::new(),    // DEPYLER-0758: Track ref params
@@ -630,6 +631,7 @@ mod tests {
             function_return_types: std::collections::HashMap::new(),
             class_method_return_types: std::collections::HashMap::new(), // DEPYLER-1007
             function_param_borrows: std::collections::HashMap::new(),
+            emitted_ref_params: std::collections::HashMap::new(),
             tuple_iter_vars: HashSet::new(),
             iterator_vars: HashSet::new(), // DEPYLER-0520: Track iterator vars
             ref_params: HashSet::new(),    // DEPYLER-0758: Track ref params
@@ -797,6 +799,7 @@ mod tests {
             function_return_types: std::collections::HashMap::new(),
             class_method_return_types: std::collections::HashMap::new(), // DEPYLER-1007
             function_param_borrows: std::collections::HashMap::new(),
+            emitted_ref_params: std::collections::HashMap::new(),
             tuple_iter_vars: HashSet::new(),
             iterator_vars: HashSet::new(), // DEPYLER-0520: Track iterator vars
             ref_params: HashSet::new(),    // DEPYLER-0758: Track ref params
@@ -1213,6 +1216,7 @@ mod tests {
             function_return_types: std::collections::HashMap::new(),
             class_method_return_types: std::collections::HashMap::new(), // DEPYLER-1007
             function_param_borrows: std::collections::HashMap::new(),
+            emitted_ref_params: std::collections::HashMap::new(),
             tuple_iter_vars: HashSet::new(),
             iterator_vars: HashSet::new(), // DEPYLER-0520: Track iterator vars
             ref_params: HashSet::new(),    // DEPYLER-0758: Track ref params
