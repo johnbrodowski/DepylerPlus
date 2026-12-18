@@ -12,7 +12,8 @@ pub(super) fn fix_is_none_on_non_option(code: &str) -> String {
     }
 
     // DEPYLER-99MODE-E0308: Extract Option parameter names to skip them
-    let option_params = extract_option_params(code);
+    let mut option_params = extract_option_params(code);
+    collect_option_locals(code, &mut option_params);
 
     let mut result = String::with_capacity(code.len());
     for line in code.lines() {
@@ -54,6 +55,32 @@ pub(super) fn extract_option_params(code: &str) -> std::collections::HashSet<Str
         }
     }
     option_params
+}
+
+/// Insert the names of locals bound to a call of a function that returns an Option
+/// (directly or inside a Result), so their None checks are preserved.
+fn collect_option_locals(code: &str, names: &mut std::collections::HashSet<String>) {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut option_fns = std::collections::HashSet::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if !(trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ")) {
+            continue;
+        }
+        let (_, end) = collect_fn_signature(&lines, idx);
+        let ret = lines[end].rsplit_once("-> ").map_or("", |(_, ret)| ret);
+        if ret.starts_with("Option<") || ret.starts_with("Result<Option<") {
+            option_fns.extend(extract_fn_name_from_sig(trimmed));
+        }
+    }
+    for line in &lines {
+        let Some((lhs, rhs)) = line.trim().split_once(" = ") else { continue };
+        let callee = rhs.split('(').next().unwrap_or("");
+        if option_fns.contains(callee) {
+            let lhs = lhs.trim_start_matches("let ").trim_start_matches("mut ");
+            names.insert(lhs.split(':').next().unwrap_or(lhs).trim().to_string());
+        }
+    }
 }
 
 /// Collect the full function signature (may span multiple lines) starting at `start`.

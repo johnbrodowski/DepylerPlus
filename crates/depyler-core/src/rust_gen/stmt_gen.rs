@@ -4034,8 +4034,13 @@ fn track_type_from_call(
     ) {
         track_deque_constructor(var_name, func, type_annotation, ctx);
     } else if let Some(ret_type) = ctx.function_return_types.get(func) {
-        if matches!(ret_type, Type::List(_) | Type::Dict(_, _) | Type::Set(_) | Type::Tuple(_)) {
+        if matches!(
+            ret_type,
+            Type::List(_) | Type::Dict(_, _) | Type::Set(_) | Type::Tuple(_) | Type::Optional(_)
+        ) {
             ctx.var_types.insert(var_name.to_string(), ret_type.clone());
+            // A fresh assignment may be None again, so drop any earlier narrowing
+            ctx.narrowed_option_vars.remove(var_name);
         }
     } else if matches!(func, "search" | "match" | "find") {
         ctx.var_types.insert(var_name.to_string(), Type::Optional(Box::new(Type::Unknown)));
@@ -5866,6 +5871,7 @@ pub(crate) fn codegen_assign_tuple(
     }
 
     record_tuple_call_types(targets, value, ctx);
+    let value_expr = unwrap_optional_tuple(all_symbols.as_deref(), value, value_expr, ctx);
 
     match all_symbols {
         Some(symbols) => codegen_assign_tuple_symbols(symbols, value_expr, ctx),
@@ -5891,6 +5897,27 @@ fn record_tuple_call_types(targets: &[AssignTarget], value: &HirExpr, ctx: &mut 
             }
         }
     }
+}
+
+/// Unwrap an `Option<(..)>` variable before unpacking it (Python raises TypeError on None)
+/// and record the element types of the unpacked names.
+fn unwrap_optional_tuple(
+    symbols: Option<&[&str]>,
+    value: &HirExpr,
+    value_expr: syn::Expr,
+    ctx: &mut CodeGenContext,
+) -> syn::Expr {
+    let HirExpr::Var(name) = value else { return value_expr };
+    let Some(Type::Optional(inner)) = ctx.var_types.get(name).cloned() else { return value_expr };
+    let Type::Tuple(elems) = *inner else { return value_expr };
+    for (symbol, elem) in symbols.unwrap_or_default().iter().zip(elems) {
+        ctx.var_types.insert(symbol.to_string(), elem);
+    }
+    // Narrowed or if-let bound variables are already unwrapped by the expression generator
+    if ctx.narrowed_option_vars.contains(name) || ctx.option_unwrap_map.contains_key(name) {
+        return value_expr;
+    }
+    parse_quote! { #value_expr.expect("value is None") }
 }
 
 fn codegen_native_depyler_tuple_unpack(
@@ -13423,5 +13450,27 @@ def report(lines: list[str]) -> None:
         ctx.function_return_types.insert("pairs".to_string(), Type::List(Box::new(pair.clone())));
         let call = HirExpr::Call { func: "pairs".to_string(), args: vec![], kwargs: vec![] };
         assert_eq!(extract_iterator_element_type(&call, &ctx), Some(pair));
+    }
+
+    #[test]
+    fn test_optional_tuple_result_none_check_and_unpack() {
+        let code = r#"
+from typing import Optional, Tuple
+
+def parse_line(line: str) -> Optional[Tuple[str, float]]:
+    if line == "":
+        return None
+    return (line, 1.5)
+
+def amount_of(line: str) -> float:
+    parsed = parse_line(line)
+    if parsed is None:
+        return 0.0
+    category, amount = parsed
+    return amount
+"#;
+        let rust: String = transpile(code).split_whitespace().collect();
+        assert!(rust.contains("parsed.is_none()"), "output: {}", rust);
+        assert!(rust.contains("=parsed.expect("), "output: {}", rust);
     }
 }
