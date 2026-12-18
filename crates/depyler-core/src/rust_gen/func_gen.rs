@@ -2051,6 +2051,11 @@ pub(crate) fn infer_return_type_from_body_with_params(
         &ctx.function_return_types,
         &ctx.class_method_return_types,
     );
+    // Type empty containers from their later use before reading return types
+    crate::container_element_inference::refine_container_types_from_usage(
+        &func.body,
+        &mut var_types,
+    );
 
     // DEPYLER-1007: Collect return types with class method return type awareness
     // This enables proper return type inference for expressions like `p.distance_squared()`

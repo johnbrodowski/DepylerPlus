@@ -439,6 +439,7 @@ where
             f(then_body).or_else(|| else_body.as_ref().and_then(|b| f(b)))
         }
         HirStmt::While { body, .. } => f(body),
+        HirStmt::For { body, .. } => f(body),
         HirStmt::With { body, .. } => f(body),
         HirStmt::Try { body, handlers, orelse, finalbody } => f(body)
             .or_else(|| handlers.iter().find_map(|h| f(&h.body)))
