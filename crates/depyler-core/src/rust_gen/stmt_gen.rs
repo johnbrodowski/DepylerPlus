@@ -2678,6 +2678,20 @@ fn extract_glob_element_type(object: &HirExpr, ctx: &CodeGenContext) -> Option<T
     None
 }
 
+/// Extract element type from iterating a call: user functions by their declared
+/// return type, and order-only builtins by the element type of their argument.
+fn extract_call_element_type(func: &str, args: &[HirExpr], ctx: &CodeGenContext) -> Option<Type> {
+    match ctx.function_return_types.get(func) {
+        Some(Type::List(elem)) | Some(Type::Set(elem)) => Some(elem.as_ref().clone()),
+        Some(Type::Dict(key, _)) => Some(key.as_ref().clone()),
+        Some(_) => None,
+        None if matches!(func, "sorted" | "reversed" | "list") => {
+            args.first().and_then(|arg| extract_iterator_element_type(arg, ctx))
+        }
+        None => None,
+    }
+}
+
 /// Extract element type from an iterator expression (DEPYLER-0339)
 fn extract_iterator_element_type(iter: &HirExpr, ctx: &CodeGenContext) -> Option<Type> {
     match iter {
@@ -2692,6 +2706,7 @@ fn extract_iterator_element_type(iter: &HirExpr, ctx: &CodeGenContext) -> Option
         HirExpr::Call { func, args, .. } if func == "enumerate" => {
             args.first().and_then(|arg| extract_enumerate_element_type(arg, ctx))
         }
+        HirExpr::Call { func, args, .. } => extract_call_element_type(func, args, ctx),
         HirExpr::MethodCall { object, method, .. } if method == "glob" => {
             extract_glob_element_type(object.as_ref(), ctx)
         }
@@ -5850,9 +5865,31 @@ pub(crate) fn codegen_assign_tuple(
         }
     }
 
+    record_tuple_call_types(targets, value, ctx);
+
     match all_symbols {
         Some(symbols) => codegen_assign_tuple_symbols(symbols, value_expr, ctx),
         None => codegen_assign_tuple_indices(targets, value_expr, ctx),
+    }
+}
+
+/// Record target types when unpacking a user function that returns a known tuple type.
+fn record_tuple_call_types(targets: &[AssignTarget], value: &HirExpr, ctx: &mut CodeGenContext) {
+    let HirExpr::Call { func, .. } = value else {
+        return;
+    };
+    let Some(Type::Tuple(types)) = ctx.function_return_types.get(func).cloned() else {
+        return;
+    };
+    if types.len() != targets.len() {
+        return;
+    }
+    for (target, ty) in targets.iter().zip(types) {
+        if let AssignTarget::Symbol(name) = target {
+            if !matches!(ty, Type::Unknown) {
+                ctx.var_types.insert(name.clone(), ty);
+            }
+        }
     }
 }
 
@@ -13360,5 +13397,31 @@ def dict_len(d: dict) -> int:
 ";
         let rust = transpile(code);
         assert!(rust.contains("len()"), "output: {}", rust);
+    }
+
+    #[test]
+    fn test_tuple_unpack_call_types_reach_sorted_dict() {
+        let code = r#"
+def summarize(lines: list[str]) -> tuple[dict[str, float], int]:
+    totals: dict[str, float] = {}
+    return totals, 0
+
+def report(lines: list[str]) -> None:
+    totals, skipped = summarize(lines)
+    for category in sorted(totals):
+        print(f"{category}: {totals[category]}")
+"#;
+        let rust: String = transpile(code).split_whitespace().collect();
+        assert!(rust.contains("totals.keys().cloned()"), "output: {}", rust);
+        assert!(!rust.contains("totals.iter().cloned()"), "output: {}", rust);
+    }
+
+    #[test]
+    fn test_loop_over_call_types_tuple_targets() {
+        let mut ctx = CodeGenContext::default();
+        let pair = Type::Tuple(vec![Type::String, Type::Int]);
+        ctx.function_return_types.insert("pairs".to_string(), Type::List(Box::new(pair.clone())));
+        let call = HirExpr::Call { func: "pairs".to_string(), args: vec![], kwargs: vec![] };
+        assert_eq!(extract_iterator_element_type(&call, &ctx), Some(pair));
     }
 }
