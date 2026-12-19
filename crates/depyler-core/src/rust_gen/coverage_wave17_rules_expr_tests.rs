@@ -1026,7 +1026,7 @@ mod tests {
         let code = "def f() -> str:\n    return __file__";
         let result = transpile(code);
         assert!(!result.is_empty());
-        assert!(result.contains("file!"), "dunder file: {result}");
+        assert!(result.contains("current_exe"), "dunder file: {result}");
     }
 
     #[test]

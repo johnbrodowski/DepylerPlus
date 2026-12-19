@@ -406,6 +406,19 @@ pub struct CodeGenContext<'a> {
 }
 
 impl<'a> CodeGenContext<'a> {
+    /// Whether `expr` names a library with no Rust mapping, or a part of one
+    pub(crate) fn is_library_path(&self, expr: &crate::hir::HirExpr) -> bool {
+        match expr {
+            crate::hir::HirExpr::Var(name) => self.is_library(name),
+            crate::hir::HirExpr::Attribute { value, .. } => self.is_library_path(value),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_library(&self, name: &str) -> bool {
+        self.all_imported_modules.contains(name) && !self.imported_modules.contains_key(name)
+    }
+
     /// Enter a new lexical scope
     ///
     /// # Complexity
