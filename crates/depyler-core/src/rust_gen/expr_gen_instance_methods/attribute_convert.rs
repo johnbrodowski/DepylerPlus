@@ -14,7 +14,29 @@ use quote::{quote, ToTokens};
 use syn::{self, parse_quote};
 
 impl<'a, 'b> ExpressionConverter<'a, 'b> {
+    /// Path segments of `value` when it names part of an imported library that has no
+    /// mapping, such as `pygame` or `pygame.draw`.
+    pub(crate) fn unmapped_module_path(&self, value: &HirExpr) -> Option<Vec<syn::Ident>> {
+        match value {
+            HirExpr::Var(name) => (self.ctx.all_imported_modules.contains(name)
+                && !self.ctx.imported_modules.contains_key(name)
+                && !self.ctx.is_declared(name))
+            .then(|| vec![keywords::safe_ident(name)]),
+            HirExpr::Attribute { value, attr } => {
+                let mut path = self.unmapped_module_path(value)?;
+                path.push(keywords::safe_ident(attr));
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn convert_attribute(&mut self, value: &HirExpr, attr: &str) -> Result<syn::Expr> {
+        if let Some(path) = self.unmapped_module_path(value) {
+            let item = keywords::safe_ident(attr);
+            return Ok(parse_quote! { #(#path)::*::#item });
+        }
+
         // DEPYLER-1402: Handle type(x).__name__ pattern
         if attr == "__name__" {
             if let HirExpr::Call { func, args, .. } = value {

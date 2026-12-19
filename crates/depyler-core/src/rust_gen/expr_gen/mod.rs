@@ -146,10 +146,13 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         }
 
         // DEPYLER-0624: Handle Python's magic dunder variables
-        // __file__ gives the path to the current file → file!() macro
+        // __file__ is where the running program is; file!() would be the source path
+        // on whichever machine built it
         // __name__ gives the module name → "__main__" for main module
         if name == "__file__" {
-            return Ok(parse_quote! { file!() });
+            return Ok(parse_quote! {
+                std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()
+            });
         }
         if name == "__name__" {
             // In Rust binaries, this is always "__main__"

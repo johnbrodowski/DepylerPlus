@@ -2640,6 +2640,25 @@ fn extract_self_field_element_type(attr: &str, ctx: &CodeGenContext) -> Option<T
     })
 }
 
+/// `self.field` holding a list or set of numbers, strings, or tuples of them
+fn is_field_of_fixed_values(iter: &HirExpr, ctx: &CodeGenContext) -> bool {
+    fn fixed(ty: &Type) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String => true,
+            Type::Tuple(parts) => parts.iter().all(fixed),
+            _ => false,
+        }
+    }
+    let HirExpr::Attribute { value, attr } = iter else {
+        return false;
+    };
+    matches!(value.as_ref(), HirExpr::Var(name) if name == "self")
+        && matches!(
+            ctx.class_field_types.get(attr),
+            Some(Type::List(item) | Type::Set(item)) if fixed(item)
+        )
+}
+
 /// Extract element type from enumerate() call
 fn extract_enumerate_element_type(arg: &HirExpr, ctx: &CodeGenContext) -> Option<Type> {
     match arg {
@@ -3157,6 +3176,12 @@ pub(crate) fn codegen_for_stmt(
                 #iter_expr.as_array().unwrap_or(&vec![]).iter().cloned()
             };
         }
+    }
+
+    // A list kept on the object stays there. Its values are copied only when they
+    // cannot be changed through the loop variable, as Python would see the change
+    if is_field_of_fixed_values(iter, ctx) {
+        iter_expr = parse_quote! { #iter_expr.clone() };
     }
 
     ctx.enter_scope();
@@ -3768,8 +3793,9 @@ pub(crate) fn codegen_assign_stmt(
         AssignTarget::Index { base, index } => {
             codegen_assign_index(base, index, value_expr, value, ctx)
         }
-        AssignTarget::Attribute { value, attr } => {
-            codegen_assign_attribute(value, attr, value_expr, ctx)
+        AssignTarget::Attribute { value: base, attr } => {
+            let value_expr = wrap_optional_field(base, attr, value, value_expr, ctx);
+            codegen_assign_attribute(base, attr, value_expr, ctx)
         }
         AssignTarget::Tuple(targets) => {
             codegen_assign_tuple(targets, value, value_expr, type_annotation_tokens, ctx)
@@ -5818,6 +5844,29 @@ pub(crate) fn codegen_assign_index(
             index,
             ctx,
         ))
+    }
+}
+
+/// `self.field = Thing()` into an optional field stores `Some(Thing())`
+fn wrap_optional_field(
+    base: &HirExpr,
+    attr: &str,
+    value: &HirExpr,
+    value_expr: syn::Expr,
+    ctx: &CodeGenContext,
+) -> syn::Expr {
+    // Setup code builds the object under the name `self_`
+    let own = matches!(base, HirExpr::Var(name) if name == "self" || name == "self_");
+    let optional = matches!(ctx.class_field_types.get(attr), Some(Type::Optional(_)));
+    let builds = match value {
+        HirExpr::Call { func, .. } => ctx.class_names.contains(func),
+        HirExpr::MethodCall { object, .. } => ctx.is_library_path(object),
+        _ => false,
+    };
+    if own && optional && builds {
+        parse_quote!(Some(#value_expr))
+    } else {
+        value_expr
     }
 }
 

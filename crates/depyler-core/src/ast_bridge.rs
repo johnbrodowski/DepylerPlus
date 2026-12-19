@@ -5,6 +5,7 @@ use rustpython_ast::{self as ast};
 
 mod converters;
 mod properties;
+mod startup_globals;
 mod type_extraction;
 
 pub use converters::{ExprConverter, StmtConverter};
@@ -184,7 +185,7 @@ impl AstBridge {
         // DEPYLER-1216: Capture top-level statements for script-style Python
         let mut top_level_stmts = Vec::new();
 
-        for stmt in module.body {
+        for stmt in startup_globals::lift(module.body)? {
             match stmt {
                 ast::Stmt::FunctionDef(f) => {
                     functions.push(self.convert_function(f, false)?);
@@ -214,9 +215,11 @@ impl AstBridge {
                     if let Some(type_alias) = self.try_convert_type_alias(&assign)? {
                         type_aliases.push(type_alias);
                     } else {
-                        // Otherwise, treat as module-level constant
-                        if let Some(constant) = self.try_convert_constant(&assign)? {
-                            constants.push(constant);
+                        // `A, B = x, y` names several constants at once
+                        for single in split_assignment(&assign) {
+                            if let Some(constant) = self.try_convert_constant(&single)? {
+                                constants.push(constant);
+                            }
                         }
                     }
                 }
@@ -2177,6 +2180,44 @@ fn extract_docstring_and_body(body: Vec<ast::Stmt>) -> Result<(Option<String>, V
         body.into_iter().skip(start_index).filter_map(|stmt| convert_stmt(stmt).ok()).collect();
 
     Ok((docstring, filtered_body))
+}
+
+/// One assignment per name for `A, B = x, y`; any other assignment as it is.
+/// A value that reads one of the names depends on the order, so it is left alone.
+fn split_assignment(assign: &ast::StmtAssign) -> Vec<ast::StmtAssign> {
+    let (Some(ast::Expr::Tuple(names)), ast::Expr::Tuple(values), 1) =
+        (assign.targets.first(), assign.value.as_ref(), assign.targets.len())
+    else {
+        return vec![assign.clone()];
+    };
+    let ids: Vec<&str> = names
+        .elts
+        .iter()
+        .filter_map(|e| match e {
+            ast::Expr::Name(n) => Some(n.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let reads_target = |value: &ast::Expr| {
+        let text = format!("{value:?}");
+        ids.iter().any(|id| text.contains(&format!("Identifier(\"{id}\")")))
+    };
+    if ids.len() != names.elts.len()
+        || ids.len() != values.elts.len()
+        || values.elts.iter().any(reads_target)
+    {
+        return vec![assign.clone()];
+    }
+    names
+        .elts
+        .iter()
+        .zip(&values.elts)
+        .map(|(name, value)| ast::StmtAssign {
+            targets: vec![name.clone()],
+            value: Box::new(value.clone()),
+            ..assign.clone()
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -83,6 +83,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         if let Some(result) = self.try_convert_class_method_call(object, method, args)? {
             return Ok(result);
         }
+        if let Some(result) = self.try_convert_optional_field_method(object, method, args)? {
+            return Ok(result);
+        }
 
         // CB-200 Final: Hasher/Counter method dispatch
         if let Some(result) = self.try_convert_hasher_method(object, method, args)? {
@@ -253,6 +256,35 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         }
     }
 
+    /// A method of a library object held in an optional field
+    fn try_convert_optional_field_method(
+        &mut self,
+        object: &HirExpr,
+        method: &str,
+        args: &[HirExpr],
+    ) -> Result<Option<syn::Expr>> {
+        let HirExpr::Attribute { value, attr } = object else { return Ok(None) };
+        if !matches!(value.as_ref(), HirExpr::Var(name) if name == "self") {
+            return Ok(None);
+        }
+        let Some(Type::Optional(inner)) = self.ctx.class_field_types.get(attr) else {
+            return Ok(None);
+        };
+        let Type::Custom(class) = inner.as_ref() else { return Ok(None) };
+        let library = class.split([':', '.']).next().unwrap_or_default();
+        if !self.ctx.is_library(library) {
+            return Ok(None);
+        }
+        let object_expr = object.to_rust_expr(self.ctx)?;
+        let method_ident = crate::rust_gen::keywords::safe_ident(method);
+        let arg_exprs: Vec<syn::Expr> =
+            args.iter().map(|arg| arg.to_rust_expr(self.ctx)).collect::<Result<Vec<_>>>()?;
+        // Its own wording: a later text pass drops every expect("value is None")
+        Ok(Some(parse_quote! {
+            #object_expr.as_ref().expect("nothing is held").#method_ident(#(#arg_exprs),*)
+        }))
+    }
+
     /// CB-200 Final: Handle hasher.update() (not dict/set.update())
     fn try_convert_hasher_update(
         &mut self,
@@ -262,6 +294,7 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
     ) -> Result<Option<syn::Expr>> {
         if method != "update"
             || args.is_empty()
+            || matches!(object, HirExpr::Var(name) if name == "self")
             || self.is_dict_expr(object)
             || self.is_set_expr(object)
         {
@@ -326,6 +359,14 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         method: &str,
         args: &[HirExpr],
     ) -> Result<Option<syn::Expr>> {
+        // A call further down a library, such as pygame.draw.rect(...)
+        if let HirExpr::Attribute { .. } = object {
+            let Some(path) = self.unmapped_module_path(object) else { return Ok(None) };
+            let function = crate::rust_gen::keywords::safe_ident(method);
+            let arg_exprs: Vec<syn::Expr> =
+                args.iter().map(|arg| arg.to_rust_expr(self.ctx)).collect::<Result<Vec<_>>>()?;
+            return Ok(Some(parse_quote! { #(#path)::*::#function(#(#arg_exprs),*) }));
+        }
         let module_name = if let HirExpr::Var(name) = object { name } else { return Ok(None) };
 
         // Collections module constructors

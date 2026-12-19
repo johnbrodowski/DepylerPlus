@@ -296,7 +296,7 @@ mod coverage_wave23_func_class_tests;
 use crate::string_optimization::StringOptimizer;
 #[cfg(test)]
 use control_stmt_helpers::{codegen_break_stmt, codegen_continue_stmt, codegen_pass_stmt};
-use format::format_rust_code;
+pub(crate) use format::format_rust_code;
 #[cfg(test)]
 use stmt_gen::{
     codegen_assign_attribute, codegen_assign_index, codegen_assign_symbol, codegen_assign_tuple,
@@ -625,6 +625,9 @@ fn generate_rust_file_internal(
     register_module_constant_types(module, &mut ctx);
 
     // Phase 5: Convert classes and functions
+    // Classes are written before functions, so how each function takes its inputs
+    // has to be known first
+    func_gen_inference::record_signatures(&module.functions, &mut ctx)?;
     let (classes, adt_child_to_parent) =
         class_gen::convert_classes_to_rust(&module.classes, &mut ctx)?;
     ctx.adt_child_to_parent = adt_child_to_parent;

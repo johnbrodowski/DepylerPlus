@@ -476,19 +476,41 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             if let Some(Some(default_expr)) = defaults.get(i) {
                 let param_needs_borrow = self
                     .ctx
-                    .function_param_borrows
+                    .emitted_ref_params
                     .get(func)
+                    .or_else(|| self.ctx.function_param_borrows.get(func))
                     .and_then(|borrows| borrows.get(i).copied())
                     .unwrap_or(true);
 
                 if let Some(default_syn) =
                     Self::convert_default_literal(default_expr, param_needs_borrow)
+                        .or_else(|| self.convert_default_constant(default_expr, param_needs_borrow))
                 {
                     args.push(default_syn);
                 }
             }
         }
         args
+    }
+
+    /// A default that names a module constant
+    fn convert_default_constant(
+        &self,
+        default_expr: &HirExpr,
+        param_needs_borrow: bool,
+    ) -> Option<syn::Expr> {
+        let HirExpr::Var(name) = default_expr else {
+            return None;
+        };
+        let ty = self.ctx.module_constant_types.get(name)?;
+        let ident = crate::rust_gen::keywords::safe_ident(name);
+        Some(if param_needs_borrow {
+            parse_quote! { &#ident }
+        } else if matches!(ty, Type::String) {
+            parse_quote! { #ident.to_string() }
+        } else {
+            parse_quote! { #ident.clone() }
+        })
     }
 
     /// CB-200 Final: Convert a default literal expression to syn::Expr
@@ -639,7 +661,8 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
             if args.is_empty() {
                 bail!("path join requires at least 1 argument");
             }
-            let first = &args[0];
+            let lent = super::stdlib_os::lend_path_parts(args);
+            let first = &lent[0];
             if args.len() == 1 {
                 return Ok(Some(
                     parse_quote! { std::path::PathBuf::from(#first).to_string_lossy().to_string() },
@@ -663,7 +686,7 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 }
             }
             let mut result: syn::Expr = parse_quote! { std::path::PathBuf::from(#first) };
-            for part in &args[1..] {
+            for part in &lent[1..] {
                 result = parse_quote! { #result.join(#part) };
             }
             return Ok(Some(parse_quote! { #result.to_string_lossy().to_string() }));
@@ -863,9 +886,16 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
                 .copied()
                 .unwrap_or(false),
             HirExpr::Attribute { value, attr } => {
-                let is_args_field =
-                    if let HirExpr::Var(v) = value.as_ref() { v == "args" } else { false };
-                if is_args_field {
+                let owner = if let HirExpr::Var(v) = value.as_ref() { v.as_str() } else { "" };
+                if owner == "self" {
+                    // A field stays with its object, so lend it to a `&` input
+                    self.ctx
+                        .emitted_ref_params
+                        .get(func)
+                        .and_then(|flags| flags.get(param_idx))
+                        .copied()
+                        .unwrap_or(false)
+                } else if owner == "args" {
                     self.ctx
                         .function_param_borrows
                         .get(func)
@@ -1083,8 +1113,9 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
     ) -> syn::Expr {
         let param_expects_borrowed = self
             .ctx
-            .function_param_borrows
+            .emitted_ref_params
             .get(func)
+            .or_else(|| self.ctx.function_param_borrows.get(func))
             .and_then(|b| b.get(param_idx))
             .copied()
             .unwrap_or(true);

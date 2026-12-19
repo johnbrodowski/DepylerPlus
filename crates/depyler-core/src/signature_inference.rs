@@ -9,6 +9,7 @@ use crate::hir::{
     AssignTarget, BinOp, FStringPart, HirClass, HirExpr, HirModule, HirParam, HirStmt, Literal,
     Type, UnaryOp,
 };
+use crate::library_stubs::LibraryStubs;
 use std::collections::{HashMap, HashSet};
 
 /// Longest call chain the fixed point has to cross
@@ -27,6 +28,8 @@ struct Signatures {
     enums: HashSet<String>,
     properties: HashSet<String>,
     constants: Env,
+    /// Imported libraries whose types come from stubs
+    libraries: HashSet<String>,
 }
 
 /// State while walking one function body
@@ -37,8 +40,8 @@ struct Walk<'a> {
 }
 
 /// Fill in the unannotated parts of every signature and class in `module`
-pub fn infer_signatures(module: &mut HirModule) {
-    let mut sigs = collect(module);
+pub fn infer_signatures(module: &mut HirModule, stubs: &LibraryStubs) {
+    let mut sigs = collect(module, stubs);
     let mut envs: Vec<Env> = Vec::new();
     for _ in 0..MAX_ROUNDS {
         let before = sigs.clone();
@@ -65,8 +68,13 @@ pub fn infer_signatures(module: &mut HirModule) {
 }
 
 /// Start from what the source states
-fn collect(module: &HirModule) -> Signatures {
+fn collect(module: &HirModule, stubs: &LibraryStubs) -> Signatures {
     let mut sigs = Signatures::default();
+    sigs.libraries = stubs.libraries.clone();
+    sigs.classes = stubs.classes.clone();
+    sigs.returns = stubs.returns.clone();
+    sigs.fields = stubs.fields.clone();
+    sigs.params = stubs.returns.keys().map(|key| (key.clone(), Vec::new())).collect();
     for func in &module.functions {
         declare(&mut sigs, func.name.clone(), &func.params, &func.ret_type);
     }
@@ -98,7 +106,31 @@ fn collect(module: &HirModule) -> Signatures {
         let ty = constant.type_annotation.clone().unwrap_or_else(|| walk.expr(&constant.value));
         sigs.constants.insert(constant.name.clone(), ty);
     }
+    type_from_defaults(module, &mut sigs);
     sigs
+}
+
+/// An unannotated input holds the same kind of value as its default
+fn type_from_defaults(module: &HirModule, sigs: &mut Signatures) {
+    let functions = module.functions.iter().map(|f| (f.name.clone(), &f.params));
+    let methods = module.classes.iter().flat_map(|class| {
+        class.methods.iter().map(|m| (format!("{}.{}", class.name, m.name), &m.params))
+    });
+    let all: Vec<_> = functions.chain(methods).collect();
+    for (key, params) in all {
+        for (index, param) in params.iter().enumerate() {
+            let Some(default) = param.default.as_ref().filter(|_| param.ty == Type::Unknown)
+            else {
+                continue;
+            };
+            let ty = Walk::new(sigs, Env::new()).expr(default);
+            if ty != Type::None && is_known(&ty) {
+                if let Some(slot) = sigs.params.get_mut(&key).and_then(|p| p.get_mut(index)) {
+                    *slot = ty;
+                }
+            }
+        }
+    }
 }
 
 fn declare(sigs: &mut Signatures, key: String, params: &[HirParam], ret: &Type) {
@@ -518,7 +550,25 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The dotted path of `expr` when it names part of a stubbed library
+    fn library_path(&self, expr: &HirExpr) -> Option<String> {
+        match expr {
+            HirExpr::Var(name) => (self.sigs.libraries.contains(name)
+                && !self.env.contains_key(name))
+            .then(|| name.clone()),
+            HirExpr::Attribute { value, attr } => {
+                Some(format!("{}.{attr}", self.library_path(value)?))
+            }
+            _ => None,
+        }
+    }
+
     fn method(&mut self, object: &HirExpr, method: &str, args: &[HirExpr]) -> Type {
+        if let Some(path) = self.library_path(object) {
+            self.exprs(args);
+            let key = format!("{path}.{method}");
+            return self.sigs.returns.get(&key).cloned().unwrap_or(Type::Unknown);
+        }
         let owner = self.expr(object);
         let types = self.exprs(args);
         let first = types.first().cloned().unwrap_or(Type::Unknown);

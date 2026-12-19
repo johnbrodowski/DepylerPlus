@@ -11,6 +11,17 @@ use crate::rust_gen::context::ToRustExpr;
 use anyhow::{bail, Result};
 use syn::parse_quote;
 
+/// Joining only reads the parts; lend variables so they can be used again
+pub(crate) fn lend_path_parts(parts: &[syn::Expr]) -> Vec<syn::Expr> {
+    parts
+        .iter()
+        .map(|e| match e {
+            syn::Expr::Path(_) => parse_quote! { &#e },
+            _ => e.clone(),
+        })
+        .collect()
+}
+
 impl<'a, 'b> ExpressionConverter<'a, 'b> {
     /// Try to convert os.path module method calls
     /// DEPYLER-STDLIB-OSPATH: Path manipulation and file system operations
@@ -80,12 +91,13 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         if arg_exprs.is_empty() {
             bail!("os.path.join() requires at least 1 argument");
         }
-        let first = &arg_exprs[0];
+        let parts = lend_path_parts(arg_exprs);
+        let first = &parts[0];
         if arg_exprs.len() == 1 {
             return Ok(parse_quote! { std::path::PathBuf::from(#first) });
         }
         let mut result: syn::Expr = parse_quote! { std::path::PathBuf::from(#first) };
-        for part in &arg_exprs[1..] {
+        for part in &parts[1..] {
             result = parse_quote! { #result.join(#part) };
         }
         Ok(parse_quote! { #result.to_string_lossy().to_string() })

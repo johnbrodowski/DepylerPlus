@@ -212,6 +212,45 @@ fn map_python_error_to_rust(error_type_str: &str) -> String {
     }
 }
 
+/// Which of the written inputs are references
+fn reference_flags(params: &[proc_macro2::TokenStream]) -> Vec<bool> {
+    params
+        .iter()
+        .map(|p| {
+            matches!(syn::parse2::<syn::FnArg>(p.clone()), Ok(syn::FnArg::Typed(t))
+                if matches!(t.ty.as_ref(), syn::Type::Reference(_)))
+        })
+        .collect()
+}
+
+/// Record each function's defaults and reference inputs before any call to it is written
+pub(crate) fn record_signatures(
+    functions: &[HirFunction],
+    ctx: &mut CodeGenContext,
+) -> Result<()> {
+    for func in functions {
+        let defaults = func.params.iter().map(|p| p.default.clone()).collect();
+        ctx.function_param_defaults.insert(func.name.clone(), defaults);
+        // Command handlers have their inputs rewritten while they are written
+        if func.name.starts_with("cmd_") || func.name.starts_with("handle_") {
+            continue;
+        }
+        ctx.var_types.clear();
+        ctx.slice_params.clear();
+        let mut lifetimes = LifetimeInference::new();
+        let lifetime_result = lifetimes
+            .apply_elision_rules(func, ctx.type_mapper)
+            .unwrap_or_else(|| lifetimes.analyze_function(func, ctx.type_mapper));
+        crate::rust_gen::analyze_mutable_vars(&func.body, ctx, &func.params);
+        let params = codegen_function_params(func, &lifetime_result, ctx)?;
+        ctx.emitted_ref_params.insert(func.name.clone(), reference_flags(&params));
+    }
+    ctx.var_types.clear();
+    ctx.slice_params.clear();
+    ctx.mutable_vars.clear();
+    Ok(())
+}
+
 impl RustCodeGen for HirFunction {
     fn to_rust_tokens(&self, ctx: &mut CodeGenContext) -> Result<proc_macro2::TokenStream> {
         ctx.var_types.clear();
@@ -259,14 +298,7 @@ impl RustCodeGen for HirFunction {
 
         crate::rust_gen::analyze_mutable_vars(&self.body, ctx, &self.params);
         let params = codegen_function_params(self, &lifetime_result, ctx)?;
-        let ref_params = params
-            .iter()
-            .map(|p| {
-                matches!(syn::parse2::<syn::FnArg>(p.clone()), Ok(syn::FnArg::Typed(t))
-                    if matches!(t.ty.as_ref(), syn::Type::Reference(_)))
-            })
-            .collect();
-        ctx.emitted_ref_params.insert(self.name.clone(), ref_params);
+        ctx.emitted_ref_params.insert(self.name.clone(), reference_flags(&params));
 
         // Track parameter metadata
         for param in &self.params {

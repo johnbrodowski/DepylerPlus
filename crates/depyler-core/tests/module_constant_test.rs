@@ -72,3 +72,20 @@ fn optional_tuple_field_is_unwrapped_and_compared() {
     assert!(code.contains("Some(head)==food.position"), "{code}");
     assert!(code.contains(r#".expect("valueisNone").0"#), "{code}");
 }
+
+#[test]
+fn several_constants_named_on_one_line_are_all_kept() {
+    let out = flat(
+        r#"
+CELL = 24
+COLS, ROWS = 30, 22
+WIDTH, HEIGHT = COLS * CELL, ROWS * CELL + 56
+
+def area() -> int:
+    return WIDTH * HEIGHT + COLS + ROWS
+"#,
+    );
+    for name in ["COLS:i32=30", "ROWS:i32=22", "WIDTH:", "HEIGHT:"] {
+        assert!(out.contains(&format!("const{name}")) || out.contains(&format!("static{name}")), "{name}: {out}");
+    }
+}

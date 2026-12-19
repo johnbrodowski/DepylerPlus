@@ -184,6 +184,8 @@ pub mod direct_rules;
 mod direct_rules_convert; // DEPYLER-COVERAGE-95: Split from direct_rules.rs
 pub mod lsp;
 pub mod rust_gen;
+mod library_layer;
+mod library_stubs;
 mod signature_inference;
 pub mod union_enum_gen;
 
@@ -292,6 +294,12 @@ pub struct DepylerPipeline {
     mcp_client: LazyMcpClient,
     #[serde(skip_serializing_if = "Option::is_none")]
     debug_config: Option<debug::DebugConfig>,
+    /// Folder holding `<library>/*.pyi` type stubs, such as a site-packages folder
+    #[serde(skip)]
+    stubs_dir: Option<std::path::PathBuf>,
+    /// Folder holding the Rust stand-ins of libraries, as `<library>/src/lib.rs`
+    #[serde(skip)]
+    layers_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,7 +371,40 @@ impl DepylerPipeline {
             verifier: None,
             mcp_client: LazyMcpClient::default(),
             debug_config: None,
+            stubs_dir: std::env::var_os("DEPYLER_STUBS").map(Into::into),
+            layers_dir: std::env::var_os("DEPYLER_LAYERS").map(Into::into),
         }
+    }
+
+    /// Read types of unmapped libraries from the stubs under `dir`
+    pub fn with_stubs_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.stubs_dir = Some(dir.into());
+        self
+    }
+
+    /// Fit library calls to the signatures of the stand-ins under `dir`
+    pub fn with_layers_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.layers_dir = Some(dir.into());
+        self
+    }
+
+    fn fit_library_calls(&self, code: String, imports: &[String]) -> String {
+        let Some(dir) = &self.layers_dir else { return code };
+        match library_layer::adapt(&code, dir, imports.iter().map(String::as_str)) {
+            Some(adapted) => rust_gen::format_rust_code(adapted),
+            None => code,
+        }
+    }
+
+    fn library_stubs(&self, module: &hir::HirModule) -> library_stubs::LibraryStubs {
+        let Some(dir) = &self.stubs_dir else { return Default::default() };
+        let mapped = module_mapper::ModuleMapper::new();
+        let imports = module
+            .imports
+            .iter()
+            .filter(|i| i.items.is_empty() && mapped.get_mapping(&i.module).is_none())
+            .map(|i| i.module.as_str());
+        library_stubs::LibraryStubs::load(dir, imports)
     }
 
     pub fn with_verification(mut self) -> Self {
@@ -478,7 +519,12 @@ impl DepylerPipeline {
         let (mut hir, _type_env) = ast_bridge::AstBridge::new()
             .with_source(python_source.to_string())
             .python_to_hir(ast)?;
-        signature_inference::infer_signatures(&mut hir);
+        let stubs = self.library_stubs(&hir);
+        let imports: Vec<String> = hir.imports.iter().map(|i| i.module.clone()).collect();
+        signature_inference::infer_signatures(&mut hir, &stubs);
+        if let Some(dir) = &self.layers_dir {
+            library_layer::chain_keywords(&mut hir, dir, &imports);
+        }
 
         // Apply const generic inference
         let mut const_inferencer = const_generic_inference::ConstGenericInferencer::new();
@@ -641,7 +687,9 @@ impl DepylerPipeline {
         };
 
         // Generate Rust code with dependencies
-        rust_gen::generate_rust_file(&optimized_hir, &self.transpiler.type_mapper)
+        let (rust_code, dependencies) =
+            rust_gen::generate_rust_file(&optimized_hir, &self.transpiler.type_mapper)?;
+        Ok((self.fit_library_calls(rust_code, &imports), dependencies))
     }
 
     pub fn transpile(&self, python_source: &str) -> Result<String> {
@@ -652,7 +700,12 @@ impl DepylerPipeline {
         let (mut hir, _type_env) = ast_bridge::AstBridge::new()
             .with_source(python_source.to_string())
             .python_to_hir(ast)?;
-        signature_inference::infer_signatures(&mut hir);
+        let stubs = self.library_stubs(&hir);
+        let imports: Vec<String> = hir.imports.iter().map(|i| i.module.clone()).collect();
+        signature_inference::infer_signatures(&mut hir, &stubs);
+        if let Some(dir) = &self.layers_dir {
+            library_layer::chain_keywords(&mut hir, dir, &imports);
+        }
 
         // Apply const generic inference
         let mut const_inferencer = const_generic_inference::ConstGenericInferencer::new();
@@ -818,6 +871,7 @@ impl DepylerPipeline {
         // DEPYLER-0384: generate_rust_file now returns (code, dependencies)
         let (rust_code, _dependencies) =
             rust_gen::generate_rust_file(&optimized_hir, &self.transpiler.type_mapper)?;
+        let rust_code = self.fit_library_calls(rust_code, &imports);
 
         Ok(rust_code)
     }

@@ -1243,7 +1243,8 @@ fn extract_let_var_name(let_trimmed: &str) -> String {
 
 /// Check if `var_name` appears in any line after index `close` in the given lines.
 fn is_var_used_after(lines: &[&str], close: usize, var_name: &str) -> bool {
-    (close + 1..lines.len()).any(|k| lines[k].trim().contains(var_name))
+    let is_name = |c: char| c.is_alphanumeric() || c == '_';
+    lines[close + 1..].iter().any(|line| line.split(|c| !is_name(c)).any(|word| word == var_name))
 }
 
 /// Try to hoist a let-binding out of a with-block at line `i`.
@@ -1254,6 +1255,11 @@ fn is_var_used_after(lines: &[&str], close: usize, var_name: &str) -> bool {
 fn try_hoist_with_block(lines: &[&str], i: usize, result: &mut Vec<String>) -> Option<usize> {
     let trimmed = lines[i].trim();
     if trimmed != "{" || i + 1 >= lines.len() {
+        return None;
+    }
+    // A block used as a value, as in `f((\n{`, is not a `with` block
+    let before = lines[..i].iter().rev().map(|l| l.trim()).find(|l| !l.is_empty());
+    if before.is_some_and(|l| !l.ends_with([';', '{', '}'])) {
         return None;
     }
 

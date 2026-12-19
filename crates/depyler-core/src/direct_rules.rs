@@ -1621,7 +1621,7 @@ fn convert_method_to_impl_item(
         Some(g) => g.mutates_self(class, method),
         None => method_mutates_self(method),
     };
-    let inputs = build_method_inputs(method, type_mapper, fields, mutates)?;
+    let inputs = build_method_inputs(method, type_mapper, fields, mutates, gen.is_some())?;
 
     let effective_ret_type = infer_effective_return_type(method, fields);
     let rust_ret_type = type_mapper.map_type(&effective_ret_type);
@@ -1752,11 +1752,23 @@ fn build_method_inputs(
     type_mapper: &TypeMapper,
     fields: &[HirField],
     mutates: bool,
+    generates_body: bool,
 ) -> Result<syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>> {
     let mut inputs = syn::punctuated::Punctuated::new();
     build_method_self_param(method, &mut inputs, mutates);
 
     for param in &method.params {
+        // A generated body may use the parameter, so it keeps its name and gets the
+        // same type a plain function gives an unknown one.
+        if generates_body
+            && matches!(param.ty, Type::Unknown)
+            && !should_param_be_self_type(&param.name, &method.body, fields)
+        {
+            let ident = make_ident(&param.name);
+            let ty = rust_type_to_syn_type(&type_mapper.map_type(&param.ty))?;
+            inputs.push(parse_quote! { #ident: &#ty });
+            continue;
+        }
         if matches!(param.ty, Type::Unknown)
             && should_param_be_self_type(&param.name, &method.body, fields)
         {
