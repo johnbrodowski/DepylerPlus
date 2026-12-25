@@ -1,0 +1,17 @@
+{
+  "ticket": "DEPYLER-ENGINE-TERNARY",
+  "title": "Do not force incompatible expected type in ternary expression inference",
+  "requires": [
+    "Python source contains a conditional expression `a if cond else b` whose joined branch type does not fit an earlier pass's narrower expected type (e.g. `None` or `str`)"
+  ],
+  "ensures": [
+    "In depyler-engine `if_value`, `want` is only adopted as the ternary result type when `self.fits(&ty, want)` holds; otherwise the joined branch type `ty` is returned so the caller's type flow can widen the target variable (e.g. to `Optional` or `Any`)",
+    "All 25 existing depyler-engine program tests continue to pass without regression",
+    "Untyped programs with ternary expressions yielding `Expr | None` or `float | int` passed to polymorphic slots convert cleanly"
+  ],
+  "invariants": [
+    "No silent type narrowing or loss of Python semantics in conditional expressions",
+    "All existing depyler-engine invariants remain satisfied"
+  ],
+  "verification": "cargo test --offline -p depyler-engine (25/25 passing) and end-to-end MiniSQL transpile/compile/diff"
+}
