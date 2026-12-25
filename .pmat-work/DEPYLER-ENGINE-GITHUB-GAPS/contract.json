@@ -1,0 +1,19 @@
+{
+  "ticket": "DEPYLER-ENGINE-GITHUB-GAPS",
+  "title": "Add str.format(), collections.namedtuple, and built-in subclass support to depyler-engine",
+  "requires": [
+    "Python source calls `str.format(*args, **kwargs)`, defines/subclasses `collections.namedtuple(...)`, or subclasses built-in types such as `str`, `int`, `list`, `dict`"
+  ],
+  "ensures": [
+    "`str.format()` supports positional `{}`, explicit `{0}`, keyword `{name}`, escaped `{{`/`}}`, conversions `!s`/`!r`, and Python format specs via `py::format`",
+    "`collections.namedtuple` definitions (`X = namedtuple(...)` and `class X(namedtuple(...)):`) generate tuple-like classes with named fields, positional construction, equality, hashing, ordering, and `_replace`",
+    "All 25 existing `depyler-engine` program tests continue to pass without regression",
+    "Real-world GitHub Python apps (`blackjack.py`, `tiny.py`, `sunfish.py`, `lispy.py`) advance cleanly through conversion with verified behavior"
+  ],
+  "invariants": [
+    "Existing f-string and dataclass semantics remain unchanged",
+    "Unsupported constructs still report exact line numbers rather than silently miscompiling",
+    "64-bit integer overflow checks remain active"
+  ],
+  "verification": "cargo test --offline -p depyler-engine (25/25+) and end-to-end tests on GitHub apps"
+}

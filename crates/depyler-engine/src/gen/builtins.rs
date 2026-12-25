@@ -6,7 +6,7 @@ use super::*;
 /// The arguments of a built-in: positional ones, then named ones
 pub struct Given {
     pub at: Vec<Arg>,
-    named: Vec<Arg>,
+    pub named: Vec<Arg>,
     pub offset: u32,
 }
 impl Given {
@@ -224,6 +224,17 @@ impl Gen {
                 }
                 let Some((first, rest)) = parts.split_first() else { return self.no(g.offset, "chain of nothing") };
                 (rest.iter().fold(first.clone(), |all, one| format!("{all}.chain({one})")), self.t.see(&part))
+            }
+            "itertools.count" => {
+                let start = match g.get(0, "start") {
+                    Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                    None => "0i64".to_string(),
+                };
+                let step = match g.get(1, "step") {
+                    Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                    None => "1i64".to_string(),
+                };
+                (format!("std::iter::successors(Some({start}), move |x| x.checked_add({step}))"), Ty::Int)
             }
             _ => return Ok(None),
         }))

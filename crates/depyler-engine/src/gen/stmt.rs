@@ -292,7 +292,9 @@ impl Gen {
     }
 
     fn assign_stmt(&mut self, targets: &'static [Expr], value: X) -> R<String> {
-        if self.cx.func == 0 && targets.iter().any(|t| name_of(t).is_some_and(|n| self.m.aliases.contains_key(n))) {
+        if self.cx.func == 0
+            && targets.iter().any(|t| name_of(t).is_some_and(|n| self.m.aliases.contains_key(n) || self.m.class_ids.contains_key(n)))
+        {
             return Ok(String::new());
         }
         let hint = self.hint_for(&targets[0]);
@@ -427,6 +429,22 @@ impl Gen {
                 return Ok(out);
             }
             return self.no(offset, "unpacking a tuple of another size");
+        }
+        if let (None, Ty::Class(c)) = (star, &ty) {
+            if self.class(*c).is_namedtuple {
+                let field_names: Vec<String> = self.class(*c).fields.iter().map(|f| f.name.clone()).collect();
+                if field_names.len() == elts.len() {
+                    let v = self.temp("nt");
+                    out = format!("let {v} = {};\n", value.own());
+                    for (e, fname) in elts.iter().zip(&field_names) {
+                        let fval = self.read_field(&E::place(v.clone(), ty.clone()), *c, fname)?;
+                        out.push_str(&self.assign_to(e, fval)?);
+                        out.push('\n');
+                    }
+                    return Ok(out);
+                }
+                return self.no(offset, "unpacking a namedtuple of another size");
+            }
         }
         if ty == Ty::Unknown {
             for e in elts {
@@ -1231,7 +1249,13 @@ impl Gen {
             .names
             .iter()
             .filter(|(name, _)| !f.params.iter().any(|p| p.name == **name) && !self.cx.inline.contains(*name))
-            .filter(|(name, _)| id != 0 || !(self.is_global(name) || self.m.top_funcs.contains_key(*name) || self.m.aliases.contains_key(*name)))
+            .filter(|(name, _)| {
+                id != 0
+                    || !(self.is_global(name)
+                        || self.m.top_funcs.contains_key(*name)
+                        || self.m.aliases.contains_key(*name)
+                        || self.m.class_ids.contains_key(*name))
+            })
             .map(|(name, l)| (l.first, name.clone()))
             .collect();
         names.sort();
