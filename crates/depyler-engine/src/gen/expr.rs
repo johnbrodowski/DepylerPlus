@@ -1037,6 +1037,17 @@ impl Gen {
         if seen == Ty::Unknown {
             return Ok(E::unknown());
         }
+        if let Ty::Class(cid) = seen {
+            if let Some(base) = self.class(cid).builtin_base.clone() {
+                if matches!(base.as_str(), "str" | "list") {
+                    let (a, b, c) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?, self.bound(s.step.as_deref())?);
+                    return match base.as_str() {
+                        "str" => Ok(E::atom(self.up(&format!("{}.__inner().get().slice({a}, {b}, {c})", obj.head())), Ty::Str)),
+                        _ => Ok(E::atom(self.up(&format!("{}.__inner().slice({a}, {b}, {c})", obj.head())), list(Ty::Any))),
+                    };
+                }
+            }
+        }
         if !matches!(seen, Ty::List(_) | Ty::Str | Ty::VTuple(_) | Ty::Any) {
             return self.no(offset, format!("a slice of {}", self.show(&seen)));
         }
