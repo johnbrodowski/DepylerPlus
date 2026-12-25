@@ -1,0 +1,17 @@
+//! The support code written into every converted program as `mod py`.
+//! It is also compiled here so mistakes in it show up in this crate.
+include!("core.rs");
+pub mod extra;
+pub mod files;
+pub mod heap;
+pub mod json;
+pub mod regex;
+
+/// Whether this names one of Python's built-in exceptions
+pub fn is_exception(name: &str) -> bool {
+    name == "BaseException" || EXCEPTIONS.iter().any(|(n, _)| *n == name)
+}
+/// Whether one built-in exception is a kind of another
+pub fn exception_is(name: &str, wanted: &str) -> bool {
+    builtin_exc_is(EXCEPTIONS.iter().find(|(n, _)| *n == name).map_or("BaseException", |(n, _)| *n), wanted)
+}

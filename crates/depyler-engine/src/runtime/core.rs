@@ -1,0 +1,3138 @@
+// Support code for converted Python programs.
+//
+// Lists, dictionaries, sets and objects are shared handles: cloning one gives
+// a second name for the same value, exactly as assignment does in Python.
+use std::cell::{Cell as StdCell, OnceCell, RefCell};
+use std::cmp::Ordering;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+pub type Res<T> = Result<T, Exc>;
+
+// ---------------------------------------------------------------- text ----
+
+/// A Python string: cheap to copy, indexed by character
+#[derive(Clone)]
+pub enum Str {
+    Lit(&'static str),
+    Heap(Rc<StrObj>),
+}
+
+#[derive(Clone)]
+pub struct StrObj {
+    text: String,
+    ascii: bool,
+    offsets: OnceCell<Vec<u32>>,
+}
+
+/// A string literal
+pub const fn s(text: &'static str) -> Str {
+    Str::Lit(text)
+}
+
+impl From<String> for Str {
+    fn from(text: String) -> Str {
+        let ascii = text.is_ascii();
+        Str::Heap(Rc::new(StrObj { text, ascii, offsets: OnceCell::new() }))
+    }
+}
+
+impl From<&str> for Str {
+    fn from(text: &str) -> Str {
+        Str::from(text.to_string())
+    }
+}
+
+impl std::ops::Deref for Str {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Str::Lit(text) => text,
+            Str::Heap(obj) => &obj.text,
+        }
+    }
+}
+
+impl AsRef<std::path::Path> for Str {
+    fn as_ref(&self) -> &std::path::Path {
+        std::path::Path::new(&**self)
+    }
+}
+
+impl std::fmt::Display for Str {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for Str {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&str_repr(self))
+    }
+}
+
+impl PartialEq for Str {
+    fn eq(&self, other: &Str) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialEq<&str> for Str {
+    fn eq(&self, other: &&str) -> bool {
+        **self == **other
+    }
+}
+
+impl PartialOrd for Str {
+    fn partial_cmp(&self, other: &Str) -> Option<Ordering> {
+        Some((**self).cmp(&**other))
+    }
+}
+
+/// Every single ASCII character, so indexing does not allocate
+static ASCII: &str = "\0\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f";
+
+fn char_str(c: char) -> Str {
+    let code = c as usize;
+    if code < 128 {
+        Str::Lit(&ASCII[code..=code])
+    } else {
+        Str::from(c.to_string())
+    }
+}
+
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+impl Str {
+    fn ascii(&self) -> bool {
+        match self {
+            Str::Lit(text) => text.is_ascii(),
+            Str::Heap(obj) => obj.ascii,
+        }
+    }
+
+    pub fn count_chars(&self) -> usize {
+        if self.ascii() {
+            str::len(self)
+        } else {
+            self.chars().count()
+        }
+    }
+
+    pub fn length(&self) -> i64 {
+        self.count_chars() as i64
+    }
+
+    /// Byte position of character `i`
+    fn byte_at(&self, i: usize) -> usize {
+        if self.ascii() {
+            return i.min(str::len(self));
+        }
+        let find = || self.char_indices().map(|(b, _)| b as u32).collect::<Vec<u32>>();
+        let at = |table: &Vec<u32>| table.get(i).map_or(str::len(self), |b| *b as usize);
+        match self {
+            Str::Lit(_) => at(&find()),
+            Str::Heap(obj) => at(obj.offsets.get_or_init(find)),
+        }
+    }
+
+    pub fn at(&self, i: i64) -> Res<Str> {
+        let n = self.count_chars();
+        let i = index_in(i, n).ok_or_else(|| Exc::new("IndexError", "string index out of range"))?;
+        let c = self[self.byte_at(i)..].chars().next().unwrap_or('\0');
+        Ok(char_str(c))
+    }
+
+    pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Str> {
+        let n = self.count_chars();
+        if step.unwrap_or(1) == 1 {
+            let (a, b) = slice_range(start, stop, n);
+            return Ok(if a >= b { s("") } else { Str::from(&self[self.byte_at(a)..self.byte_at(b)]) });
+        }
+        let chars: Vec<char> = self.chars().collect();
+        let picked = slice_indexes(start, stop, step, n)?;
+        Ok(Str::from(picked.into_iter().map(|i| chars[i]).collect::<String>()))
+    }
+
+    pub fn iter(&self) -> std::vec::IntoIter<Str> {
+        self.chars().map(char_str).collect::<Vec<Str>>().into_iter()
+    }
+
+    pub fn add(&self, other: &Str) -> Str {
+        let mut text = String::with_capacity(str::len(self) + str::len(other));
+        text.push_str(self);
+        text.push_str(other);
+        Str::from(text)
+    }
+
+    /// `self += other`, reusing the buffer when nobody else holds it
+    pub fn push(&mut self, other: &Str) {
+        if let Str::Heap(obj) = self {
+            if let Some(obj) = Rc::get_mut(obj) {
+                obj.text.push_str(other);
+                obj.ascii = obj.ascii && other.ascii();
+                obj.offsets = OnceCell::new();
+                return;
+            }
+        }
+        *self = self.add(other);
+    }
+
+    pub fn times(&self, n: i64) -> Str {
+        Str::from(self.repeat(n.max(0) as usize))
+    }
+
+    pub fn has(&self, part: &Str) -> bool {
+        self.contains(&**part)
+    }
+
+    pub fn lower(&self) -> Str {
+        Str::from(self.to_lowercase())
+    }
+    pub fn upper(&self) -> Str {
+        Str::from(self.to_uppercase())
+    }
+    pub fn capitalize(&self) -> Str {
+        let mut chars = self.chars();
+        let first: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        Str::from(first + &chars.as_str().to_lowercase())
+    }
+    pub fn swapcase(&self) -> Str {
+        let flip = |c: char| -> String {
+            if c.is_uppercase() { c.to_lowercase().collect() } else { c.to_uppercase().collect() }
+        };
+        Str::from(self.chars().map(flip).collect::<String>())
+    }
+    pub fn title(&self) -> Str {
+        let (mut out, mut inside) = (String::new(), false);
+        for c in self.chars() {
+            if inside { out.extend(c.to_lowercase()) } else { out.extend(c.to_uppercase()) }
+            inside = c.is_alphabetic();
+        }
+        Str::from(out)
+    }
+
+    pub fn strip(&self, chars: Option<&Str>) -> Str {
+        self.lstrip(chars).rstrip(chars)
+    }
+    pub fn lstrip(&self, chars: Option<&Str>) -> Str {
+        Str::from(match chars {
+            Some(set) => self.trim_start_matches(|c| set.contains(c)),
+            None => self.trim_start_matches(is_space),
+        })
+    }
+    pub fn rstrip(&self, chars: Option<&Str>) -> Str {
+        Str::from(match chars {
+            Some(set) => self.trim_end_matches(|c| set.contains(c)),
+            None => self.trim_end_matches(is_space),
+        })
+    }
+    pub fn removeprefix(&self, part: &Str) -> Str {
+        self.strip_prefix(&**part).map_or(self.clone(), Str::from)
+    }
+    pub fn removesuffix(&self, part: &Str) -> Str {
+        self.strip_suffix(&**part).map_or(self.clone(), Str::from)
+    }
+
+    pub fn split(&self, sep: Option<&Str>, limit: i64) -> Res<List<Str>> {
+        let limit = if limit < 0 { usize::MAX } else { limit as usize };
+        let Some(sep) = sep else {
+            let (mut out, mut rest) = (Vec::new(), self.trim_start_matches(is_space));
+            while !rest.is_empty() {
+                if out.len() == limit {
+                    out.push(Str::from(rest));
+                    break;
+                }
+                let end = rest.find(is_space).unwrap_or(rest.len());
+                out.push(Str::from(&rest[..end]));
+                rest = rest[end..].trim_start_matches(is_space);
+            }
+            return Ok(List::new(out));
+        };
+        if sep.is_empty() {
+            return Err(Exc::new("ValueError", "empty separator"));
+        }
+        Ok(List::new(self.splitn(limit.saturating_add(1), &**sep).map(Str::from).collect()))
+    }
+    pub fn rsplit(&self, sep: Option<&Str>, limit: i64) -> Res<List<Str>> {
+        if limit < 0 {
+            return self.split(sep, -1);
+        }
+        let limit = limit as usize;
+        let mut out: Vec<Str> = Vec::new();
+        if let Some(sep) = sep {
+            if sep.is_empty() {
+                return Err(Exc::new("ValueError", "empty separator"));
+            }
+            out = self.rsplitn(limit + 1, &**sep).map(Str::from).collect();
+        } else {
+            let mut rest = self.trim_end_matches(is_space);
+            while !rest.is_empty() {
+                if out.len() == limit {
+                    out.push(Str::from(rest));
+                    break;
+                }
+                let start = rest.char_indices().rev().find(|(_, c)| is_space(*c)).map_or(0, |(i, c)| i + c.len_utf8());
+                out.push(Str::from(&rest[start..]));
+                rest = rest[..start].trim_end_matches(is_space);
+            }
+        }
+        out.reverse();
+        Ok(List::new(out))
+    }
+    pub fn splitlines(&self, keep: bool) -> List<Str> {
+        let (mut out, mut rest): (Vec<Str>, &str) = (Vec::new(), self);
+        while !rest.is_empty() {
+            let at = rest.find(['\n', '\r']);
+            let (end, skip) = match at {
+                None => (rest.len(), 0),
+                Some(i) if rest[i..].starts_with("\r\n") => (i, 2),
+                Some(i) => (i, 1),
+            };
+            out.push(Str::from(&rest[..if keep { end + skip } else { end }]));
+            rest = &rest[end + skip..];
+        }
+        List::new(out)
+    }
+    pub fn partition(&self, sep: &Str) -> (Str, Str, Str) {
+        match self.split_once(&**sep) {
+            Some((a, b)) => (Str::from(a), sep.clone(), Str::from(b)),
+            None => (self.clone(), s(""), s("")),
+        }
+    }
+    pub fn rpartition(&self, sep: &Str) -> (Str, Str, Str) {
+        match self.rsplit_once(&**sep) {
+            Some((a, b)) => (Str::from(a), sep.clone(), Str::from(b)),
+            None => (s(""), s(""), self.clone()),
+        }
+    }
+    pub fn join(&self, parts: impl Iterator<Item = Str>) -> Str {
+        let mut out = String::new();
+        for (i, part) in parts.enumerate() {
+            if i > 0 {
+                out.push_str(self);
+            }
+            out.push_str(&part);
+        }
+        Str::from(out)
+    }
+    pub fn swap(&self, old: &Str, new: &Str, limit: i64) -> Str {
+        Str::from(if limit < 0 { self.replace(&**old, new) } else { self.replacen(&**old, new, limit as usize) })
+    }
+    pub fn starts(&self, part: &Str) -> bool {
+        self.starts_with(&**part)
+    }
+    pub fn ends(&self, part: &Str) -> bool {
+        self.ends_with(&**part)
+    }
+    /// `find`, or -1; positions count characters
+    pub fn position(&self, part: &Str, start: Option<i64>, stop: Option<i64>, last: bool) -> i64 {
+        let (a, b) = slice_range(start, stop, self.count_chars());
+        if a > b {
+            return -1;
+        }
+        let (a, b) = (self.byte_at(a), self.byte_at(b));
+        let view = &self[a..b];
+        let hit = if last { view.rfind(&**part) } else { view.find(&**part) };
+        hit.map_or(-1, |i| self[..a + i].chars().count() as i64)
+    }
+    pub fn index_of(&self, part: &Str, last: bool) -> Res<i64> {
+        match self.position(part, None, None, last) {
+            -1 => Err(Exc::new("ValueError", "substring not found")),
+            i => Ok(i),
+        }
+    }
+    pub fn count_of(&self, part: &Str) -> i64 {
+        if part.is_empty() { self.length() + 1 } else { self.matches(&**part).count() as i64 }
+    }
+    fn all_chars(&self, test: impl Fn(char) -> bool) -> bool {
+        !self.is_empty() && self.chars().all(test)
+    }
+    pub fn isdigit(&self) -> bool {
+        self.all_chars(|c| c.is_ascii_digit() || (!c.is_ascii() && c.is_numeric() && !c.is_alphabetic()))
+    }
+    pub fn isalpha(&self) -> bool {
+        self.all_chars(char::is_alphabetic)
+    }
+    pub fn isalnum(&self) -> bool {
+        self.all_chars(char::is_alphanumeric)
+    }
+    pub fn isspace(&self) -> bool {
+        self.all_chars(is_space)
+    }
+    pub fn isupper(&self) -> bool {
+        self.chars().any(char::is_uppercase) && !self.chars().any(char::is_lowercase)
+    }
+    pub fn islower(&self) -> bool {
+        self.chars().any(char::is_lowercase) && !self.chars().any(char::is_uppercase)
+    }
+    pub fn isidentifier(&self) -> bool {
+        let first = self.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic());
+        first && self.chars().all(|c| c == '_' || c.is_alphanumeric())
+    }
+    pub fn ljust(&self, width: i64, fill: &Str) -> Str {
+        Str::from(pad(self, width.max(0) as usize, '<', fill.chars().next().unwrap_or(' ')))
+    }
+    pub fn rjust(&self, width: i64, fill: &Str) -> Str {
+        Str::from(pad(self, width.max(0) as usize, '>', fill.chars().next().unwrap_or(' ')))
+    }
+    pub fn center(&self, width: i64, fill: &Str) -> Str {
+        // Python puts the odd space on the left only when the width is odd
+        let (n, width) = (self.count_chars(), width.max(0) as usize);
+        let gap = width.saturating_sub(n);
+        let left = gap / 2 + (gap & width & 1);
+        let fill = fill.chars().next().unwrap_or(' ');
+        let side = |k: usize| std::iter::repeat(fill).take(k).collect::<String>();
+        Str::from(side(left) + self + &side(gap - left))
+    }
+    pub fn zfill(&self, width: i64) -> Str {
+        let zeros = (width.max(0) as usize).saturating_sub(self.count_chars());
+        let (sign, rest) = match self.strip_prefix(['+', '-']) {
+            Some(rest) => (&self[..1], rest),
+            None => ("", &**self),
+        };
+        Str::from(format!("{sign}{}{rest}", "0".repeat(zeros)))
+    }
+    pub fn expandtabs(&self, size: i64) -> Str {
+        let (mut out, mut col) = (String::new(), 0i64);
+        for c in self.chars() {
+            match c {
+                '\t' if size > 0 => {
+                    let gap = size - col % size;
+                    out.push_str(&" ".repeat(gap as usize));
+                    col += gap;
+                }
+                '\n' | '\r' => {
+                    out.push(c);
+                    col = 0;
+                }
+                _ => {
+                    out.push(c);
+                    col += 1;
+                }
+            }
+        }
+        Str::from(out)
+    }
+}
+
+/// The quoted form Python's `repr` gives
+pub fn str_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let mut out = String::from(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 32 || c as u32 == 127 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+// -------------------------------------------------------------- indexes ----
+
+fn index_in(i: i64, n: usize) -> Option<usize> {
+    let i = if i < 0 { i + n as i64 } else { i };
+    (0..n as i64).contains(&i).then_some(i as usize)
+}
+
+fn clamp_index(i: i64, n: usize) -> usize {
+    (if i < 0 { i + n as i64 } else { i }).clamp(0, n as i64) as usize
+}
+
+fn slice_range(start: Option<i64>, stop: Option<i64>, n: usize) -> (usize, usize) {
+    (start.map_or(0, |i| clamp_index(i, n)), stop.map_or(n, |i| clamp_index(i, n)))
+}
+
+fn slice_indexes(start: Option<i64>, stop: Option<i64>, step: Option<i64>, n: usize) -> Res<Vec<usize>> {
+    let step = step.unwrap_or(1);
+    if step == 0 {
+        return Err(Exc::new("ValueError", "slice step cannot be zero"));
+    }
+    if step > 0 {
+        let (a, b) = slice_range(start, stop, n);
+        return Ok((a..b.max(a)).step_by(step as usize).collect());
+    }
+    let n = n as i64;
+    let fix = |i: i64| (if i < 0 { i + n } else { i }).clamp(-1, n - 1);
+    let (mut i, end) = (start.map_or(n - 1, fix), stop.map_or(-1, fix));
+    let mut out = Vec::new();
+    while i > end {
+        out.push(i as usize);
+        i += step;
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------- the common trait ----
+
+/// What every Python value can do
+pub trait Py: Clone + 'static {
+    fn repr(&self) -> String;
+    fn py_str(&self) -> String {
+        self.repr()
+    }
+    fn truthy(&self) -> bool {
+        true
+    }
+    fn py_eq(&self, other: &Self) -> bool;
+    /// `is`
+    fn same(&self, other: &Self) -> bool {
+        self.py_eq(other)
+    }
+    fn py_hash(&self) -> u64 {
+        panic!("TypeError: unhashable type: '{}'", self.type_name())
+    }
+    fn py_cmp(&self, _other: &Self) -> Res<Ordering> {
+        let name = self.type_name();
+        Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{name}' and '{name}'")))
+    }
+    fn to_value(&self) -> Value;
+    fn from_value(value: &Value) -> Res<Self>;
+    fn type_name(&self) -> String;
+    fn py_format(&self, spec: &str) -> Res<String> {
+        if spec.is_empty() {
+            return Ok(self.py_str());
+        }
+        Err(Exc::new("TypeError", &format!("unsupported format string passed to {}.__format__", self.type_name())))
+    }
+}
+
+pub fn str<T: Py>(value: &T) -> Str {
+    Str::from(value.py_str())
+}
+pub fn repr<T: Py>(value: &T) -> Str {
+    Str::from(value.repr())
+}
+pub fn truthy<T: Py>(value: &T) -> bool {
+    value.truthy()
+}
+pub fn eq<T: Py>(a: &T, b: &T) -> bool {
+    a.py_eq(b)
+}
+pub fn same<T: Py>(a: &T, b: &T) -> bool {
+    a.same(b)
+}
+pub fn lt<T: Py>(a: &T, b: &T) -> Res<bool> {
+    Ok(a.py_cmp(b)? == Ordering::Less)
+}
+pub fn le<T: Py>(a: &T, b: &T) -> Res<bool> {
+    Ok(a.py_cmp(b)? != Ordering::Greater)
+}
+pub fn format<T: Py>(value: &T, spec: &str) -> Res<Str> {
+    value.py_format(spec).map(Str::from)
+}
+pub fn cast<T: Py>(value: &Value) -> Res<T> {
+    T::from_value(value)
+}
+pub fn value<T: Py>(value: &T) -> Value {
+    value.to_value()
+}
+pub fn type_name<T: Py>(value: &T) -> Str {
+    Str::from(value.type_name())
+}
+pub fn hash<T: Py>(value: &T) -> i64 {
+    (value.py_hash() >> 1) as i64
+}
+
+fn wrong_type<T>(want: &str, got: &Value) -> Res<T> {
+    Err(Exc::new("TypeError", &format!("expected {want}, got {}", got.type_name())))
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+impl Py for () {
+    fn repr(&self) -> String {
+        "None".to_string()
+    }
+    fn truthy(&self) -> bool {
+        false
+    }
+    fn py_eq(&self, _: &()) -> bool {
+        true
+    }
+    fn py_hash(&self) -> u64 {
+        7
+    }
+    fn to_value(&self) -> Value {
+        Value::None
+    }
+    fn from_value(value: &Value) -> Res<()> {
+        if value.is_none() { Ok(()) } else { wrong_type("None", value) }
+    }
+    fn type_name(&self) -> String {
+        "NoneType".to_string()
+    }
+}
+
+impl Py for bool {
+    fn repr(&self) -> String {
+        (if *self { "True" } else { "False" }).to_string()
+    }
+    fn truthy(&self) -> bool {
+        *self
+    }
+    fn py_eq(&self, other: &bool) -> bool {
+        self == other
+    }
+    fn py_hash(&self) -> u64 {
+        (*self as i64).py_hash()
+    }
+    fn py_cmp(&self, other: &bool) -> Res<Ordering> {
+        Ok(self.cmp(other))
+    }
+    fn to_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+    fn from_value(value: &Value) -> Res<bool> {
+        if let Value::Bool(b) = value { Ok(*b) } else { wrong_type("bool", value) }
+    }
+    fn type_name(&self) -> String {
+        "bool".to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        if spec.is_empty() { Ok(self.repr()) } else { (*self as i64).py_format(spec) }
+    }
+}
+
+impl Py for i64 {
+    fn repr(&self) -> String {
+        self.to_string()
+    }
+    fn truthy(&self) -> bool {
+        *self != 0
+    }
+    fn py_eq(&self, other: &i64) -> bool {
+        self == other
+    }
+    fn py_hash(&self) -> u64 {
+        mix(0, *self as u64)
+    }
+    fn py_cmp(&self, other: &i64) -> Res<Ordering> {
+        Ok(self.cmp(other))
+    }
+    fn to_value(&self) -> Value {
+        Value::Int(*self)
+    }
+    fn from_value(value: &Value) -> Res<i64> {
+        match value {
+            Value::Int(i) => Ok(*i),
+            Value::Bool(b) => Ok(*b as i64),
+            _ => wrong_type("int", value),
+        }
+    }
+    fn type_name(&self) -> String {
+        "int".to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        format_int(*self, spec)
+    }
+}
+
+impl Py for f64 {
+    fn repr(&self) -> String {
+        float_repr(*self)
+    }
+    fn truthy(&self) -> bool {
+        *self != 0.0
+    }
+    fn py_eq(&self, other: &f64) -> bool {
+        self == other
+    }
+    fn py_hash(&self) -> u64 {
+        if self.fract() == 0.0 && self.abs() < 9e18 { (*self as i64).py_hash() } else { mix(1, self.to_bits()) }
+    }
+    fn py_cmp(&self, other: &f64) -> Res<Ordering> {
+        Ok(self.partial_cmp(other).unwrap_or(Ordering::Equal))
+    }
+    fn to_value(&self) -> Value {
+        Value::Float(*self)
+    }
+    fn from_value(value: &Value) -> Res<f64> {
+        match value {
+            Value::Float(f) => Ok(*f),
+            Value::Int(i) => Ok(*i as f64),
+            Value::Bool(b) => Ok(*b as i64 as f64),
+            _ => wrong_type("float", value),
+        }
+    }
+    fn type_name(&self) -> String {
+        "float".to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        format_float(*self, spec)
+    }
+}
+
+impl Py for Str {
+    fn repr(&self) -> String {
+        str_repr(self)
+    }
+    fn py_str(&self) -> String {
+        self.to_string()
+    }
+    fn truthy(&self) -> bool {
+        !self.is_empty()
+    }
+    fn py_eq(&self, other: &Str) -> bool {
+        self == other
+    }
+    fn py_hash(&self) -> u64 {
+        self.as_bytes().chunks(8).fold(str::len(self) as u64, |h, chunk| {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            mix(h, u64::from_le_bytes(word))
+        })
+    }
+    fn py_cmp(&self, other: &Str) -> Res<Ordering> {
+        Ok((**self).cmp(&**other))
+    }
+    fn to_value(&self) -> Value {
+        Value::Str(self.clone())
+    }
+    fn from_value(value: &Value) -> Res<Str> {
+        if let Value::Str(text) = value { Ok(text.clone()) } else { wrong_type("str", value) }
+    }
+    fn type_name(&self) -> String {
+        "str".to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        format_str(self, spec)
+    }
+}
+
+impl<T: Py> Py for Option<T> {
+    fn repr(&self) -> String {
+        self.as_ref().map_or("None".to_string(), T::repr)
+    }
+    fn py_str(&self) -> String {
+        self.as_ref().map_or("None".to_string(), T::py_str)
+    }
+    fn truthy(&self) -> bool {
+        self.as_ref().is_some_and(T::truthy)
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.py_eq(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn py_hash(&self) -> u64 {
+        self.as_ref().map_or(7, T::py_hash)
+    }
+    fn py_cmp(&self, other: &Self) -> Res<Ordering> {
+        match (self, other) {
+            (Some(a), Some(b)) => a.py_cmp(b),
+            _ => {
+                let (a, b) = (self.type_name(), other.type_name());
+                Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{a}' and '{b}'")))
+            }
+        }
+    }
+    fn to_value(&self) -> Value {
+        self.as_ref().map_or(Value::None, T::to_value)
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        if value.is_none() { Ok(None) } else { T::from_value(value).map(Some) }
+    }
+    fn type_name(&self) -> String {
+        self.as_ref().map_or("NoneType".to_string(), T::type_name)
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        match self {
+            Some(v) => v.py_format(spec),
+            None => ().py_format(spec),
+        }
+    }
+}
+
+/// The value inside an optional one, or Python's error for using None
+pub fn some<T>(value: Option<T>) -> Res<T> {
+    value.ok_or_else(|| Exc::new("TypeError", "'NoneType' object cannot be used here"))
+}
+
+/// The value whose attribute is being read, or Python's error for None
+pub fn of_none<T>(value: Option<T>, name: &str) -> Res<T> {
+    value.ok_or_else(|| no_attribute("NoneType", name))
+}
+
+macro_rules! tuple_py {
+    ($n:literal; $($t:ident $i:tt),+) => {
+        impl<$($t: Py),+> Py for ($($t,)+) {
+            fn repr(&self) -> String {
+                let parts = [$(self.$i.repr()),+];
+                if parts.len() == 1 { format!("({},)", parts[0]) } else { format!("({})", parts.join(", ")) }
+            }
+            fn py_eq(&self, other: &Self) -> bool {
+                $(self.$i.py_eq(&other.$i))&&+
+            }
+            fn py_hash(&self) -> u64 {
+                let mut h = $n;
+                $(h = mix(h, self.$i.py_hash());)+
+                h
+            }
+            fn py_cmp(&self, other: &Self) -> Res<Ordering> {
+                $(if !self.$i.py_eq(&other.$i) { return self.$i.py_cmp(&other.$i); })+
+                Ok(Ordering::Equal)
+            }
+            fn to_value(&self) -> Value {
+                Value::Tuple(Tup::new(vec![$(self.$i.to_value()),+]))
+            }
+            fn from_value(value: &Value) -> Res<Self> {
+                match value {
+                    Value::Tuple(t) if t.0.len() == $n => Ok(($($t::from_value(&t.0[$i])?,)+)),
+                    _ => wrong_type(concat!("tuple of ", $n), value),
+                }
+            }
+            fn type_name(&self) -> String {
+                "tuple".to_string()
+            }
+        }
+    };
+}
+tuple_py!(1; A 0);
+tuple_py!(2; A 0, B 1);
+tuple_py!(3; A 0, B 1, C 2);
+tuple_py!(4; A 0, B 1, C 2, D 3);
+tuple_py!(5; A 0, B 1, C 2, D 3, E 4);
+tuple_py!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+tuple_py!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+tuple_py!(8; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+macro_rules! func_py {
+    ($($a:ident),*) => {
+        impl<R: 'static, $($a: 'static),*> Py for Rc<dyn Fn($($a),*) -> Res<R>> {
+            fn repr(&self) -> String {
+                "<function>".to_string()
+            }
+            fn py_eq(&self, other: &Self) -> bool {
+                Rc::ptr_eq(self, other)
+            }
+            fn py_hash(&self) -> u64 {
+                Rc::as_ptr(self) as *const u8 as u64
+            }
+            fn to_value(&self) -> Value {
+                Value::Func(Rc::new(self.clone()))
+            }
+            fn from_value(value: &Value) -> Res<Self> {
+                if let Value::Func(f) = value {
+                    if let Some(f) = f.downcast_ref::<Self>() {
+                        return Ok(f.clone());
+                    }
+                }
+                wrong_type("function", value)
+            }
+            fn type_name(&self) -> String {
+                "function".to_string()
+            }
+        }
+    };
+}
+func_py!();
+func_py!(A);
+func_py!(A, B);
+func_py!(A, B, C);
+func_py!(A, B, C, D);
+func_py!(A, B, C, D, E);
+
+// -------------------------------------------------- lists and tuples ----
+
+fn seq_repr<'a, T: Py>(open: &str, items: impl Iterator<Item = &'a T>, close: &str) -> String {
+    let parts: Vec<String> = items.map(T::repr).collect();
+    format!("{open}{}{close}", parts.join(", "))
+}
+
+fn seq_cmp<T: Py>(a: &[T], b: &[T]) -> Res<Ordering> {
+    for (x, y) in a.iter().zip(b) {
+        if !x.py_eq(y) {
+            return x.py_cmp(y);
+        }
+    }
+    Ok(a.len().cmp(&b.len()))
+}
+
+fn seq_eq<T: Py>(a: &[T], b: &[T]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.py_eq(y))
+}
+
+/// `tuple[T, ...]`
+pub struct Tup<T>(pub Rc<Vec<T>>);
+
+impl<T> Clone for Tup<T> {
+    fn clone(&self) -> Self {
+        Tup(self.0.clone())
+    }
+}
+
+impl<T: Py> Tup<T> {
+    pub fn new(items: Vec<T>) -> Self {
+        Tup(Rc::new(items))
+    }
+    pub fn length(&self) -> i64 {
+        self.0.len() as i64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn at(&self, i: i64) -> Res<T> {
+        let i = index_in(i, self.0.len()).ok_or_else(|| Exc::new("IndexError", "tuple index out of range"))?;
+        Ok(self.0[i].clone())
+    }
+    pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Self> {
+        let picked = slice_indexes(start, stop, step, self.0.len())?;
+        Ok(Tup::new(picked.into_iter().map(|i| self.0[i].clone()).collect()))
+    }
+    pub fn has(&self, item: &T) -> bool {
+        self.0.iter().any(|x| x.py_eq(item))
+    }
+    pub fn iter(&self) -> std::vec::IntoIter<T> {
+        self.0.to_vec().into_iter()
+    }
+    pub fn index(&self, item: &T) -> Res<i64> {
+        let at = self.0.iter().position(|x| x.py_eq(item));
+        at.map(|i| i as i64).ok_or_else(|| Exc::new("ValueError", "tuple.index(x): x not in tuple"))
+    }
+    pub fn count(&self, item: &T) -> i64 {
+        self.0.iter().filter(|x| x.py_eq(item)).count() as i64
+    }
+    pub fn plus(&self, other: &Self) -> Self {
+        Tup::new(self.0.iter().chain(other.0.iter()).cloned().collect())
+    }
+}
+
+impl<T: Py> Py for Tup<T> {
+    fn repr(&self) -> String {
+        seq_repr("(", self.0.iter(), if self.0.len() == 1 { ",)" } else { ")" })
+    }
+    fn truthy(&self) -> bool {
+        !self.0.is_empty()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        seq_eq(&self.0, &other.0)
+    }
+    fn py_hash(&self) -> u64 {
+        self.0.iter().fold(self.0.len() as u64, |h, x| mix(h, x.py_hash()))
+    }
+    fn py_cmp(&self, other: &Self) -> Res<Ordering> {
+        seq_cmp(&self.0, &other.0)
+    }
+    fn to_value(&self) -> Value {
+        Value::Tuple(Tup::new(self.0.iter().map(T::to_value).collect()))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        match value {
+            Value::Tuple(t) => Ok(Tup::new(t.0.iter().map(T::from_value).collect::<Res<Vec<T>>>()?)),
+            _ => wrong_type("tuple", value),
+        }
+    }
+    fn type_name(&self) -> String {
+        "tuple".to_string()
+    }
+}
+
+/// A Python list
+pub struct List<T>(pub Rc<RefCell<Vec<T>>>);
+
+impl<T> Clone for List<T> {
+    fn clone(&self) -> Self {
+        List(self.0.clone())
+    }
+}
+
+/// Walks a list by position, so changes made during the loop are seen
+pub struct ListIter<T> {
+    list: List<T>,
+    next: usize,
+}
+
+impl<T: Clone> Iterator for ListIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let item = self.list.0.borrow().get(self.next).cloned();
+        self.next += 1;
+        item
+    }
+}
+
+impl<T: Py> List<T> {
+    pub fn new(items: Vec<T>) -> Self {
+        List(Rc::new(RefCell::new(items)))
+    }
+    pub fn collect(items: impl Iterator<Item = T>) -> Self {
+        List::new(items.collect())
+    }
+    pub fn to_vec(&self) -> Vec<T> {
+        self.0.borrow().clone()
+    }
+    pub fn length(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+    pub fn iter(&self) -> ListIter<T> {
+        ListIter { list: self.clone(), next: 0 }
+    }
+    fn spot(&self, i: i64, what: &str) -> Res<usize> {
+        index_in(i, self.0.borrow().len()).ok_or_else(|| Exc::new("IndexError", what))
+    }
+    pub fn at(&self, i: i64) -> Res<T> {
+        let i = self.spot(i, "list index out of range")?;
+        Ok(self.0.borrow()[i].clone())
+    }
+    pub fn put(&self, i: i64, value: T) -> Res<()> {
+        let i = self.spot(i, "list assignment index out of range")?;
+        self.0.borrow_mut()[i] = value;
+        Ok(())
+    }
+    pub fn delete(&self, i: i64) -> Res<()> {
+        let i = self.spot(i, "list assignment index out of range")?;
+        self.0.borrow_mut().remove(i);
+        Ok(())
+    }
+    pub fn delete_slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<()> {
+        let mut items = self.0.borrow_mut();
+        let mut picked = slice_indexes(start, stop, step, items.len())?;
+        picked.sort_unstable();
+        picked.into_iter().rev().for_each(|i| drop(items.remove(i)));
+        Ok(())
+    }
+    pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Self> {
+        let items = self.0.borrow();
+        let picked = slice_indexes(start, stop, step, items.len())?;
+        Ok(List::new(picked.into_iter().map(|i| items[i].clone()).collect()))
+    }
+    pub fn put_slice(&self, start: Option<i64>, stop: Option<i64>, new: Vec<T>) {
+        let (a, b) = slice_range(start, stop, self.0.borrow().len());
+        self.0.borrow_mut().splice(a..b.max(a), new);
+    }
+    pub fn append(&self, item: T) {
+        self.0.borrow_mut().push(item);
+    }
+    pub fn extend(&self, items: impl Iterator<Item = T>) {
+        let items: Vec<T> = items.collect();
+        self.0.borrow_mut().extend(items);
+    }
+    pub fn insert(&self, i: i64, item: T) {
+        let i = clamp_index(i, self.0.borrow().len());
+        self.0.borrow_mut().insert(i, item);
+    }
+    pub fn pop(&self) -> Res<T> {
+        self.0.borrow_mut().pop().ok_or_else(|| Exc::new("IndexError", "pop from empty list"))
+    }
+    pub fn pop_at(&self, i: i64) -> Res<T> {
+        let what = if self.is_empty() { "pop from empty list" } else { "pop index out of range" };
+        let i = self.spot(i, what)?;
+        Ok(self.0.borrow_mut().remove(i))
+    }
+    pub fn has(&self, item: &T) -> bool {
+        self.0.borrow().iter().any(|x| x.py_eq(item))
+    }
+    pub fn index(&self, item: &T) -> Res<i64> {
+        let at = self.0.borrow().iter().position(|x| x.py_eq(item));
+        at.map(|i| i as i64).ok_or_else(|| Exc::new("ValueError", &format!("{} is not in list", item.repr())))
+    }
+    pub fn remove(&self, item: &T) -> Res<()> {
+        let at = self.0.borrow().iter().position(|x| x.py_eq(item));
+        let at = at.ok_or_else(|| Exc::new("ValueError", "list.remove(x): x not in list"))?;
+        self.0.borrow_mut().remove(at);
+        Ok(())
+    }
+    pub fn count(&self, item: &T) -> i64 {
+        self.0.borrow().iter().filter(|x| x.py_eq(item)).count() as i64
+    }
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+    pub fn reverse(&self) {
+        self.0.borrow_mut().reverse();
+    }
+    pub fn copy(&self) -> Self {
+        List::new(self.to_vec())
+    }
+    pub fn plus(&self, other: &Self) -> Self {
+        let mut items = self.to_vec();
+        items.extend(other.0.borrow().iter().cloned());
+        List::new(items)
+    }
+    pub fn times(&self, n: i64) -> Self {
+        let items = self.to_vec();
+        List::new((0..n.max(0)).flat_map(|_| items.iter().cloned()).collect())
+    }
+    pub fn sort(&self, reverse: bool) -> Res<()> {
+        let sorted = sorted(self.to_vec().into_iter(), reverse)?;
+        *self.0.borrow_mut() = sorted.to_vec();
+        Ok(())
+    }
+    pub fn sort_by<K: Py>(&self, key: impl FnMut(T) -> Res<K>, reverse: bool) -> Res<()> {
+        let sorted = sorted_by(self.to_vec().into_iter(), key, reverse)?;
+        *self.0.borrow_mut() = sorted.to_vec();
+        Ok(())
+    }
+    /// A new list of another type; only used when the two types differ
+    pub fn convert<U: Py>(&self, change: impl FnMut(T) -> Res<U>) -> Res<List<U>> {
+        Ok(List::new(self.to_vec().into_iter().map(change).collect::<Res<Vec<U>>>()?))
+    }
+}
+
+impl<T: Py> Py for List<T> {
+    fn repr(&self) -> String {
+        seq_repr("[", self.0.borrow().iter(), "]")
+    }
+    fn truthy(&self) -> bool {
+        !self.is_empty()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        self.same(other) || seq_eq(&self.0.borrow(), &other.0.borrow())
+    }
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn py_cmp(&self, other: &Self) -> Res<Ordering> {
+        seq_cmp(&self.0.borrow(), &other.0.borrow())
+    }
+    fn to_value(&self) -> Value {
+        // A list of any-type values keeps its identity; others are copied
+        if let Some(list) = (self as &dyn std::any::Any).downcast_ref::<List<Value>>() {
+            return Value::List(list.clone());
+        }
+        Value::List(List::new(self.0.borrow().iter().map(T::to_value).collect()))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        let Value::List(list) = value else { return wrong_type("list", value) };
+        if let Some(list) = (list as &dyn std::any::Any).downcast_ref::<Self>() {
+            return Ok(list.clone());
+        }
+        Ok(List::new(list.0.borrow().iter().map(T::from_value).collect::<Res<Vec<T>>>()?))
+    }
+    fn type_name(&self) -> String {
+        "list".to_string()
+    }
+}
+
+/// `collections.deque`
+pub struct Deque<T>(pub Rc<RefCell<VecDeque<T>>>, Rc<StdCell<usize>>);
+
+impl<T> Clone for Deque<T> {
+    fn clone(&self) -> Self {
+        Deque(self.0.clone(), self.1.clone())
+    }
+}
+
+impl<T: Py> Deque<T> {
+    pub fn new(items: impl Iterator<Item = T>, limit: Option<i64>) -> Self {
+        let limit = limit.map_or(usize::MAX, |n| n.max(0) as usize);
+        let out = Deque(Rc::new(RefCell::new(VecDeque::new())), Rc::new(StdCell::new(limit)));
+        out.extend(items);
+        out
+    }
+    fn trim(&self, front: bool) {
+        let mut items = self.0.borrow_mut();
+        while items.len() > self.1.get() {
+            if front { items.pop_front() } else { items.pop_back() };
+        }
+    }
+    pub fn to_vec(&self) -> Vec<T> {
+        self.0.borrow().iter().cloned().collect()
+    }
+    pub fn length(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+    pub fn iter(&self) -> std::vec::IntoIter<T> {
+        self.to_vec().into_iter()
+    }
+    pub fn at(&self, i: i64) -> Res<T> {
+        let items = self.0.borrow();
+        let i = index_in(i, items.len()).ok_or_else(|| Exc::new("IndexError", "deque index out of range"))?;
+        Ok(items[i].clone())
+    }
+    pub fn put(&self, i: i64, value: T) -> Res<()> {
+        let mut items = self.0.borrow_mut();
+        let i = index_in(i, items.len()).ok_or_else(|| Exc::new("IndexError", "deque index out of range"))?;
+        items[i] = value;
+        Ok(())
+    }
+    pub fn append(&self, item: T) {
+        self.0.borrow_mut().push_back(item);
+        self.trim(true);
+    }
+    pub fn appendleft(&self, item: T) {
+        self.0.borrow_mut().push_front(item);
+        self.trim(false);
+    }
+    pub fn extend(&self, items: impl Iterator<Item = T>) {
+        items.collect::<Vec<T>>().into_iter().for_each(|item| self.append(item));
+    }
+    pub fn pop(&self) -> Res<T> {
+        self.0.borrow_mut().pop_back().ok_or_else(|| Exc::new("IndexError", "pop from an empty deque"))
+    }
+    pub fn popleft(&self) -> Res<T> {
+        self.0.borrow_mut().pop_front().ok_or_else(|| Exc::new("IndexError", "pop from an empty deque"))
+    }
+    pub fn has(&self, item: &T) -> bool {
+        self.0.borrow().iter().any(|x| x.py_eq(item))
+    }
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+    pub fn copy(&self) -> Self {
+        Deque(Rc::new(RefCell::new(self.0.borrow().clone())), Rc::new(StdCell::new(self.1.get())))
+    }
+    pub fn reverse(&self) {
+        self.0.borrow_mut().make_contiguous().reverse();
+    }
+    pub fn rotate(&self, n: i64) {
+        let mut items = self.0.borrow_mut();
+        let len = items.len() as i64;
+        if len > 0 {
+            items.rotate_right(n.rem_euclid(len) as usize);
+        }
+    }
+}
+
+impl<T: Py> Py for Deque<T> {
+    fn repr(&self) -> String {
+        let close = match self.1.get() {
+            usize::MAX => "])".to_string(),
+            limit => format!("], maxlen={limit})"),
+        };
+        seq_repr("deque([", self.0.borrow().iter(), &close)
+    }
+    fn truthy(&self) -> bool {
+        !self.is_empty()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        seq_eq(&self.to_vec(), &other.to_vec())
+    }
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn to_value(&self) -> Value {
+        Value::List(List::new(self.0.borrow().iter().map(T::to_value).collect()))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        Ok(Deque::new(List::<T>::from_value(value)?.iter(), None))
+    }
+    fn type_name(&self) -> String {
+        "collections.deque".to_string()
+    }
+}
+
+/// The result of `iter(...)` or of calling a generator function
+pub struct Iter<T>(Rc<RefCell<Source<T>>>);
+
+enum Source<T> {
+    Ready(std::vec::IntoIter<T>),
+    /// A generator function: runs as far as its next `yield` when asked
+    Running(Box<dyn FnMut() -> Res<Option<T>>>),
+}
+
+/// Where a generator function leaves each value it yields
+pub struct Yield<T>(Rc<StdCell<Option<T>>>, Rc<StdCell<bool>>);
+
+impl<T> Yield<T> {
+    pub fn give(&self, value: T) -> Pause {
+        self.0.set(Some(value));
+        Pause(false, self.1.clone())
+    }
+}
+
+/// Stops the generator once, so the value can be taken
+pub struct Pause(bool, Rc<StdCell<bool>>);
+
+impl std::future::Future for Pause {
+    type Output = Res<()>;
+    fn poll(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Res<()>> {
+        if self.0 {
+            // `yield` raises GeneratorExit when nothing will ask for more
+            std::task::Poll::Ready(if self.1.get() { Err(Exc::with_args("GeneratorExit", Vec::new())) } else { Ok(()) })
+        } else {
+            self.0 = true;
+            std::task::Poll::Pending
+        }
+    }
+}
+
+thread_local! {
+    /// An exception raised by a generator inside a `for` loop, until the loop ends
+    static PENDING: RefCell<Option<Exc>> = const { RefCell::new(None) };
+}
+
+/// Raise what stopped a generator inside the loop that has just ended
+pub fn pending() -> Res<()> {
+    PENDING.with(|p| p.borrow_mut().take()).map_or(Ok(()), Err)
+}
+
+impl<T> Clone for Iter<T> {
+    fn clone(&self) -> Self {
+        Iter(self.0.clone())
+    }
+}
+
+/// A generator that has started is closed when it is dropped, as Python does,
+/// so that its `finally` and `with` blocks run
+struct Running<F: std::future::Future<Output = Res<()>>> {
+    future: Option<std::pin::Pin<Box<F>>>,
+    closing: Rc<StdCell<bool>>,
+    started: bool,
+}
+
+impl<F: std::future::Future<Output = Res<()>>> Running<F> {
+    fn resume(&mut self) -> Option<std::task::Poll<Res<()>>> {
+        let future = self.future.as_mut()?;
+        self.started = true;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = future.as_mut().poll(&mut context);
+        if polled.is_ready() {
+            self.future = None;
+        }
+        Some(polled)
+    }
+}
+
+impl<F: std::future::Future<Output = Res<()>>> Drop for Running<F> {
+    fn drop(&mut self) {
+        if !self.started || self.future.is_none() || std::thread::panicking() {
+            return;
+        }
+        let Ok(waiting) = PENDING.try_with(|p| p.borrow_mut().take()) else { return };
+        self.closing.set(true);
+        if let Some(std::task::Poll::Ready(Err(exc))) = self.resume() {
+            if !exc.is("GeneratorExit") {
+                eprintln!("Exception ignored in a closed generator: {}", exc.class());
+            }
+        }
+        let _ = PENDING.try_with(|p| *p.borrow_mut() = waiting);
+    }
+}
+
+impl<T: 'static> Iter<T> {
+    pub fn generator<F>(body: impl FnOnce(Yield<T>) -> F) -> Self
+    where
+        F: std::future::Future<Output = Res<()>> + 'static,
+    {
+        let slot = Rc::new(StdCell::new(None));
+        let closing = Rc::new(StdCell::new(false));
+        let future = Some(Box::pin(body(Yield(slot.clone(), closing.clone()))));
+        let mut running = Running { future, closing, started: false };
+        let step = move || match running.resume() {
+            None => Ok(None),
+            Some(std::task::Poll::Pending) => Ok(slot.take()),
+            Some(std::task::Poll::Ready(end)) => end.map(|()| None),
+        };
+        Iter(Rc::new(RefCell::new(Source::Running(Box::new(step)))))
+    }
+}
+
+impl<T: 'static> Iter<T> {
+    /// What `map`, `zip` and the like give: unlike a generator, it can still be
+    /// asked again after it has raised
+    pub fn from_fn(step: impl FnMut() -> Res<Option<T>> + 'static) -> Self {
+        Iter(Rc::new(RefCell::new(Source::Running(Box::new(step)))))
+    }
+}
+
+impl<T> Iter<T> {
+    /// The next value, or `None` at the end
+    pub fn step(&self) -> Res<Option<T>> {
+        let Ok(mut source) = self.0.try_borrow_mut() else { return Err(Exc::new("ValueError", "generator already executing")) };
+        match &mut *source {
+            Source::Ready(items) => Ok(items.next()),
+            Source::Running(step) => step(),
+        }
+    }
+    /// Everything that is left
+    pub fn rest(&self) -> Res<Vec<T>> {
+        let mut out = Vec::new();
+        while let Some(value) = self.step()? {
+            out.push(value);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: Py> Iter<T> {
+    pub fn new(items: impl Iterator<Item = T>) -> Self {
+        Iter(Rc::new(RefCell::new(Source::Ready(items.collect::<Vec<T>>().into_iter()))))
+    }
+}
+
+impl<T> Iterator for Iter<T> {
+    type Item = T;
+    /// For loops only: an exception ends the loop and `pending()` raises it
+    fn next(&mut self) -> Option<T> {
+        match self.step() {
+            Ok(value) => value,
+            Err(exc) => {
+                PENDING.with(|p| *p.borrow_mut() = Some(exc));
+                None
+            }
+        }
+    }
+}
+
+/// `itertools.islice`: takes no more from the source than is asked for
+pub fn islice<I: Iterator>(items: I, start: i64, stop: Option<i64>, step: i64) -> Res<std::iter::StepBy<std::iter::Take<std::iter::Skip<I>>>> {
+    if start < 0 || stop.is_some_and(|s| s < 0) || step < 1 {
+        return Err(Exc::new("ValueError", "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize."));
+    }
+    let count = stop.map_or(usize::MAX, |s| (s - start).max(0) as usize);
+    Ok(items.skip(start as usize).take(count).step_by(step as usize))
+}
+
+/// `next(iterator)`
+pub fn next<T>(item: Option<T>) -> Res<T> {
+    item.ok_or_else(|| Exc::with_args("StopIteration", Vec::new()))
+}
+
+impl<T: Py> Py for Iter<T> {
+    fn repr(&self) -> String {
+        "<iterator>".to_string()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn to_value(&self) -> Value {
+        Value::List(List::collect(self.clone().map(|x| x.to_value())))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        Ok(Iter::new(List::<T>::from_value(value)?.iter()))
+    }
+    fn type_name(&self) -> String {
+        "generator".to_string()
+    }
+}
+
+// ------------------------------------------- dictionaries and sets ----
+
+struct Key<K>(K, u64);
+
+impl<K> std::hash::Hash for Key<K> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.1);
+    }
+}
+impl<K: Py> PartialEq for Key<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0.py_eq(&other.0)
+    }
+}
+impl<K: Py> Eq for Key<K> {}
+
+/// Keys arrive already hashed
+#[derive(Default, Clone)]
+struct PassHash(u64);
+impl std::hash::Hasher for PassHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {}
+    fn write_u64(&mut self, h: u64) {
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+/// Keeps keys in the order they were added
+pub struct Table<K, V> {
+    spots: HashMap<Key<K>, usize, std::hash::BuildHasherDefault<PassHash>>,
+    entries: Vec<Option<(K, V)>>,
+}
+
+impl<K: Py, V: Clone> Table<K, V> {
+    fn new() -> Self {
+        Table { spots: HashMap::default(), entries: Vec::new() }
+    }
+    fn key(key: &K) -> Key<K> {
+        Key(key.clone(), key.py_hash())
+    }
+    fn get(&self, key: &K) -> Option<&V> {
+        let spot = *self.spots.get(&Self::key(key))?;
+        self.entries[spot].as_ref().map(|(_, v)| v)
+    }
+    fn insert(&mut self, key: K, value: V) {
+        let hashed = Self::key(&key);
+        if let Some(spot) = self.spots.get(&hashed) {
+            if let Some(entry) = &mut self.entries[*spot] {
+                entry.1 = value;
+            }
+            return;
+        }
+        self.spots.insert(hashed, self.entries.len());
+        self.entries.push(Some((key, value)));
+    }
+    fn remove(&mut self, key: &K) -> Option<(K, V)> {
+        let spot = self.spots.remove(&Self::key(key))?;
+        let gone = self.entries[spot].take();
+        if self.entries.len() > 16 && self.spots.len() * 2 < self.entries.len() {
+            self.entries.retain(Option::is_some);
+            for (i, entry) in self.entries.iter().enumerate() {
+                if let Some((k, _)) = entry {
+                    self.spots.insert(Self::key(k), i);
+                }
+            }
+        }
+        gone
+    }
+    fn len(&self) -> usize {
+        self.spots.len()
+    }
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &(K, V)> {
+        self.entries.iter().flatten()
+    }
+}
+
+/// A Python dictionary
+pub struct Dict<K, V>(pub Rc<RefCell<Table<K, V>>>);
+
+impl<K, V> Clone for Dict<K, V> {
+    fn clone(&self) -> Self {
+        Dict(self.0.clone())
+    }
+}
+
+impl<K: Py, V: Py> Dict<K, V> {
+    pub fn new(items: Vec<(K, V)>) -> Self {
+        Dict::collect(items.into_iter())
+    }
+    pub fn collect(items: impl Iterator<Item = (K, V)>) -> Self {
+        let mut table = Table::new();
+        items.for_each(|(k, v)| table.insert(k, v));
+        Dict(Rc::new(RefCell::new(table)))
+    }
+    pub fn length(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().len() == 0
+    }
+    pub fn at(&self, key: &K) -> Res<V> {
+        self.get(key).ok_or_else(|| Exc::with_args("KeyError", vec![key.to_value()]))
+    }
+    pub fn get(&self, key: &K) -> Option<V> {
+        self.0.borrow().get(key).cloned()
+    }
+    pub fn get_or(&self, key: &K, other: V) -> V {
+        self.get(key).unwrap_or(other)
+    }
+    pub fn put(&self, key: K, value: V) {
+        self.0.borrow_mut().insert(key, value);
+    }
+    pub fn has(&self, key: &K) -> bool {
+        self.0.borrow().get(key).is_some()
+    }
+    pub fn delete(&self, key: &K) -> Res<()> {
+        self.pop(key).map(|_| ())
+    }
+    pub fn pop(&self, key: &K) -> Res<V> {
+        let gone = self.0.borrow_mut().remove(key);
+        gone.map(|(_, v)| v).ok_or_else(|| Exc::with_args("KeyError", vec![key.to_value()]))
+    }
+    pub fn pop_or(&self, key: &K, other: V) -> V {
+        self.0.borrow_mut().remove(key).map_or(other, |(_, v)| v)
+    }
+    pub fn popitem(&self) -> Res<(K, V)> {
+        let last = self.0.borrow().iter().next_back().map(|(k, _)| k.clone());
+        let last = last.ok_or_else(|| Exc::new("KeyError", "popitem(): dictionary is empty"))?;
+        self.0.borrow_mut().remove(&last).ok_or_else(|| Exc::new("KeyError", "popitem()"))
+    }
+    pub fn setdefault(&self, key: K, value: V) -> V {
+        if let Some(found) = self.get(&key) {
+            return found;
+        }
+        self.put(key, value.clone());
+        value
+    }
+    /// `defaultdict[key]`
+    pub fn at_or_make(&self, key: &K, make: impl FnOnce() -> Res<V>) -> Res<V> {
+        if let Some(found) = self.get(key) {
+            return Ok(found);
+        }
+        let value = make()?;
+        self.put(key.clone(), value.clone());
+        Ok(value)
+    }
+    pub fn iter(&self) -> std::vec::IntoIter<K> {
+        self.0.borrow().iter().map(|(k, _)| k.clone()).collect::<Vec<K>>().into_iter()
+    }
+    pub fn values(&self) -> std::vec::IntoIter<V> {
+        self.0.borrow().iter().map(|(_, v)| v.clone()).collect::<Vec<V>>().into_iter()
+    }
+    pub fn items(&self) -> std::vec::IntoIter<(K, V)> {
+        self.0.borrow().iter().cloned().collect::<Vec<(K, V)>>().into_iter()
+    }
+    pub fn update(&self, items: impl Iterator<Item = (K, V)>) {
+        let items: Vec<(K, V)> = items.collect();
+        items.into_iter().for_each(|(k, v)| self.put(k, v));
+    }
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = Table::new();
+    }
+    pub fn copy(&self) -> Self {
+        Dict::collect(self.items())
+    }
+    pub fn convert<A: Py, B: Py>(&self, change: impl FnMut((K, V)) -> Res<(A, B)>) -> Res<Dict<A, B>> {
+        Ok(Dict::new(self.items().map(change).collect::<Res<Vec<(A, B)>>>()?))
+    }
+}
+
+impl<K: Py, V: Py> Py for Dict<K, V> {
+    fn repr(&self) -> String {
+        let table = self.0.borrow();
+        let parts: Vec<String> = table.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+    fn truthy(&self) -> bool {
+        !self.is_empty()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        let table = self.0.borrow();
+        table.len() == other.0.borrow().len()
+            && table.iter().all(|(k, v)| other.0.borrow().get(k).is_some_and(|w| v.py_eq(w)))
+    }
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn to_value(&self) -> Value {
+        if let Some(dict) = (self as &dyn std::any::Any).downcast_ref::<Dict<Value, Value>>() {
+            return Value::Dict(dict.clone());
+        }
+        Value::Dict(Dict::collect(self.items().map(|(k, v)| (k.to_value(), v.to_value()))))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        let Value::Dict(dict) = value else { return wrong_type("dict", value) };
+        if let Some(dict) = (dict as &dyn std::any::Any).downcast_ref::<Self>() {
+            return Ok(dict.clone());
+        }
+        dict.convert(|(k, v)| Ok((K::from_value(&k)?, V::from_value(&v)?)))
+    }
+    fn type_name(&self) -> String {
+        "dict".to_string()
+    }
+}
+
+/// A Python set
+pub struct Set<T>(pub Rc<RefCell<Table<T, ()>>>);
+
+impl<T> Clone for Set<T> {
+    fn clone(&self) -> Self {
+        Set(self.0.clone())
+    }
+}
+
+impl<T: Py> Set<T> {
+    pub fn collect(items: impl Iterator<Item = T>) -> Self {
+        let mut table = Table::new();
+        items.for_each(|k| table.insert(k, ()));
+        Set(Rc::new(RefCell::new(table)))
+    }
+    pub fn new(items: Vec<T>) -> Self {
+        Set::collect(items.into_iter())
+    }
+    pub fn length(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.borrow().len() == 0
+    }
+    pub fn iter(&self) -> std::vec::IntoIter<T> {
+        self.0.borrow().iter().map(|(k, _)| k.clone()).collect::<Vec<T>>().into_iter()
+    }
+    pub fn has(&self, item: &T) -> bool {
+        self.0.borrow().get(item).is_some()
+    }
+    pub fn add(&self, item: T) {
+        self.0.borrow_mut().insert(item, ());
+    }
+    pub fn discard(&self, item: &T) {
+        self.0.borrow_mut().remove(item);
+    }
+    pub fn remove(&self, item: &T) -> Res<()> {
+        let gone = self.0.borrow_mut().remove(item);
+        gone.map(|_| ()).ok_or_else(|| Exc::with_args("KeyError", vec![item.to_value()]))
+    }
+    pub fn pop(&self) -> Res<T> {
+        let first = self.iter().next().ok_or_else(|| Exc::new("KeyError", "pop from an empty set"))?;
+        self.discard(&first);
+        Ok(first)
+    }
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = Table::new();
+    }
+    pub fn update(&self, items: impl Iterator<Item = T>) {
+        items.collect::<Vec<T>>().into_iter().for_each(|item| self.add(item));
+    }
+    pub fn copy(&self) -> Self {
+        Set::collect(self.iter())
+    }
+    pub fn union(&self, other: &Self) -> Self {
+        Set::collect(self.iter().chain(other.iter()))
+    }
+    pub fn intersection(&self, other: &Self) -> Self {
+        Set::collect(self.iter().filter(|x| other.has(x)))
+    }
+    pub fn difference(&self, other: &Self) -> Self {
+        Set::collect(self.iter().filter(|x| !other.has(x)))
+    }
+    pub fn symmetric_difference(&self, other: &Self) -> Self {
+        self.difference(other).union(&other.difference(self))
+    }
+    pub fn issubset(&self, other: &Self) -> bool {
+        self.iter().all(|x| other.has(&x))
+    }
+    pub fn isdisjoint(&self, other: &Self) -> bool {
+        !self.iter().any(|x| other.has(&x))
+    }
+    pub fn convert<U: Py>(&self, change: impl FnMut(T) -> Res<U>) -> Res<Set<U>> {
+        Ok(Set::new(self.iter().map(change).collect::<Res<Vec<U>>>()?))
+    }
+}
+
+impl<T: Py> Py for Set<T> {
+    fn repr(&self) -> String {
+        if self.is_empty() {
+            return "set()".to_string();
+        }
+        seq_repr("{", self.0.borrow().iter().map(|(k, _)| k), "}")
+    }
+    fn truthy(&self) -> bool {
+        !self.is_empty()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        self.length() == other.length() && self.issubset(other)
+    }
+    fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn py_hash(&self) -> u64 {
+        self.iter().fold(self.length() as u64, |h, x| h ^ x.py_hash())
+    }
+    fn to_value(&self) -> Value {
+        if let Some(set) = (self as &dyn std::any::Any).downcast_ref::<Set<Value>>() {
+            return Value::Set(set.clone());
+        }
+        Value::Set(Set::collect(self.iter().map(|x| x.to_value())))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        let Value::Set(set) = value else { return wrong_type("set", value) };
+        if let Some(set) = (set as &dyn std::any::Any).downcast_ref::<Self>() {
+            return Ok(set.clone());
+        }
+        set.convert(|x| T::from_value(&x))
+    }
+    fn type_name(&self) -> String {
+        "set".to_string()
+    }
+}
+
+// ------------------------------------------------------------- objects ----
+
+/// What the converted classes supply; `Py` follows from it
+pub trait Object: Clone + 'static {
+    fn class_name(&self) -> &'static str;
+    /// The class and everything it is based on
+    fn classes(&self) -> &'static [&'static str];
+    fn address(&self) -> usize;
+    fn obj_repr(&self) -> String {
+        format!("<__main__.{} object at 0x{:016X}>", self.class_name(), self.address())
+    }
+    fn obj_str(&self) -> String {
+        self.obj_repr()
+    }
+    /// `__format__`
+    fn obj_format(&self, spec: &str) -> Res<String> {
+        if spec.is_empty() {
+            return Ok(self.obj_str());
+        }
+        Err(Exc::new("TypeError", &format!("unsupported format string passed to {}.__format__", self.class_name())))
+    }
+    fn obj_truthy(&self) -> bool {
+        true
+    }
+    fn obj_eq(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+    fn obj_hash(&self) -> u64 {
+        self.address() as u64
+    }
+    fn obj_cmp(&self, _other: &Self) -> Res<Ordering> {
+        let name = self.class_name();
+        Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{name}' and '{name}'")))
+    }
+    fn attr(&self, name: &str) -> Res<Value> {
+        Err(no_attribute(self.class_name(), name))
+    }
+    fn call(&self, name: &str, _args: Vec<Value>) -> Res<Value> {
+        Err(no_attribute(self.class_name(), name))
+    }
+}
+
+/// An object from a stand-in library, shared the way Python shares objects
+pub struct Handle<T: 'static>(Rc<(RefCell<T>, &'static str)>);
+
+impl<T> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        Handle(self.0.clone())
+    }
+}
+
+impl<T> Handle<T> {
+    pub fn new(value: T, name: &'static str) -> Self {
+        Handle(Rc::new((RefCell::new(value), name)))
+    }
+    pub fn get(&self) -> std::cell::Ref<'_, T> {
+        self.0 .0.borrow()
+    }
+    pub fn change(&self) -> std::cell::RefMut<'_, T> {
+        self.0 .0.borrow_mut()
+    }
+}
+
+impl<T: 'static> Object for Handle<T> {
+    fn class_name(&self) -> &'static str {
+        self.0 .1
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+}
+
+/// For places Python can raise but Rust cannot pass an error on, such as printing
+pub fn must<T>(result: Res<T>) -> T {
+    result.unwrap_or_else(|exc| {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        eprintln!("Traceback (most recent call last):\n{}: {}", exc.class(), exc.py_str());
+        std::process::exit(1)
+    })
+}
+
+pub fn no_attribute(class: &str, name: &str) -> Exc {
+    Exc::new("AttributeError", &format!("'{class}' object has no attribute '{name}'"))
+}
+
+impl<T: Object> Py for T {
+    fn repr(&self) -> String {
+        self.obj_repr()
+    }
+    fn py_str(&self) -> String {
+        self.obj_str()
+    }
+    fn truthy(&self) -> bool {
+        self.obj_truthy()
+    }
+    fn py_eq(&self, other: &Self) -> bool {
+        self.obj_eq(other)
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+    fn py_hash(&self) -> u64 {
+        self.obj_hash()
+    }
+    fn py_cmp(&self, other: &Self) -> Res<Ordering> {
+        self.obj_cmp(other)
+    }
+    fn to_value(&self) -> Value {
+        Value::Obj(Rc::new(Boxed(self.clone())))
+    }
+    fn from_value(value: &Value) -> Res<Self> {
+        if let Value::Obj(obj) = value {
+            if let Some(found) = obj.any().downcast_ref::<T>() {
+                return Ok(found.clone());
+            }
+        }
+        wrong_type(std::any::type_name::<T>().rsplit("::").next().unwrap_or("object"), value)
+    }
+    fn type_name(&self) -> String {
+        self.class_name().to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        self.obj_format(spec)
+    }
+}
+
+struct Boxed<T>(T);
+
+/// An object whose class is only known while the program runs
+pub trait AnyObject {
+    fn any(&self) -> &dyn std::any::Any;
+    fn class_name(&self) -> &'static str;
+    fn classes(&self) -> &'static [&'static str];
+    fn address(&self) -> usize;
+    fn repr(&self) -> String;
+    fn str(&self) -> String;
+    fn truthy(&self) -> bool;
+    fn eq(&self, other: &dyn AnyObject) -> bool;
+    fn hash(&self) -> u64;
+    fn attr(&self, name: &str) -> Res<Value>;
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value>;
+}
+
+impl<T: Object> AnyObject for Boxed<T> {
+    fn any(&self) -> &dyn std::any::Any {
+        &self.0
+    }
+    fn class_name(&self) -> &'static str {
+        self.0.class_name()
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        self.0.classes()
+    }
+    fn address(&self) -> usize {
+        self.0.address()
+    }
+    fn repr(&self) -> String {
+        self.0.obj_repr()
+    }
+    fn str(&self) -> String {
+        self.0.obj_str()
+    }
+    fn truthy(&self) -> bool {
+        self.0.obj_truthy()
+    }
+    fn eq(&self, other: &dyn AnyObject) -> bool {
+        other.any().downcast_ref::<T>().is_some_and(|other| self.0.obj_eq(other))
+    }
+    fn hash(&self) -> u64 {
+        self.0.obj_hash()
+    }
+    fn attr(&self, name: &str) -> Res<Value> {
+        self.0.attr(name)
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        self.0.call(name, args)
+    }
+}
+
+/// One attribute of an object; empty until the program first sets it
+pub struct Field<T>(RefCell<Option<T>>);
+
+impl<T> Default for Field<T> {
+    fn default() -> Self {
+        Field(RefCell::new(None))
+    }
+}
+
+impl<T: Clone> Field<T> {
+    pub fn get(&self) -> T {
+        self.0.borrow().clone().expect("AttributeError: attribute read before it was set")
+    }
+    pub fn try_get(&self, class: &str, name: &str) -> Res<T> {
+        self.0.borrow().clone().ok_or_else(|| no_attribute(class, name))
+    }
+    pub fn set(&self, value: T) {
+        let old = self.0.borrow_mut().replace(value);
+        drop(old);
+    }
+    pub fn is_set(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+    pub fn peek(&self) -> Option<T> {
+        self.0.borrow().clone()
+    }
+}
+
+/// A variable shared between a function and the functions inside it
+pub struct Shared<T>(Rc<RefCell<Option<T>>>);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T: Clone> Shared<T> {
+    pub fn empty() -> Self {
+        Shared(Rc::new(RefCell::new(None)))
+    }
+    pub fn new(value: T) -> Self {
+        Shared(Rc::new(RefCell::new(Some(value))))
+    }
+    pub fn get(&self, name: &str) -> Res<T> {
+        self.0.borrow().clone().ok_or_else(|| unbound(name))
+    }
+    pub fn set(&self, value: T) {
+        let old = self.0.borrow_mut().replace(value);
+        drop(old);
+    }
+}
+
+fn unbound(name: &str) -> Exc {
+    let text = format!("cannot access local variable '{name}' where it is not associated with a value");
+    Exc::new("UnboundLocalError", &text)
+}
+
+/// Read a local that some path may have left unset
+pub fn bound<T: Clone>(value: &Option<T>, name: &str) -> Res<T> {
+    value.clone().ok_or_else(|| unbound(name))
+}
+
+/// A module-level variable
+pub struct Global<T>(RefCell<Option<T>>);
+
+impl<T: Clone> Global<T> {
+    pub const fn empty() -> Self {
+        Global(RefCell::new(None))
+    }
+}
+pub fn global<T: Clone>(slot: &'static std::thread::LocalKey<Global<T>>, name: &str) -> Res<T> {
+    let value = slot.with(|g| g.0.borrow().clone());
+    value.ok_or_else(|| Exc::new("NameError", &format!("name '{name}' is not defined")))
+}
+pub fn set_global<T: Clone>(slot: &'static std::thread::LocalKey<Global<T>>, value: T) {
+    let old = slot.with(|g| g.0.borrow_mut().replace(value));
+    drop(old);
+}
+
+// ---------------------------------------------------------- exceptions ----
+
+#[derive(Clone)]
+pub struct Exc(Rc<ExcObj>);
+
+struct ExcObj {
+    class: &'static str,
+    args: Vec<Value>,
+    user: Option<(&'static [&'static str], Value)>,
+    /// What `raise ... from` named
+    cause: Option<Exc>,
+}
+
+/// Built-in exceptions and what each is based on
+const EXCEPTIONS: &[(&str, &str)] = &[
+    ("Exception", "BaseException"),
+    ("SystemExit", "BaseException"),
+    ("GeneratorExit", "BaseException"),
+    ("KeyboardInterrupt", "BaseException"),
+    ("ArithmeticError", "Exception"),
+    ("ZeroDivisionError", "ArithmeticError"),
+    ("OverflowError", "ArithmeticError"),
+    ("AssertionError", "Exception"),
+    ("AttributeError", "Exception"),
+    ("EOFError", "Exception"),
+    ("ImportError", "Exception"),
+    ("LookupError", "Exception"),
+    ("IndexError", "LookupError"),
+    ("KeyError", "LookupError"),
+    ("NameError", "Exception"),
+    ("UnboundLocalError", "NameError"),
+    ("OSError", "Exception"),
+    ("FileNotFoundError", "OSError"),
+    ("FileExistsError", "OSError"),
+    ("PermissionError", "OSError"),
+    ("IsADirectoryError", "OSError"),
+    ("NotADirectoryError", "OSError"),
+    ("RuntimeError", "Exception"),
+    ("NotImplementedError", "RuntimeError"),
+    ("RecursionError", "RuntimeError"),
+    ("StopIteration", "Exception"),
+    ("TypeError", "Exception"),
+    ("ValueError", "Exception"),
+    ("UnicodeDecodeError", "ValueError"),
+    ("JSONDecodeError", "ValueError"),
+    ("UnpicklingError", "Exception"),
+];
+
+impl Exc {
+    pub fn new(class: &'static str, text: &str) -> Exc {
+        Exc::with_args(class, vec![Value::Str(Str::from(text))])
+    }
+    pub fn with_args(class: &'static str, args: Vec<Value>) -> Exc {
+        Exc(Rc::new(ExcObj { class, args, user: None, cause: None }))
+    }
+    /// Wrap an object of a class the program defined
+    pub fn user<T: Object>(obj: &T) -> Exc {
+        let user = Some((obj.classes(), obj.to_value()));
+        Exc(Rc::new(ExcObj { class: obj.class_name(), args: Vec::new(), user, cause: None }))
+    }
+    pub fn caused_by(&self, cause: Exc) -> Exc {
+        let (class, args, user) = (self.0.class, self.0.args.clone(), self.0.user.clone());
+        Exc(Rc::new(ExcObj { class, args, user, cause: Some(cause) }))
+    }
+    pub fn cause(&self) -> Option<Exc> {
+        self.0.cause.clone()
+    }
+    pub fn class(&self) -> &'static str {
+        self.0.class
+    }
+    pub fn is(&self, class: &str) -> bool {
+        if let Some((classes, _)) = &self.0.user {
+            return classes.contains(&class) || builtin_exc_is(classes.last().unwrap_or(&""), class);
+        }
+        builtin_exc_is(self.0.class, class)
+    }
+    pub fn object<T: Py>(&self) -> Res<T> {
+        match &self.0.user {
+            Some((_, obj)) => T::from_value(obj),
+            None => Err(self.clone()),
+        }
+    }
+    pub fn args(&self) -> Tup<Value> {
+        Tup::new(self.0.args.clone())
+    }
+    fn exit_code(&self) -> i32 {
+        match self.0.args.first() {
+            None | Some(Value::None) => 0,
+            Some(Value::Int(code)) => *code as i32,
+            Some(Value::Bool(b)) => *b as i32,
+            Some(other) => {
+                eprintln!("{}", other.py_str());
+                1
+            }
+        }
+    }
+}
+
+fn builtin_exc_is(mut class: &str, wanted: &str) -> bool {
+    loop {
+        if class == wanted {
+            return true;
+        }
+        match EXCEPTIONS.iter().find(|(name, _)| *name == class) {
+            Some((_, base)) => class = base,
+            None => return false,
+        }
+    }
+}
+
+/// `str(exception)` from what it was made with
+pub fn exc_text(class: &str, args: &[Value]) -> String {
+    match args {
+        [] => String::new(),
+        [one] if class == "KeyError" => one.repr(),
+        [one] => one.py_str(),
+        many => Tup::new(many.to_vec()).repr(),
+    }
+}
+
+impl Object for Exc {
+    fn class_name(&self) -> &'static str {
+        self.0.class
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        self.0.user.as_ref().map_or(&[], |(classes, _)| classes)
+    }
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+    fn obj_repr(&self) -> String {
+        if let Some((_, obj)) = &self.0.user {
+            return obj.repr();
+        }
+        let args: Vec<String> = self.0.args.iter().map(Value::repr).collect();
+        format!("{}({})", self.0.class, args.join(", "))
+    }
+    fn obj_str(&self) -> String {
+        match &self.0.user {
+            Some((_, obj)) => obj.py_str(),
+            None => exc_text(self.0.class, &self.0.args),
+        }
+    }
+    fn attr(&self, name: &str) -> Res<Value> {
+        match (&self.0.user, name) {
+            (Some((_, obj)), _) => attr(obj, name),
+            (None, "args") => Ok(Value::Tuple(self.args())),
+            _ => Err(no_attribute(self.0.class, name)),
+        }
+    }
+}
+
+/// How control leaves a block that has a `finally`
+pub enum Flow<R> {
+    Next,
+    Return(R),
+    Break,
+    Continue,
+}
+
+/// Give the value, or leave the named block with the exception
+#[allow(unused_macros)] // used by converted programs, not by this crate
+macro_rules! tr {
+    ($label:lifetime, $value:expr) => {
+        match $value {
+            Ok(value) => value,
+            Err(exc) => break $label Err(exc),
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use tr;
+
+thread_local! {
+    static DEPTH: StdCell<u32> = const { StdCell::new(0) };
+}
+
+/// Counts one level of recursion while it is alive
+pub struct Depth;
+impl Drop for Depth {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+pub fn enter() -> Res<Depth> {
+    let depth = DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get()
+    });
+    let guard = Depth;
+    if depth >= 1000 {
+        return Err(Exc::new("RecursionError", "maximum recursion depth exceeded"));
+    }
+    Ok(guard)
+}
+
+/// Whole numbers must stop the program when they leave 64 bits, never wrap
+fn check_build() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let wraps = std::panic::catch_unwind(|| std::hint::black_box(i64::MAX) + std::hint::black_box(1)).is_ok();
+    std::panic::set_hook(hook);
+    if wraps {
+        eprintln!("This program must be built with overflow-checks = true (rustc: -C overflow-checks=on).");
+        std::process::exit(101);
+    }
+}
+
+/// Run the program and end the process the way Python would
+pub fn run(program: fn() -> Res<()>) {
+    check_build();
+    // Python allows about 1000 nested calls; give them plenty of room
+    let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+        let result = program();
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        match result {
+            Ok(()) => 0,
+            Err(exc) if exc.is("SystemExit") => exc.exit_code(),
+            Err(exc) => {
+                let text = exc.py_str();
+                let sep = if text.is_empty() { "" } else { ": " };
+                eprintln!("Traceback (most recent call last):\n{}{sep}{text}", exc.class());
+                1
+            }
+        }
+    });
+    let code = thread.expect("could not start the program").join().unwrap_or(101);
+    std::process::exit(code);
+}
+
+// ----------------------------------------------------- any-type values ----
+
+/// A value whose type is only known while the program runs
+#[derive(Clone)]
+pub enum Value {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Str),
+    List(List<Value>),
+    Tuple(Tup<Value>),
+    Dict(Dict<Value, Value>),
+    Set(Set<Value>),
+    Func(Rc<dyn std::any::Any>),
+    Obj(Rc<dyn AnyObject>),
+}
+
+impl Value {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Value::None)
+    }
+    /// `isinstance(self, <class>)`
+    pub fn is_a(&self, class: &str) -> bool {
+        match (self, class) {
+            (_, "object") => true,
+            (Value::Bool(_), "bool" | "int") => true,
+            (Value::Obj(obj), _) => obj.classes().contains(&class),
+            _ => self.type_name() == class,
+        }
+    }
+    fn number(&self) -> Option<f64> {
+        match self {
+            Value::Bool(b) => Some(*b as i64 as f64),
+            Value::Int(i) => Some(*i as f64),
+            Value::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+    fn whole(&self) -> Option<i64> {
+        match self {
+            Value::Bool(b) => Some(*b as i64),
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+    pub fn length(&self) -> Res<i64> {
+        Ok(match self {
+            Value::Str(v) => v.length(),
+            Value::List(v) => v.length(),
+            Value::Tuple(v) => v.length(),
+            Value::Dict(v) => v.length(),
+            Value::Set(v) => v.length(),
+            Value::Obj(v) => i64::from_value(&v.call("__len__", Vec::new())?)?,
+            _ => return Err(Exc::new("TypeError", &format!("object of type '{}' has no len()", self.type_name()))),
+        })
+    }
+    pub fn iter(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
+        Ok(match self {
+            Value::Str(v) => Box::new(v.iter().map(Value::Str)),
+            Value::List(v) => Box::new(v.iter()),
+            Value::Tuple(v) => Box::new(v.iter()),
+            Value::Dict(v) => Box::new(v.iter()),
+            Value::Set(v) => Box::new(v.iter()),
+            _ => return Err(Exc::new("TypeError", &format!("'{}' object is not iterable", self.type_name()))),
+        })
+    }
+    pub fn has(&self, item: &Value) -> Res<bool> {
+        Ok(match (self, item) {
+            (Value::Str(text), Value::Str(part)) => text.has(part),
+            (Value::Dict(dict), _) => dict.has(item),
+            (Value::Set(set), _) => set.has(item),
+            (Value::Str(_), _) => {
+                let text = format!("'in <string>' requires string as left operand, not {}", item.type_name());
+                return Err(Exc::new("TypeError", &text));
+            }
+            _ => self.iter()?.any(|x| x.py_eq(item)),
+        })
+    }
+    pub fn at(&self, index: &Value) -> Res<Value> {
+        match (self, index.whole()) {
+            (Value::Dict(dict), _) => dict.at(index),
+            (Value::List(v), Some(i)) => v.at(i),
+            (Value::Tuple(v), Some(i)) => v.at(i),
+            (Value::Str(v), Some(i)) => v.at(i).map(Value::Str),
+            (Value::Obj(v), _) => v.call("__getitem__", vec![index.clone()]),
+            (Value::List(_) | Value::Tuple(_) | Value::Str(_), None) => {
+                let name = self.type_name();
+                let text = format!("{name} indices must be integers or slices, not {}", index.type_name());
+                Err(Exc::new("TypeError", &text))
+            }
+            _ => Err(Exc::new("TypeError", &format!("'{}' object is not subscriptable", self.type_name()))),
+        }
+    }
+    pub fn put(&self, index: &Value, value: Value) -> Res<()> {
+        match (self, index.whole()) {
+            (Value::Dict(dict), _) => {
+                dict.put(index.clone(), value);
+                Ok(())
+            }
+            (Value::List(v), Some(i)) => v.put(i, value),
+            _ => {
+                let text = format!("'{}' object does not support item assignment", self.type_name());
+                Err(Exc::new("TypeError", &text))
+            }
+        }
+    }
+    pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Value> {
+        Ok(match self {
+            Value::Str(v) => Value::Str(v.slice(start, stop, step)?),
+            Value::List(v) => Value::List(v.slice(start, stop, step)?),
+            Value::Tuple(v) => Value::Tuple(v.slice(start, stop, step)?),
+            _ => return Err(Exc::new("TypeError", &format!("'{}' object is not subscriptable", self.type_name()))),
+        })
+    }
+    pub fn negate(&self) -> Res<Value> {
+        match self {
+            Value::Float(f) => Ok(Value::Float(-f)),
+            _ => match self.whole() {
+                Some(i) => Ok(Value::Int(-i)),
+                None => Err(Exc::new("TypeError", &format!("bad operand type for unary -: '{}'", self.type_name()))),
+            },
+        }
+    }
+}
+
+impl Py for Value {
+    fn repr(&self) -> String {
+        match self {
+            Value::None => "None".to_string(),
+            Value::Bool(v) => v.repr(),
+            Value::Int(v) => v.repr(),
+            Value::Float(v) => v.repr(),
+            Value::Str(v) => v.repr(),
+            Value::List(v) => v.repr(),
+            Value::Tuple(v) => v.repr(),
+            Value::Dict(v) => v.repr(),
+            Value::Set(v) => v.repr(),
+            Value::Func(_) => "<function>".to_string(),
+            Value::Obj(v) => v.repr(),
+        }
+    }
+    fn py_str(&self) -> String {
+        match self {
+            Value::Str(v) => v.to_string(),
+            Value::Obj(v) => v.str(),
+            _ => self.repr(),
+        }
+    }
+    fn truthy(&self) -> bool {
+        match self {
+            Value::None => false,
+            Value::Bool(v) => *v,
+            Value::Int(v) => *v != 0,
+            Value::Float(v) => *v != 0.0,
+            Value::Str(v) => !v.is_empty(),
+            Value::List(v) => !v.is_empty(),
+            Value::Tuple(v) => !v.is_empty(),
+            Value::Dict(v) => !v.is_empty(),
+            Value::Set(v) => !v.is_empty(),
+            Value::Func(_) => true,
+            Value::Obj(v) => v.truthy(),
+        }
+    }
+    fn py_eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::None, Value::None) => true,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a.py_eq(b),
+            (Value::Tuple(a), Value::Tuple(b)) => a.py_eq(b),
+            (Value::Dict(a), Value::Dict(b)) => a.py_eq(b),
+            (Value::Set(a), Value::Set(b)) => a.py_eq(b),
+            (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
+            (Value::Obj(a), Value::Obj(b)) => a.eq(&**b),
+            _ => match (self.whole(), other.whole()) {
+                (Some(a), Some(b)) => a == b,
+                _ => matches!((self.number(), other.number()), (Some(a), Some(b)) if a == b),
+            },
+        }
+    }
+    fn same(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::List(a), Value::List(b)) => a.same(b),
+            (Value::Dict(a), Value::Dict(b)) => a.same(b),
+            (Value::Set(a), Value::Set(b)) => a.same(b),
+            (Value::Obj(a), Value::Obj(b)) => a.address() == b.address(),
+            _ => self.type_name() == other.type_name() && self.py_eq(other),
+        }
+    }
+    fn py_hash(&self) -> u64 {
+        match self {
+            Value::None => 7,
+            Value::Bool(v) => v.py_hash(),
+            Value::Int(v) => v.py_hash(),
+            Value::Float(v) => v.py_hash(),
+            Value::Str(v) => v.py_hash(),
+            Value::Tuple(v) => v.py_hash(),
+            Value::Func(v) => Rc::as_ptr(v) as *const u8 as u64,
+            Value::Obj(v) => v.hash(),
+            _ => panic!("TypeError: unhashable type: '{}'", self.type_name()),
+        }
+    }
+    fn py_cmp(&self, other: &Value) -> Res<Ordering> {
+        match (self, other) {
+            (Value::Str(a), Value::Str(b)) => a.py_cmp(b),
+            (Value::List(a), Value::List(b)) => a.py_cmp(b),
+            (Value::Tuple(a), Value::Tuple(b)) => a.py_cmp(b),
+            _ => match (self.whole(), other.whole(), self.number(), other.number()) {
+                (Some(a), Some(b), _, _) => Ok(a.cmp(&b)),
+                (_, _, Some(a), Some(b)) => a.py_cmp(&b),
+                _ => {
+                    let (a, b) = (self.type_name(), other.type_name());
+                    Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{a}' and '{b}'")))
+                }
+            },
+        }
+    }
+    fn to_value(&self) -> Value {
+        self.clone()
+    }
+    fn from_value(value: &Value) -> Res<Value> {
+        Ok(value.clone())
+    }
+    fn type_name(&self) -> String {
+        match self {
+            Value::None => "NoneType",
+            Value::Bool(_) => "bool",
+            Value::Int(_) => "int",
+            Value::Float(_) => "float",
+            Value::Str(_) => "str",
+            Value::List(_) => "list",
+            Value::Tuple(_) => "tuple",
+            Value::Dict(_) => "dict",
+            Value::Set(_) => "set",
+            Value::Func(_) => "function",
+            Value::Obj(v) => v.class_name(),
+        }
+        .to_string()
+    }
+    fn py_format(&self, spec: &str) -> Res<String> {
+        match self {
+            Value::Bool(v) => v.py_format(spec),
+            Value::Int(v) => v.py_format(spec),
+            Value::Float(v) => v.py_format(spec),
+            Value::Str(v) => v.py_format(spec),
+            _ if spec.is_empty() => Ok(self.py_str()),
+            _ => {
+                let text = format!("unsupported format string passed to {}.__format__", self.type_name());
+                Err(Exc::new("TypeError", &text))
+            }
+        }
+    }
+}
+
+/// Read an attribute of an any-type value
+pub fn attr(value: &Value, name: &str) -> Res<Value> {
+    match value {
+        Value::Obj(obj) => obj.attr(name),
+        _ => Err(no_attribute(&value.type_name(), name)),
+    }
+}
+
+/// `left <op> right` when a type is only known at run time
+pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
+    use Value::*;
+    match (op, left, right) {
+        ("+", Str(a), Str(b)) => return Ok(Str(a.add(b))),
+        ("+", List(a), List(b)) => return Ok(List(a.plus(b))),
+        ("+", Tuple(a), Tuple(b)) => return Ok(Tuple(a.plus(b))),
+        ("*", Str(a), _) if right.whole().is_some() => return Ok(Str(a.times(right.whole().unwrap_or(0)))),
+        ("*", _, Str(b)) if left.whole().is_some() => return Ok(Str(b.times(left.whole().unwrap_or(0)))),
+        ("*", List(a), _) if right.whole().is_some() => return Ok(List(a.times(right.whole().unwrap_or(0)))),
+        ("-", Set(a), Set(b)) => return Ok(Set(a.difference(b))),
+        ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
+        ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
+        (_, Obj(a), _) => {
+            let name = match op {
+                "+" => "__add__",
+                "-" => "__sub__",
+                "*" => "__mul__",
+                "/" => "__truediv__",
+                "//" => "__floordiv__",
+                "%" => "__mod__",
+                _ => "__pow__",
+            };
+            return a.call(name, vec![right.clone()]);
+        }
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (left.whole(), right.whole()) {
+        let too_big = || Exc::new("OverflowError", "whole number too large for the converted program");
+        return Ok(match op {
+            "+" => Int(a.checked_add(b).ok_or_else(too_big)?),
+            "-" => Int(a.checked_sub(b).ok_or_else(too_big)?),
+            "*" => Int(a.checked_mul(b).ok_or_else(too_big)?),
+            "/" => Float(divide(a as f64, b as f64)?),
+            "//" => Int(floordiv(a, b)?),
+            "%" => Int(modulo(a, b)?),
+            "**" if b < 0 => Float((a as f64).powf(b as f64)),
+            "**" => Int(power(a, b)?),
+            "&" => Int(a & b),
+            "|" => Int(a | b),
+            "^" => Int(a ^ b),
+            _ => return Err(bad_operands(op, left, right)),
+        });
+    }
+    if let (Some(a), Some(b)) = (left.number(), right.number()) {
+        return Ok(Float(match op {
+            "+" => a + b,
+            "-" => a - b,
+            "*" => a * b,
+            "/" => divide(a, b)?,
+            "//" => floordiv(a, b)?,
+            "%" => modulo(a, b)?,
+            "**" => a.powf(b),
+            _ => return Err(bad_operands(op, left, right)),
+        }));
+    }
+    Err(bad_operands(op, left, right))
+}
+
+fn bad_operands(op: &str, left: &Value, right: &Value) -> Exc {
+    let (a, b) = (left.type_name(), right.type_name());
+    let text = match (op, left) {
+        ("+", Value::Str(_)) => format!("can only concatenate str (not \"{b}\") to str"),
+        _ => format!("unsupported operand type(s) for {op}: '{a}' and '{b}'"),
+    };
+    Exc::new("TypeError", &text)
+}
+
+/// Call a method of an any-type value
+pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
+    let arg = |i: usize| -> Res<Value> {
+        args.get(i).cloned().ok_or_else(|| Exc::new("TypeError", &format!("{name}() is missing an argument")))
+    };
+    let text = |i: usize| arg(i).and_then(|v| Str::from_value(&v));
+    let maybe = |i: usize| -> Res<Option<Str>> { args.get(i).map_or(Ok(None), Option::<Str>::from_value) };
+    Ok(match (value, name) {
+        (Value::Obj(obj), _) => return obj.call(name, args),
+        (Value::List(v), "append") => v.append(arg(0)?).to_value(),
+        (Value::List(v), "extend") => v.extend(arg(0)?.iter()?).to_value(),
+        (Value::List(v), "insert") => v.insert(i64::from_value(&arg(0)?)?, arg(1)?).to_value(),
+        (Value::List(v), "pop") if args.is_empty() => v.pop()?,
+        (Value::List(v), "pop") => v.pop_at(i64::from_value(&arg(0)?)?)?,
+        (Value::List(v), "remove") => v.remove(&arg(0)?)?.to_value(),
+        (Value::List(v), "index") => v.index(&arg(0)?)?.to_value(),
+        (Value::List(v), "count") => v.count(&arg(0)?).to_value(),
+        (Value::List(v), "copy") => v.copy().to_value(),
+        (Value::List(v), "clear") => v.clear().to_value(),
+        (Value::List(v), "reverse") => v.reverse().to_value(),
+        (Value::List(v), "sort") => v.sort(false)?.to_value(),
+        (Value::Dict(v), "get") if args.len() < 2 => v.get(&arg(0)?).unwrap_or(Value::None),
+        (Value::Dict(v), "get") => v.get_or(&arg(0)?, arg(1)?),
+        (Value::Dict(v), "keys") => List::collect(v.iter()).to_value(),
+        (Value::Dict(v), "values") => List::collect(v.values()).to_value(),
+        (Value::Dict(v), "items") => List::collect(v.items().map(|pair| pair.to_value())).to_value(),
+        (Value::Dict(v), "pop") if args.len() < 2 => v.pop(&arg(0)?)?,
+        (Value::Dict(v), "pop") => v.pop_or(&arg(0)?, arg(1)?),
+        (Value::Dict(v), "setdefault") => v.setdefault(arg(0)?, arg(1).unwrap_or(Value::None)),
+        (Value::Dict(v), "update") => match arg(0)? {
+            Value::Dict(other) => v.update(other.items()).to_value(),
+            other => return wrong_type("dict", &other),
+        },
+        (Value::Dict(v), "copy") => v.copy().to_value(),
+        (Value::Dict(v), "clear") => v.clear().to_value(),
+        (Value::Set(v), "add") => v.add(arg(0)?).to_value(),
+        (Value::Set(v), "discard") => v.discard(&arg(0)?).to_value(),
+        (Value::Set(v), "remove") => v.remove(&arg(0)?)?.to_value(),
+        (Value::Str(v), "strip") => v.strip(maybe(0)?.as_ref()).to_value(),
+        (Value::Str(v), "lstrip") => v.lstrip(maybe(0)?.as_ref()).to_value(),
+        (Value::Str(v), "rstrip") => v.rstrip(maybe(0)?.as_ref()).to_value(),
+        (Value::Str(v), "lower") => v.lower().to_value(),
+        (Value::Str(v), "upper") => v.upper().to_value(),
+        (Value::Str(v), "title") => v.title().to_value(),
+        (Value::Str(v), "capitalize") => v.capitalize().to_value(),
+        (Value::Str(v), "split") => v.split(maybe(0)?.as_ref(), -1)?.to_value(),
+        (Value::Str(v), "splitlines") => v.splitlines(false).to_value(),
+        (Value::Str(v), "startswith") => v.starts(&text(0)?).to_value(),
+        (Value::Str(v), "endswith") => v.ends(&text(0)?).to_value(),
+        (Value::Str(v), "replace") => v.swap(&text(0)?, &text(1)?, -1).to_value(),
+        (Value::Str(v), "find") => v.position(&text(0)?, None, None, false).to_value(),
+        (Value::Str(v), "count") => v.count_of(&text(0)?).to_value(),
+        (Value::Str(v), "isdigit") => v.isdigit().to_value(),
+        (Value::Str(v), "isalpha") => v.isalpha().to_value(),
+        (Value::Str(v), "join") => v.join(arg(0)?.iter()?.map(|x| Str::from_value(&x)).collect::<Res<Vec<Str>>>()?.into_iter()).to_value(),
+        _ => return Err(no_attribute(&value.type_name(), name)),
+    })
+}
+
+// ------------------------------------------------------------- numbers ----
+
+pub trait Number: Copy {
+    fn floordiv(self, other: Self) -> Option<Self>;
+    fn modulo(self, other: Self) -> Option<Self>;
+    const WHOLE: bool;
+}
+impl Number for i64 {
+    const WHOLE: bool = true;
+    fn floordiv(self, other: i64) -> Option<i64> {
+        let q = self.checked_div(other)?;
+        Some(if self % other != 0 && (self < 0) != (other < 0) { q - 1 } else { q })
+    }
+    fn modulo(self, other: i64) -> Option<i64> {
+        let r = self.checked_rem(other)?;
+        Some(if r != 0 && (r < 0) != (other < 0) { r + other } else { r })
+    }
+}
+impl Number for f64 {
+    const WHOLE: bool = false;
+    fn floordiv(self, other: f64) -> Option<f64> {
+        let r = self.modulo(other)?;
+        Some(((self - r) / other).round())
+    }
+    fn modulo(self, other: f64) -> Option<f64> {
+        if other == 0.0 {
+            return None;
+        }
+        let r = self % other;
+        Some(if r != 0.0 && (r < 0.0) != (other < 0.0) { r + other } else if r == 0.0 { 0.0f64.copysign(other) } else { r })
+    }
+}
+
+fn zero_division(text: &str) -> Exc {
+    Exc::new("ZeroDivisionError", text)
+}
+pub fn divide(a: f64, b: f64) -> Res<f64> {
+    if b == 0.0 { Err(zero_division("division by zero")) } else { Ok(a / b) }
+}
+pub fn divide_int(a: i64, b: i64) -> Res<f64> {
+    divide(a as f64, b as f64)
+}
+pub fn floordiv<T: Number>(a: T, b: T) -> Res<T> {
+    let text = if T::WHOLE { "integer division or modulo by zero" } else { "float floor division by zero" };
+    a.floordiv(b).ok_or_else(|| zero_division(text))
+}
+pub fn modulo<T: Number>(a: T, b: T) -> Res<T> {
+    a.modulo(b).ok_or_else(|| zero_division(if T::WHOLE { "integer modulo by zero" } else { "float modulo" }))
+}
+pub fn power(a: i64, b: i64) -> Res<i64> {
+    if b < 0 {
+        return Err(Exc::new("ValueError", "a whole number to a negative power is not supported here"));
+    }
+    a.checked_pow(b.min(u32::MAX as i64) as u32)
+        .ok_or_else(|| Exc::new("OverflowError", "whole number too large for the converted program"))
+}
+
+pub fn int_from_str(text: &Str, base: i64) -> Res<i64> {
+    let bad = || Exc::new("ValueError", &format!("invalid literal for int() with base {base}: {}", str_repr(text)));
+    let body = text.trim_matches(is_space).replace('_', "");
+    let (negative, digits) = match body.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, body.strip_prefix('+').unwrap_or(&body)),
+    };
+    let low = digits.to_lowercase();
+    let digits = match base {
+        16 => low.strip_prefix("0x").unwrap_or(&low),
+        8 => low.strip_prefix("0o").unwrap_or(&low),
+        2 => low.strip_prefix("0b").unwrap_or(&low),
+        _ => &low,
+    };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return Err(bad());
+    }
+    let value = i64::from_str_radix(digits, base as u32).map_err(|_| bad())?;
+    Ok(if negative { -value } else { value })
+}
+pub fn int_from_float(value: f64) -> Res<i64> {
+    if value.is_nan() {
+        return Err(Exc::new("ValueError", "cannot convert float NaN to integer"));
+    }
+    if value.abs() >= 9.3e18 {
+        return Err(Exc::new("OverflowError", "whole number too large for the converted program"));
+    }
+    Ok(value as i64)
+}
+pub fn int_of(value: &Value) -> Res<i64> {
+    match value {
+        Value::Str(text) => int_from_str(text, 10),
+        Value::Float(f) => int_from_float(*f),
+        _ => value.whole().ok_or_else(|| {
+            let text = format!("int() argument must be a string, a bytes-like object or a real number, not '{}'", value.type_name());
+            Exc::new("TypeError", &text)
+        }),
+    }
+}
+pub fn float_from_str(text: &Str) -> Res<f64> {
+    let body = text.trim_matches(is_space).replace('_', "");
+    let ok = body.chars().any(|c| c.is_ascii_digit())
+        || matches!(body.trim_start_matches(['+', '-']).to_lowercase().as_str(), "inf" | "infinity" | "nan");
+    body.parse::<f64>()
+        .ok()
+        .filter(|_| ok)
+        .ok_or_else(|| Exc::new("ValueError", &format!("could not convert string to float: {}", str_repr(text))))
+}
+pub fn float_of(value: &Value) -> Res<f64> {
+    match value {
+        Value::Str(text) => float_from_str(text),
+        _ => value.number().ok_or_else(|| {
+            let text = format!("float() argument must be a string or a real number, not '{}'", value.type_name());
+            Exc::new("TypeError", &text)
+        }),
+    }
+}
+
+/// `round(x)`: halves go to the even neighbour
+pub fn round(x: f64) -> Res<i64> {
+    int_from_float(x.round_ties_even())
+}
+/// `round(x, digits)`
+pub fn round_to(x: f64, digits: i64) -> f64 {
+    if !x.is_finite() || digits > 300 {
+        return x;
+    }
+    if digits >= 0 {
+        return format!("{:.*}", digits as usize, x).parse().unwrap_or(x);
+    }
+    let scale = 10f64.powi(-digits as i32);
+    (x / scale).round_ties_even() * scale
+}
+
+/// Python's shortest exact text for a float
+pub fn float_repr(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    if x.is_infinite() {
+        return (if x > 0.0 { "inf" } else { "-inf" }).to_string();
+    }
+    let sci = format!("{x:e}");
+    let (digits, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if (-4..16).contains(&exp) {
+        let plain = format!("{x}");
+        return if plain.contains('.') { plain } else { plain + ".0" };
+    }
+    format!("{digits}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
+// ---------------------------------------------------------- formatting ----
+
+struct Spec {
+    fill: char,
+    align: Option<char>,
+    sign: char,
+    alternate: bool,
+    width: usize,
+    group: Option<char>,
+    precision: Option<usize>,
+    kind: char,
+}
+
+fn parse_spec(spec: &str) -> Res<Spec> {
+    let chars: Vec<char> = spec.chars().collect();
+    let mut out = Spec { fill: ' ', align: None, sign: '-', alternate: false, width: 0, group: None, precision: None, kind: ' ' };
+    let mut i = 0;
+    let is_align = |c: Option<&char>| c.is_some_and(|c| "<>=^".contains(*c));
+    if is_align(chars.get(1)) {
+        (out.fill, out.align, i) = (chars[0], Some(chars[1]), 2);
+    } else if is_align(chars.first()) {
+        (out.align, i) = (Some(chars[0]), 1);
+    }
+    if let Some(c) = chars.get(i).filter(|c| "+- ".contains(**c)) {
+        (out.sign, i) = (*c, i + 1);
+    }
+    if chars.get(i) == Some(&'#') {
+        (out.alternate, i) = (true, i + 1);
+    }
+    if chars.get(i) == Some(&'0') {
+        if out.align.is_none() {
+            (out.fill, out.align) = ('0', Some('='));
+        }
+        i += 1;
+    }
+    let number = |i: &mut usize| {
+        let start = *i;
+        while chars.get(*i).is_some_and(char::is_ascii_digit) {
+            *i += 1;
+        }
+        chars[start..*i].iter().collect::<String>().parse::<usize>().ok()
+    };
+    out.width = number(&mut i).unwrap_or(0);
+    if let Some(c) = chars.get(i).filter(|c| ",_".contains(**c)) {
+        (out.group, i) = (Some(*c), i + 1);
+    }
+    if chars.get(i) == Some(&'.') {
+        i += 1;
+        out.precision = Some(number(&mut i).ok_or_else(|| Exc::new("ValueError", "Format specifier missing precision"))?);
+    }
+    if let Some(c) = chars.get(i) {
+        (out.kind, i) = (*c, i + 1);
+    }
+    if i < chars.len() {
+        return Err(Exc::new("ValueError", &format!("Invalid format specifier '{spec}'")));
+    }
+    Ok(out)
+}
+
+fn pad(text: &str, width: usize, align: char, fill: char) -> String {
+    let gap = width.saturating_sub(text.chars().count());
+    let side = |k: usize| std::iter::repeat(fill).take(k).collect::<String>();
+    match align {
+        '<' => format!("{text}{}", side(gap)),
+        '^' => format!("{}{text}{}", side(gap / 2), side(gap - gap / 2)),
+        '=' => {
+            let split = usize::from(text.starts_with(['+', '-', ' ']));
+            format!("{}{}{}", &text[..split], side(gap), &text[split..])
+        }
+        _ => format!("{}{text}", side(gap)),
+    }
+}
+
+fn grouped(digits: &str, every: usize, mark: char) -> String {
+    let (whole, rest) = digits.split_at(digits.find(['.', 'e']).unwrap_or(digits.len()));
+    let mut out = String::new();
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % every == 0 {
+            out.push(mark);
+        }
+        out.push(c);
+    }
+    out + rest
+}
+
+fn finish_number(spec: &Spec, negative: bool, prefix: &str, digits: String) -> String {
+    let sign = match (negative, spec.sign) {
+        (true, _) => "-",
+        (false, '+') => "+",
+        (false, ' ') => " ",
+        _ => "",
+    };
+    let digits = match spec.group {
+        Some(mark) => grouped(&digits, if "xXbo".contains(spec.kind) { 4 } else { 3 }, mark),
+        None => digits,
+    };
+    pad(&format!("{sign}{prefix}{digits}"), spec.width, spec.align.unwrap_or('>'), spec.fill)
+}
+
+fn bad_code(kind: char, name: &str) -> Exc {
+    Exc::new("ValueError", &format!("Unknown format code '{kind}' for object of type '{name}'"))
+}
+
+pub fn format_str(text: &str, spec: &str) -> Res<String> {
+    let spec = parse_spec(spec)?;
+    if !" s".contains(spec.kind) {
+        return Err(bad_code(spec.kind, "str"));
+    }
+    let cut: String = text.chars().take(spec.precision.unwrap_or(usize::MAX)).collect();
+    Ok(pad(&cut, spec.width, spec.align.unwrap_or('<'), spec.fill))
+}
+
+pub fn format_int(value: i64, text: &str) -> Res<String> {
+    let spec = parse_spec(text)?;
+    let size = value.unsigned_abs();
+    let mark = |p: &'static str| if spec.alternate { p } else { "" };
+    let (prefix, digits) = match spec.kind {
+        ' ' | 'd' | 'n' => ("", size.to_string()),
+        'x' => (mark("0x"), format!("{size:x}")),
+        'X' => (mark("0X"), format!("{size:X}")),
+        'b' => (mark("0b"), format!("{size:b}")),
+        'o' => (mark("0o"), format!("{size:o}")),
+        'c' => ("", char::from_u32(size as u32).unwrap_or(' ').to_string()),
+        'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%' => return format_float(value as f64, text),
+        other => return Err(bad_code(other, "int")),
+    };
+    Ok(finish_number(&spec, value < 0, prefix, digits))
+}
+
+fn exponent(size: f64, precision: usize) -> String {
+    let sci = format!("{size:.precision$e}");
+    let (digits, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    format!("{digits}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
+fn general(size: f64, precision: usize, keep_point: bool) -> String {
+    let precision = precision.max(1);
+    let sci = format!("{size:.*e}", precision - 1);
+    let exp: i32 = sci.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
+    let limit = precision as i32 - i32::from(keep_point);
+    if (-4..limit.max(0)).contains(&exp) || (exp == 0 && !keep_point) {
+        let plain = format!("{size:.*}", (precision as i32 - 1 - exp).max(0) as usize);
+        let plain = if plain.contains('.') { plain.trim_end_matches('0').trim_end_matches('.').to_string() } else { plain };
+        return if keep_point && !plain.contains('.') { plain + ".0" } else { plain };
+    }
+    let text = exponent(size, precision - 1);
+    let (digits, exp) = text.split_once('e').unwrap_or((&text, "+00"));
+    let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
+    format!("{digits}e{exp}")
+}
+
+pub fn format_float(value: f64, text: &str) -> Res<String> {
+    let spec = parse_spec(text)?;
+    let size = value.abs();
+    let places = spec.precision.unwrap_or(6);
+    let digits = if !size.is_finite() {
+        float_repr(size)
+    } else {
+        match spec.kind {
+            ' ' if spec.precision.is_none() => float_repr(size),
+            ' ' => general(size, places, true),
+            'f' | 'F' => format!("{size:.places$}"),
+            'e' => exponent(size, places),
+            'E' => exponent(size, places).to_uppercase(),
+            'g' | 'n' => general(size, places, false),
+            'G' => general(size, places, false).to_uppercase(),
+            '%' => format!("{:.places$}%", size * 100.0),
+            other => return Err(bad_code(other, "float")),
+        }
+    };
+    Ok(finish_number(&spec, value.is_sign_negative() && !value.is_nan(), "", digits))
+}
+
+// ------------------------------------------------- built-in functions ----
+
+pub fn range(start: i64, stop: i64, step: i64) -> Res<Range> {
+    if step == 0 {
+        return Err(Exc::new("ValueError", "range() arg 3 must not be zero"));
+    }
+    Ok(Range { next: start, stop, step })
+}
+pub struct Range {
+    next: i64,
+    stop: i64,
+    step: i64,
+}
+impl Iterator for Range {
+    type Item = i64;
+    fn next(&mut self) -> Option<i64> {
+        let i = self.next;
+        if (self.step > 0 && i >= self.stop) || (self.step < 0 && i <= self.stop) {
+            return None;
+        }
+        self.next += self.step;
+        Some(i)
+    }
+}
+
+pub fn sum_int(items: impl Iterator<Item = i64>) -> i64 {
+    items.fold(0, |a, b| a + b)
+}
+/// Adds with the same error correction Python 3.12 uses
+pub fn sum_float(items: impl Iterator<Item = f64>) -> f64 {
+    let (mut sum, mut lost) = (0.0f64, 0.0f64);
+    for x in items {
+        let t = sum + x;
+        lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum };
+        sum = t;
+    }
+    if lost != 0.0 && lost.is_finite() { sum + lost } else { sum }
+}
+pub fn sum_value(items: impl Iterator<Item = Value>, start: Value) -> Res<Value> {
+    let mut total = start;
+    for item in items {
+        total = binary("+", &total, &item)?;
+    }
+    Ok(total)
+}
+
+fn pick<T: Py>(items: impl Iterator<Item = T>, want: Ordering) -> Res<Option<T>> {
+    let mut best: Option<T> = None;
+    for item in items {
+        let better = match &best {
+            None => true,
+            Some(b) => item.py_cmp(b)? == want,
+        };
+        if better {
+            best = Some(item);
+        }
+    }
+    Ok(best)
+}
+fn pick_by<T: Py, K: Py>(items: impl Iterator<Item = T>, mut key: impl FnMut(T) -> Res<K>, want: Ordering) -> Res<Option<T>> {
+    let mut best: Option<(K, T)> = None;
+    for item in items {
+        let k = key(item.clone())?;
+        let better = match &best {
+            None => true,
+            Some((b, _)) => k.py_cmp(b)? == want,
+        };
+        if better {
+            best = Some((k, item));
+        }
+    }
+    Ok(best.map(|(_, item)| item))
+}
+fn not_empty<T>(name: &str, found: Option<T>) -> Res<T> {
+    found.ok_or_else(|| Exc::new("ValueError", &format!("{name}() iterable argument is empty")))
+}
+pub fn min_opt<T: Py>(items: impl Iterator<Item = T>) -> Res<Option<T>> {
+    pick(items, Ordering::Less)
+}
+pub fn max_opt<T: Py>(items: impl Iterator<Item = T>) -> Res<Option<T>> {
+    pick(items, Ordering::Greater)
+}
+pub fn min<T: Py>(items: impl Iterator<Item = T>) -> Res<T> {
+    not_empty("min", min_opt(items)?)
+}
+pub fn max<T: Py>(items: impl Iterator<Item = T>) -> Res<T> {
+    not_empty("max", max_opt(items)?)
+}
+pub fn min_opt_by<T: Py, K: Py>(items: impl Iterator<Item = T>, key: impl FnMut(T) -> Res<K>) -> Res<Option<T>> {
+    pick_by(items, key, Ordering::Less)
+}
+pub fn max_opt_by<T: Py, K: Py>(items: impl Iterator<Item = T>, key: impl FnMut(T) -> Res<K>) -> Res<Option<T>> {
+    pick_by(items, key, Ordering::Greater)
+}
+pub fn min_by<T: Py, K: Py>(items: impl Iterator<Item = T>, key: impl FnMut(T) -> Res<K>) -> Res<T> {
+    not_empty("min", min_opt_by(items, key)?)
+}
+pub fn max_by<T: Py, K: Py>(items: impl Iterator<Item = T>, key: impl FnMut(T) -> Res<K>) -> Res<T> {
+    not_empty("max", max_opt_by(items, key)?)
+}
+
+/// Merge sort: stable, and safe when comparing raises an exception
+fn merge_sort<T>(mut items: Vec<T>, less: &mut dyn FnMut(&T, &T) -> Res<bool>) -> Res<Vec<T>> {
+    if items.len() < 2 {
+        return Ok(items);
+    }
+    let right = merge_sort(items.split_off(items.len() / 2), less)?;
+    let left = merge_sort(items, less)?;
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let (mut left, mut right) = (left.into_iter().peekable(), right.into_iter().peekable());
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        let take_right = less(b, a)?;
+        out.extend(if take_right { right.next() } else { left.next() });
+    }
+    out.extend(left);
+    out.extend(right);
+    Ok(out)
+}
+pub fn sorted<T: Py>(items: impl Iterator<Item = T>, reverse: bool) -> Res<List<T>> {
+    let want = if reverse { Ordering::Greater } else { Ordering::Less };
+    merge_sort(items.collect(), &mut |a: &T, b: &T| Ok(a.py_cmp(b)? == want)).map(List::new)
+}
+pub fn sorted_by<T: Py, K: Py>(items: impl Iterator<Item = T>, mut key: impl FnMut(T) -> Res<K>, reverse: bool) -> Res<List<T>> {
+    let want = if reverse { Ordering::Greater } else { Ordering::Less };
+    let keyed = items.map(|x| Ok((key(x.clone())?, x))).collect::<Res<Vec<(K, T)>>>()?;
+    let sorted = merge_sort(keyed, &mut |a: &(K, T), b: &(K, T)| Ok(a.0.py_cmp(&b.0)? == want))?;
+    Ok(List::new(sorted.into_iter().map(|(_, x)| x).collect()))
+}
+
+pub fn ord(c: &Str) -> Res<i64> {
+    let mut chars = c.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c as i64),
+        _ => {
+            let text = format!("ord() expected a character, but string of length {} found", c.length());
+            Err(Exc::new("TypeError", &text))
+        }
+    }
+}
+pub fn chr(code: i64) -> Res<Str> {
+    let c = u32::try_from(code).ok().and_then(char::from_u32);
+    c.map(char_str).ok_or_else(|| Exc::new("ValueError", "chr() arg not in range(0x110000)"))
+}
+
+/// Split a sequence over several names
+pub fn unpack<T: Py>(items: impl Iterator<Item = T>, count: usize) -> Res<std::vec::IntoIter<T>> {
+    let items: Vec<T> = items.collect();
+    if items.len() < count {
+        let text = format!("not enough values to unpack (expected {count}, got {})", items.len());
+        return Err(Exc::new("ValueError", &text));
+    }
+    if items.len() > count {
+        return Err(Exc::new("ValueError", &format!("too many values to unpack (expected {count})")));
+    }
+    Ok(items.into_iter())
+}
+
+pub fn print(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+}
+pub fn print_err(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+pub fn flush() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+pub fn input(prompt: &str) -> Res<Str> {
+    print(prompt);
+    flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(n) if n > 0 => Ok(Str::from(line.trim_end_matches(['\n', '\r']))),
+        _ => Err(Exc::new("EOFError", "EOF when reading a line")),
+    }
+}
+pub fn argv() -> List<Str> {
+    List::collect(std::env::args().map(Str::from))
+}

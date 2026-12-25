@@ -1,0 +1,279 @@
+// `json`
+use super::*;
+
+fn quote(text: &str, ascii: bool, out: &mut String) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 32 || (ascii && !c.is_ascii()) => {
+                let mut units = [0u16; 2];
+                c.encode_utf16(&mut units).iter().for_each(|u| out.push_str(&format!("\\u{u:04x}")));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Writer {
+    indent: Option<String>,
+    sort: bool,
+    ascii: bool,
+    item_sep: String,
+    key_sep: String,
+}
+
+impl Writer {
+    fn line(&self, depth: usize, out: &mut String) {
+        if let Some(indent) = &self.indent {
+            out.push('\n');
+            out.push_str(&indent.repeat(depth));
+        }
+    }
+    fn block(&self, marks: [char; 2], depth: usize, count: usize, out: &mut String, mut each: impl FnMut(usize, &mut String) -> Res<()>) -> Res<()> {
+        out.push(marks[0]);
+        for i in 0..count {
+            if i > 0 {
+                out.push_str(&self.item_sep);
+            }
+            self.line(depth + 1, out);
+            each(i, out)?;
+        }
+        if count > 0 {
+            self.line(depth, out);
+        }
+        out.push(marks[1]);
+        Ok(())
+    }
+    fn value(&self, value: &Value, depth: usize, out: &mut String) -> Res<()> {
+        match value {
+            Value::None => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Int(i) => out.push_str(&i.to_string()),
+            Value::Float(f) if f.is_nan() => out.push_str("NaN"),
+            Value::Float(f) if f.is_infinite() => out.push_str(if *f > 0.0 { "Infinity" } else { "-Infinity" }),
+            Value::Float(f) => out.push_str(&float_repr(*f)),
+            Value::Str(text) => quote(text, self.ascii, out),
+            Value::List(_) | Value::Tuple(_) => {
+                let items: Vec<Value> = value.iter()?.collect();
+                self.block(['[', ']'], depth, items.len(), out, |i, out| self.value(&items[i], depth + 1, out))?;
+            }
+            Value::Dict(dict) => {
+                let mut items: Vec<(Value, Value)> = dict.items().collect();
+                if self.sort {
+                    items = sorted_by(items.into_iter(), |(k, _)| Ok(k), false)?.to_vec();
+                }
+                self.block(['{', '}'], depth, items.len(), out, |i, out| {
+                    let key = match &items[i].0 {
+                        Value::Str(text) => text.to_string(),
+                        Value::Bool(_) | Value::None | Value::Int(_) | Value::Float(_) => {
+                            let mut text = String::new();
+                            self.value(&items[i].0, 0, &mut text)?;
+                            text
+                        }
+                        other => {
+                            let text = format!("keys must be str, int, float, bool or None, not {}", other.type_name());
+                            return Err(Exc::new("TypeError", &text));
+                        }
+                    };
+                    quote(&key, self.ascii, out);
+                    out.push_str(&self.key_sep);
+                    self.value(&items[i].1, depth + 1, out)
+                })?;
+            }
+            other => {
+                let text = format!("Object of type {} is not JSON serializable", other.type_name());
+                return Err(Exc::new("TypeError", &text));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool) -> Res<Str> {
+    let item_sep = if indent.is_some() { "," } else { ", " }.to_string();
+    let indent = indent.map(|n| " ".repeat(n.max(0) as usize));
+    let mut out = String::new();
+    Writer { indent, sort, ascii, item_sep, key_sep: ": ".to_string() }.value(value, 0, &mut out)?;
+    Ok(Str::from(out))
+}
+
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn fail<T>(&self, what: &str, at: usize) -> Res<T> {
+        let before = &self.text[..at];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        let pos = before.chars().count();
+        Err(Exc::new("JSONDecodeError", &format!("{what}: line {line} column {col} (char {pos})")))
+    }
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.at += 1;
+        }
+    }
+    fn word(&mut self, word: &str, value: Value) -> Option<Value> {
+        self.text[self.at..].starts_with(word).then(|| {
+            self.at += word.len();
+            value
+        })
+    }
+    fn value(&mut self) -> Res<Value> {
+        self.space();
+        match self.peek() {
+            Some(b'"') => self.string().map(Value::Str),
+            Some(b'[') => self.list(),
+            Some(b'{') => self.dict(),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => {
+                let found = self
+                    .word("null", Value::None)
+                    .or_else(|| self.word("true", Value::Bool(true)))
+                    .or_else(|| self.word("false", Value::Bool(false)))
+                    .or_else(|| self.word("NaN", Value::Float(f64::NAN)))
+                    .or_else(|| self.word("Infinity", Value::Float(f64::INFINITY)));
+                found.map_or_else(|| self.fail("Expecting value", self.at), Ok)
+            }
+        }
+    }
+    fn number(&mut self) -> Res<Value> {
+        let start = self.at;
+        if let Some(v) = self.word("-Infinity", Value::Float(f64::NEG_INFINITY)) {
+            return Ok(v);
+        }
+        while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
+            self.at += 1;
+        }
+        let text = &self.text[start..self.at];
+        if text.contains(['.', 'e', 'E']) {
+            return text.parse().map(Value::Float).or_else(|_| self.fail("Expecting value", start));
+        }
+        text.parse().map(Value::Int).or_else(|_| self.fail("Expecting value", start))
+    }
+    fn unit(&mut self) -> Res<u32> {
+        let digits = self.text.get(self.at..self.at + 4).and_then(|d| u32::from_str_radix(d, 16).ok());
+        self.at += 4;
+        digits.map_or_else(|| self.fail("Invalid \\uXXXX escape", self.at - 4), Ok)
+    }
+    fn string(&mut self) -> Res<Str> {
+        let start = self.at;
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.text[self.at..].chars().next() else {
+                return self.fail("Unterminated string starting at", start);
+            };
+            self.at += c.len_utf8();
+            match c {
+                '"' => return Ok(Str::from(out)),
+                '\\' => {
+                    let esc = self.peek().unwrap_or(b' ');
+                    self.at += 1;
+                    match esc {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'u' => {
+                            let mut code = self.unit()?;
+                            if (0xD800..0xDC00).contains(&code) && self.text[self.at..].starts_with("\\u") {
+                                self.at += 2;
+                                code = 0x10000 + ((code - 0xD800) << 10) + (self.unit()?.wrapping_sub(0xDC00) & 0x3FF);
+                            }
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        }
+                        b'"' | b'\\' | b'/' => out.push(esc as char),
+                        _ => return self.fail("Invalid \\escape", self.at - 2),
+                    }
+                }
+                c if (c as u32) < 32 => return self.fail("Invalid control character at", self.at - 1),
+                c => out.push(c),
+            }
+        }
+    }
+    fn list(&mut self) -> Res<Value> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.space();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(Value::List(List::new(items)));
+        }
+        loop {
+            items.push(self.value()?);
+            self.space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(Value::List(List::new(items)));
+                }
+                _ => return self.fail("Expecting ',' delimiter", self.at),
+            }
+        }
+    }
+    fn dict(&mut self) -> Res<Value> {
+        self.at += 1;
+        let mut items = Vec::new();
+        self.space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(Value::Dict(Dict::new(items)));
+        }
+        loop {
+            self.space();
+            if self.peek() != Some(b'"') {
+                return self.fail("Expecting property name enclosed in double quotes", self.at);
+            }
+            let key = self.string()?;
+            self.space();
+            if self.peek() != Some(b':') {
+                return self.fail("Expecting ':' delimiter", self.at);
+            }
+            self.at += 1;
+            items.push((Value::Str(key), self.value()?));
+            self.space();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(Value::Dict(Dict::new(items)));
+                }
+                _ => return self.fail("Expecting ',' delimiter", self.at),
+            }
+        }
+    }
+}
+
+pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool) -> Res<()> {
+    file.write(&dumps(value, indent, sort, ascii)?).map(|_| ())
+}
+
+pub fn load(file: &super::files::File) -> Res<Value> {
+    loads(&file.read(None)?)
+}
+
+pub fn loads(text: &Str) -> Res<Value> {
+    let mut reader = Reader { text, at: 0 };
+    let value = reader.value()?;
+    reader.space();
+    if reader.at < text.len() {
+        return reader.fail("Extra data", reader.at);
+    }
+    Ok(value)
+}

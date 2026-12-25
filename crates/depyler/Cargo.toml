@@ -30,6 +30,7 @@ watch = [] # File system watching for agent mode (requires notify dep - not ship
 
 [dependencies]
 depyler-core = { path = "../depyler-core", version = "4.1.3" }
+depyler-engine = { path = "../depyler-engine", version = "4.1.3" }
 depyler-analyzer = { path = "../depyler-analyzer", version = "4.1.3" }
 depyler-verify = { path = "../depyler-verify", version = "4.1.3" }
 depyler-annotations = { path = "../depyler-annotations", version = "4.1.3" }
