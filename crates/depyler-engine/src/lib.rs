@@ -1,6 +1,7 @@
 //! A second conversion engine for Depyler. It keeps Python's behaviour for the
 //! things it supports, such as shared objects and exceptions, and says plainly
 //! when a program uses something it does not support.
+mod bundle;
 mod gen;
 mod layer;
 mod model;
@@ -62,6 +63,12 @@ impl Converted {
         text.push_str("\n[profile.dev]\noverflow-checks = true\n\n[profile.release]\noverflow-checks = true\n\n[workspace]\n");
         Ok(text)
     }
+}
+
+/// Convert a Python file, bundling any local sibling/package `.py` modules it imports.
+pub fn convert_file(input: &Path, libraries: Option<&Path>) -> Result<Converted, Problem> {
+    let source = bundle::bundle_entry(input)?;
+    convert(&source, libraries)
 }
 
 /// Convert a Python program. `libraries` is a folder holding one stand-in crate

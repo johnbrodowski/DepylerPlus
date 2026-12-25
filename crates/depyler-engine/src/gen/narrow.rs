@@ -194,7 +194,10 @@ impl Gen {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") => true,
                     (Ty::List(_), "list") | (Ty::Dict(..), "dict") | (Ty::Set(_), "set") => true,
                     (Ty::Tuple(_) | Ty::VTuple(_), "tuple") | (Ty::Deque(_), "collections.deque") => true,
-                    (Ty::Class(c), _) => self.class(*c).exc_base.is_some() && self.based_on(*c, &short),
+                    (Ty::Class(c), _) => {
+                        (self.class(*c).exc_base.is_some() && self.based_on(*c, &short))
+                            || self.class(*c).builtin_base.as_deref() == Some(short.as_str())
+                    }
                     (Ty::Native(n), _) => *n == short.to_lowercase(),
                     _ => false,
                 };

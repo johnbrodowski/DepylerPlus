@@ -193,7 +193,8 @@ impl Gen {
             "operator" => self.operator_call(name, &g)?,
             "time" => self.time(name, &g)?,
             "random" => self.random(name, &g, whole)?,
-            "os" | "os.path" => self.os(path, &g)?,
+            "os" | "os.path" | "tempfile" => self.os(path, &g)?,
+            "unittest" if name == "main" => Some(self.unittest_main()?),
             "sys" | "sys.stdout" | "sys.stderr" => self.system(path, &g)?,
             "json" => self.json(name, &g)?,
             "re" => self.re(name, &g, whole)?,
@@ -205,6 +206,40 @@ impl Gen {
             Some(made) => Ok(made),
             None => self.no(offset, format!("the library function {path}")),
         }
+    }
+
+    fn unittest_main(&mut self) -> R<E> {
+        let mut steps = Vec::new();
+        let mut count = 0usize;
+        for c in 0..self.m.classes.len() {
+            if !self.m.classes[c].is_testcase {
+                continue;
+            }
+            let cname = self.rust(&Ty::Class(c));
+            let setup = self.method(c, "setUp").map(|id| self.impl_fn(id));
+            let teardown = self.method(c, "tearDown").map(|id| self.impl_fn(id));
+            let tests: Vec<String> = self.m.classes[c]
+                .methods
+                .iter()
+                .filter(|(m, _)| m.starts_with("test_"))
+                .map(|(_, id)| self.impl_fn(*id))
+                .collect();
+            for t in tests {
+                count += 1;
+                let obj = self.temp("tc");
+                let mut call = format!("let {obj} = {cname}::new()?; ");
+                if let Some(s) = &setup {
+                    call.push_str(&format!("{obj}.{s}()?; "));
+                }
+                call.push_str(&format!("{obj}.{t}()?; "));
+                if let Some(td) = &teardown {
+                    call.push_str(&format!("{obj}.{td}()?; "));
+                }
+                steps.push(format!("{{ {call} }}"));
+            }
+        }
+        let code = format!("{{ {} py::print(&format!(\"Ran {count} tests\\n\\nOK\\n\")); }}", steps.join(" "));
+        Ok(atom(code, Ty::None))
     }
 
     fn heapq(&mut self, name: &str, g: &Given) -> R<Option<E>> {
@@ -458,6 +493,7 @@ impl Gen {
                 atom(self.up(&format!("py::files::os_listdir({name})")), list(Ty::Str))
             }
             "os.getcwd" => atom("py::files::os_getcwd()", Ty::Str),
+            "tempfile.gettempdir" => atom("py::files::tempfile_gettempdir()", Ty::Str),
             "os.getenv" | "os.environ.get" => {
                 let name = one(self)?;
                 let got = format!("py::files::os_getenv({name})");
@@ -579,6 +615,18 @@ impl Gen {
     fn other_module(&mut self, path: &str, g: &Given, whole: X) -> R<Option<E>> {
         let site = whole as *const Expr as usize;
         Ok(Some(match path {
+            "collections.ChainMap" => {
+                let k = self.t.site(site, 0);
+                let v = self.t.site(site, 1);
+                let dty = dict(k.clone(), v.clone());
+                let out = self.temp("cm");
+                let mut steps = vec![format!("let {out} = py::Dict::<{}, {}>::new(vec![]);", self.rust(&k), self.rust(&v))];
+                for a in g.at.iter().rev() {
+                    let m = self.arg_as(a, &dty)?;
+                    steps.push(format!("{out}.update({}.items());", m.head()));
+                }
+                atom(format!("{{ {} {out} }}", steps.join(" ")), dty)
+            }
             "collections.deque" => {
                 let part = self.t.site(site, 0);
                 let items = match g.get(0, "iterable") {

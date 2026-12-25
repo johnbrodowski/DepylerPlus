@@ -100,9 +100,12 @@ pub struct Class {
     pub base: Option<usize>,
     /// The built-in exception this is based on
     pub exc_base: Option<String>,
+    /// The built-in type this is based on (`str`, `dict`, `list`, `int`)
+    pub builtin_base: Option<String>,
     pub is_enum: bool,
     pub int_enum: bool,
     pub is_namedtuple: bool,
+    pub is_testcase: bool,
     pub data: Option<DataOpts>,
     pub fields: Vec<FieldDef>,
     pub attrs: Vec<(String, X, Option<X>)>,
@@ -475,9 +478,11 @@ impl Model {
                 name: target.to_string(),
                 base: None,
                 exc_base: None,
+                builtin_base: None,
                 is_enum: false,
                 int_enum: false,
                 is_namedtuple: true,
+                is_testcase: false,
                 data: Some(DataOpts { frozen: true, order: true, no_eq: false }),
                 fields,
                 attrs: Vec::new(),
@@ -611,9 +616,11 @@ impl Model {
             name: c.name.to_string(),
             base: None,
             exc_base: None,
+            builtin_base: None,
             is_enum: false,
             int_enum: false,
             is_namedtuple: false,
+            is_testcase: false,
             data: None,
             fields: Vec::new(),
             attrs: Vec::new(),
@@ -632,6 +639,8 @@ impl Model {
                 "object" | "abc.ABC" | "ABC" => {}
                 "enum.Enum" => class.is_enum = true,
                 "enum.IntEnum" => (class.is_enum, class.int_enum) = (true, true),
+                "unittest.TestCase" | "TestCase" => class.is_testcase = true,
+                "str" | "dict" | "list" | "int" => class.builtin_base = Some(full),
                 _ if self.class_ids.contains_key(&name) && class.base.is_none() => class.base = self.class_ids.get(&name).copied(),
                 _ if crate::runtime::is_exception(&name) => class.exc_base = Some(name),
                 _ => return no(offset, format!("class {} based on {name}", c.name)),
@@ -639,6 +648,7 @@ impl Model {
         }
         if let Some(base) = class.base {
             class.exc_base = self.classes[base].exc_base.clone();
+            class.builtin_base = self.classes[base].builtin_base.clone();
         }
         for d in &c.decorator_list {
             class.data = Some(self.dataclass(d)?);

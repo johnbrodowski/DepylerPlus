@@ -363,7 +363,11 @@ impl Gen {
         let a = self.with_facts(yes, |g| g.expr(&i.body, want))?;
         let b = self.with_facts(no, |g| g.expr(&i.orelse, want))?;
         let ty = self.t.join(&a.ty, &b.ty);
-        let ty = if !matches!(self.full(want), Ty::Unknown) && self.fits(&ty, want) { want.clone() } else { ty };
+        let ty = if !matches!(self.full(want), Ty::Unknown) && !matches!(self.full(&ty), Ty::Any) && self.fits(&ty, want) {
+            want.clone()
+        } else {
+            ty
+        };
         let (a, b) = (self.coerce(a, &ty)?, self.coerce(b, &ty)?);
         Ok(E::low(format!("if {test} {{ {} }} else {{ {} }}", a.own(), b.own()), ty))
     }
@@ -655,6 +659,20 @@ impl Gen {
                 let id = self.method(c, "__contains__").unwrap_or(0);
                 let made = self.call_method(r, c, "__contains__", id, vec![call::Arg::done(l)], offset)?;
                 self.truth(&made)
+            }
+            (_, Ty::Class(c)) if self.class(c).builtin_base.is_some() => {
+                let base = self.class(c).builtin_base.clone().unwrap_or_default();
+                match base.as_str() {
+                    "str" => {
+                        let l = self.coerce(l, &Ty::Str)?;
+                        format!("{}.__inner().get().has({})", r.head(), l.by_ref())
+                    }
+                    "dict" | "list" => {
+                        let l = self.coerce(l, &Ty::Any)?;
+                        format!("{}.__inner().has({})", r.head(), l.by_ref())
+                    }
+                    _ => return self.no(offset, format!("'in' on {}", self.class(c).name)),
+                }
             }
             (Ty::Type(c), _) if self.class(*c).is_enum => {
                 let l = self.coerce(l, &Ty::Str)?;
@@ -954,6 +972,24 @@ impl Gen {
                 let id = self.method(*c, "__getitem__").unwrap_or(0);
                 let i = self.value(slice)?;
                 self.call_method(obj, *c, "__getitem__", id, vec![call::Arg::done(i)], offset)
+            }
+            Ty::Class(c) if self.class(*c).builtin_base.is_some() => {
+                let base = self.class(*c).builtin_base.clone().unwrap_or_default();
+                match base.as_str() {
+                    "dict" => {
+                        let k = self.as_type(slice, &Ty::Any)?;
+                        Ok(E::atom(self.up(&format!("{}.__inner().at({})", obj.head(), k.by_ref())), Ty::Any))
+                    }
+                    "list" => {
+                        let i = self.as_type(slice, &Ty::Int)?;
+                        Ok(E::atom(self.up(&format!("{}.__inner().at({})", obj.head(), i.own())), Ty::Any))
+                    }
+                    "str" => {
+                        let i = self.as_type(slice, &Ty::Int)?;
+                        Ok(E::atom(self.up(&format!("{}.__inner().get().at({})", obj.head(), i.own())), Ty::Str))
+                    }
+                    _ => self.no(offset, format!("indexing {}", self.class(*c).name)),
+                }
             }
             Ty::Native("match") => {
                 let group = self.as_type(slice, &Ty::Any)?;
