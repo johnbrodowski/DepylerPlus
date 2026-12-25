@@ -37,6 +37,7 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
   - Built-in `string.*` module constants (`ascii_lowercase`, `digits`, `hexdigits`, etc.) now resolve before unmapped third-party module paths (fixing all 24 `string.*` constant tests).
   - Dynamic `abs()` support on `py::Value` (with overflow and type checks) and `bool`.
   - Ternary expression (`a if cond else b`) type inference no longer forces branches into an incompatible narrower type from an earlier pass.
+  - Added `str.format()` (positional, numbered, keyword, `!s`/`!r`, format specs), `collections.namedtuple` (assignment, subclassing, defaults, and unpacking), `itertools.count`, tuple repetition (`tuple * int`), 64-bit bitshifts, and dynamic `str` methods on `py::Value`.
 
 ## Verified Test Results
 
@@ -44,6 +45,8 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
 |------------------|--------|-------|
 | **`depyler-engine` end-to-end tests** | **25 / 25 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
+| **GitHub: `thomasahle/sunfish` (chess engine)** | **Exact UCI search match** | 662-line standalone chess engine — transpiles, compiles (`rustc -O -C overflow-checks=on`), matches Python depth-for-depth & centipawn score |
+| **GitHub: `asweigart/PythonStdioGames` (`blackjack.py`)** | **Compiles & runs natively** | 239-line unmodified CLI game using `str.format()` |
 | **Untyped SQL Engine (`examples/mini_sql.py`)** | **Exact byte-for-byte match** | 807-line untyped SQL engine (lexer, parser, 4-table joins, `GROUP BY`/`HAVING`, `LIKE`, `yield` pipelines, indexes, `ROLLBACK`/`COMMIT`, JSON) — transpiles in 0.78s, compiles in 2.89s |
 
 ## Features

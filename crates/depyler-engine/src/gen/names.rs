@@ -44,7 +44,7 @@ impl Gen {
             return true;
         }
         match self.owner(name) {
-            Some(0) => !self.m.top_funcs.contains_key(name) && !self.m.aliases.contains_key(name),
+            Some(0) => !self.m.top_funcs.contains_key(name) && !self.m.aliases.contains_key(name) && !self.m.class_ids.contains_key(name),
             other => other.is_some(),
         }
     }

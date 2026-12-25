@@ -193,8 +193,20 @@ impl Gen {
                 let (l, r) = (self.coerce(l, &ty)?, self.coerce(r, &ty)?);
                 Ok(E::atom(format!("{}.plus({})", l.head(), r.by_ref()), ty))
             }
-            (Ty::List(_), Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), l.ty.clone())),
-            (Ty::Int, Ty::List(_)) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), r.ty.clone())),
+            (Ty::List(_), Ty::Int) | (Ty::VTuple(_), Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), l.ty.clone())),
+            (Ty::Int, Ty::List(_)) | (Ty::Int, Ty::VTuple(_)) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), r.ty.clone())),
+            (Ty::Tuple(a), Ty::Int) if op == "*" => {
+                let item = a.iter().fold(Ty::Unknown, |acc, x| self.t.join(&acc, x));
+                let vt = Ty::VTuple(Box::new(if item == Ty::Unknown { Ty::Any } else { item }));
+                let l = self.coerce(l, &vt)?;
+                Ok(E::atom(format!("{}.times({})", l.head(), r.own()), vt))
+            }
+            (Ty::Int, Ty::Tuple(a)) if op == "*" => {
+                let item = a.iter().fold(Ty::Unknown, |acc, x| self.t.join(&acc, x));
+                let vt = Ty::VTuple(Box::new(if item == Ty::Unknown { Ty::Any } else { item }));
+                let r = self.coerce(r, &vt)?;
+                Ok(E::atom(format!("{}.times({})", r.head(), l.own()), vt))
+            }
             (Ty::Tuple(a), Ty::Tuple(b)) if op == "+" => self.join_tuples(&l, a, &r, b),
             (Ty::Tuple(a), Ty::VTuple(_)) | (Ty::VTuple(_), Ty::Tuple(a)) if op == "+" => {
                 let ty = a.iter().fold(self.t.join(&lt, &rt), |t, _| t);
@@ -265,7 +277,7 @@ impl Gen {
             }
             "//" => E::atom(self.up(&format!("py::floordiv({}, {})", typed(&l), typed(&r))), ty),
             "%" => E::atom(self.up(&format!("py::modulo({}, {})", typed(&l), typed(&r))), ty),
-            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => E::low(format!("{} {op} {}", l.head(), r.head()), ty),
+            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => E::low(format!("{} {op} {}", typed(&l), typed(&r)), ty),
             _ => return self.no(offset, format!("the operator {op} here")),
         })
     }

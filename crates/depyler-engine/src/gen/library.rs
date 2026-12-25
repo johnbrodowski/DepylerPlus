@@ -172,7 +172,7 @@ impl Gen {
             let names = crate::model::names_in(whole);
             return self.lazy_call(path, Given::new(args, offset), &names);
         }
-        if matches!(path, "enumerate" | "zip" | "itertools.chain" | "itertools.islice") {
+        if matches!(path, "enumerate" | "zip" | "itertools.chain" | "itertools.islice" | "itertools.count") {
             // the sources are read through handles of their own
             return self.lazy_iter(whole);
         }
@@ -772,6 +772,21 @@ impl Gen {
             "expandtabs" => {
                 let size = self.int_or(g.at.first(), "8")?;
                 text(format!("{s}.expandtabs({size})"))
+            }
+            "format" => {
+                let mut pos = Vec::new();
+                for a in &g.at {
+                    pos.push(self.arg_as(a, &Ty::Any)?.own());
+                }
+                let mut kw = Vec::new();
+                for a in &g.named {
+                    if let Some(k) = &a.name {
+                        kw.push(format!("({k:?}, {})", self.arg_as(a, &Ty::Any)?.own()));
+                    } else {
+                        return self.no(g.offset, "str.format with **kwargs");
+                    }
+                }
+                atom(self.up(&format!("py::str_format({}, &[{}], &[{}])", obj.by_ref(), pos.join(", "), kw.join(", "))), Ty::Str)
             }
             _ => return Ok(None),
         }))

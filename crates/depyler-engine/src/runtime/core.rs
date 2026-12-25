@@ -533,6 +533,83 @@ pub fn le<T: Py>(a: &T, b: &T) -> Res<bool> {
 pub fn format<T: Py>(value: &T, spec: &str) -> Res<Str> {
     value.py_format(spec).map(Str::from)
 }
+pub fn str_format(template: &Str, args: &[Value], kwargs: &[(&str, Value)]) -> Res<Str> {
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0;
+    let mut auto_idx: usize = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                let mut depth = 1usize;
+                while end < bytes.len() && depth > 0 {
+                    match bytes[end] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        end += 1;
+                    }
+                }
+                if depth != 0 {
+                    return Err(Exc::new("ValueError", "Single '{' encountered in format string"));
+                }
+                let inner = &template[start..end];
+                let (field_conv, spec) = match inner.find(':') {
+                    Some(pos) => (&inner[..pos], &inner[pos + 1..]),
+                    None => (inner, ""),
+                };
+                let (field, conv) = match field_conv.find('!') {
+                    Some(pos) => (&field_conv[..pos], &field_conv[pos + 1..]),
+                    None => (field_conv, ""),
+                };
+                let val: Value = if field.is_empty() {
+                    let v = args.get(auto_idx).ok_or_else(|| Exc::new("IndexError", "Replacement index out of range"))?;
+                    auto_idx += 1;
+                    v.clone()
+                } else if let Ok(idx) = field.parse::<usize>() {
+                    args.get(idx).ok_or_else(|| Exc::new("IndexError", "Replacement index out of range"))?.clone()
+                } else {
+                    kwargs
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| *k == field)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| Exc::new("KeyError", &format!("'{field}'")))?
+                };
+                let val = match conv {
+                    "r" => Value::Str(Str::from(val.repr())),
+                    "s" => Value::Str(Str::from(val.py_str())),
+                    _ => val,
+                };
+                out.push_str(&val.py_format(spec)?);
+                i = end + 1;
+            }
+            b'}' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                    out.push('}');
+                    i += 2;
+                } else {
+                    return Err(Exc::new("ValueError", "Single '}' encountered in format string"));
+                }
+            }
+            _ => {
+                let ch = template[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok(Str::from(out))
+}
 pub fn cast<T: Py>(value: &Value) -> Res<T> {
     T::from_value(value)
 }
@@ -918,6 +995,13 @@ impl<T: Py> Tup<T> {
     }
     pub fn plus(&self, other: &Self) -> Self {
         Tup::new(self.0.iter().chain(other.0.iter()).cloned().collect())
+    }
+    pub fn times(&self, n: i64) -> Self {
+        let mut out = Vec::new();
+        for _ in 0..n.max(0) {
+            out.extend(self.0.iter().cloned());
+        }
+        Tup::new(out)
     }
 }
 
@@ -2526,6 +2610,9 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("*", Str(a), _) if right.whole().is_some() => return Ok(Str(a.times(right.whole().unwrap_or(0)))),
         ("*", _, Str(b)) if left.whole().is_some() => return Ok(Str(b.times(left.whole().unwrap_or(0)))),
         ("*", List(a), _) if right.whole().is_some() => return Ok(List(a.times(right.whole().unwrap_or(0)))),
+        ("*", _, List(b)) if left.whole().is_some() => return Ok(List(b.times(left.whole().unwrap_or(0)))),
+        ("*", Tuple(a), _) if right.whole().is_some() => return Ok(Tuple(a.times(right.whole().unwrap_or(0)))),
+        ("*", _, Tuple(b)) if left.whole().is_some() => return Ok(Tuple(b.times(left.whole().unwrap_or(0)))),
         ("-", Set(a), Set(b)) => return Ok(Set(a.difference(b))),
         ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
         ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
@@ -2629,6 +2716,12 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::Str(v), "upper") => v.upper().to_value(),
         (Value::Str(v), "title") => v.title().to_value(),
         (Value::Str(v), "capitalize") => v.capitalize().to_value(),
+        (Value::Str(v), "swapcase") => v.swapcase().to_value(),
+        (Value::Str(v), "isupper") => v.isupper().to_value(),
+        (Value::Str(v), "islower") => v.islower().to_value(),
+        (Value::Str(v), "isalnum") => v.isalnum().to_value(),
+        (Value::Str(v), "isspace") => v.isspace().to_value(),
+        (Value::Str(v), "format") => str_format(v, &args, &[])?.to_value(),
         (Value::Str(v), "split") => v.split(maybe(0)?.as_ref(), -1)?.to_value(),
         (Value::Str(v), "splitlines") => v.splitlines(false).to_value(),
         (Value::Str(v), "startswith") => v.starts(&text(0)?).to_value(),

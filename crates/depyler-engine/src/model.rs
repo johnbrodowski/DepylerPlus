@@ -102,6 +102,7 @@ pub struct Class {
     pub exc_base: Option<String>,
     pub is_enum: bool,
     pub int_enum: bool,
+    pub is_namedtuple: bool,
     pub data: Option<DataOpts>,
     pub fields: Vec<FieldDef>,
     pub attrs: Vec<(String, X, Option<X>)>,
@@ -378,6 +379,7 @@ impl Model {
     pub fn read(body: Body) -> R<Model> {
         let mut m = Model::default();
         m.collect_imports(body);
+        m.collect_namedtuples(body);
         m.func(FnKind::Module, "program", None, None, None, body, None, 0)?;
         for id in 1..m.funcs.len() {
             let own: HashSet<String> = m.funcs[id].globals.clone();
@@ -412,6 +414,75 @@ impl Model {
                 Stmt::FunctionDef(x) => self.collect_imports(&x.body),
                 _ => {}
             }
+        }
+    }
+
+    fn namedtuple_fields(&self, expr: &'static Expr) -> Option<Vec<FieldDef>> {
+        let Expr::Call(call) = expr else { return None };
+        let name = dotted(&call.func)?;
+        let full = self.imports.get(&name).cloned().unwrap_or(name);
+        if full != "collections.namedtuple" && full != "namedtuple" {
+            return None;
+        }
+        let field_arg = call.args.get(1)?;
+        let mut names: Vec<String> = Vec::new();
+        match field_arg {
+            Expr::Constant(c) => {
+                if let Constant::Str(s) = &c.value {
+                    names.extend(s.replace(',', " ").split_whitespace().map(str::to_string));
+                }
+            }
+            Expr::List(l) => {
+                for e in &l.elts {
+                    names.push(text(e)?.to_string());
+                }
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elts {
+                    names.push(text(e)?.to_string());
+                }
+            }
+            _ => return None,
+        }
+        let mut defaults: Vec<Option<X>> = vec![None; names.len()];
+        if let Some(kw) = call.keywords.iter().find(|k| k.arg.as_deref() == Some("defaults")) {
+            let elts: Option<&'static [Expr]> = match &kw.value {
+                Expr::Tuple(t) => Some(&t.elts),
+                Expr::List(l) => Some(&l.elts),
+                _ => None,
+            };
+            if let Some(elts) = elts {
+                let start = names.len().saturating_sub(elts.len());
+                for (i, d) in elts.iter().enumerate() {
+                    if start + i < defaults.len() {
+                        defaults[start + i] = Some(d);
+                    }
+                }
+            }
+        }
+        Some(names.into_iter().zip(defaults).map(|(name, default)| FieldDef { name, ann: None, default }).collect())
+    }
+
+    fn collect_namedtuples(&mut self, body: Body) {
+        for s in body {
+            let Stmt::Assign(a) = s else { continue };
+            let Some(target) = a.targets.first().and_then(name_of) else { continue };
+            let Some(fields) = self.namedtuple_fields(&a.value) else { continue };
+            let id = self.classes.len();
+            self.class_ids.insert(target.to_string(), id);
+            self.by_node.insert(s as *const Stmt as usize, id);
+            self.classes.push(Class {
+                name: target.to_string(),
+                base: None,
+                exc_base: None,
+                is_enum: false,
+                int_enum: false,
+                is_namedtuple: true,
+                data: Some(DataOpts { frozen: true, order: true, no_eq: false }),
+                fields,
+                attrs: Vec::new(),
+                methods: Vec::new(),
+            });
         }
     }
 
@@ -542,12 +613,19 @@ impl Model {
             exc_base: None,
             is_enum: false,
             int_enum: false,
+            is_namedtuple: false,
             data: None,
             fields: Vec::new(),
             attrs: Vec::new(),
             methods: Vec::new(),
         };
         for base in &c.bases {
+            if let Some(nt_fields) = self.namedtuple_fields(base) {
+                class.is_namedtuple = true;
+                class.data = Some(DataOpts { frozen: true, order: true, no_eq: false });
+                class.fields.extend(nt_fields);
+                continue;
+            }
             let name = dotted(base).unwrap_or_default();
             let full = self.imports.get(&name).cloned().unwrap_or(name.clone());
             match full.as_str() {
