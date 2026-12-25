@@ -43,15 +43,25 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
 
 ## Verified Test Results
 
-| Suite / Workload | Result | Notes |
-|------------------|--------|-------|
+### Core & Engine Test Suites
+
+| Suite | Result | Notes |
+|-------|--------|-------|
 | **`depyler-engine` end-to-end tests** | **25 / 25 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
-| **GitHub: `thomasahle/sunfish` (chess engine)** | **Exact UCI search match** | 662-line standalone chess engine — transpiles, compiles (`rustc -O -C overflow-checks=on`), matches Python depth-for-depth & centipawn score |
-| **GitHub: `iafisher/tiny-interpreter` (bytecode VM)** | **10 / 10 unit tests passed** | 657-line **100% unmodified** compiler, VM, `argparse` CLI & `unittest.TestCase` suite (`--test` → `Ran 10 tests — OK`) |
-| **GitHub: `asweigart/PythonStdioGames` (`blackjack.py`)** | **Compiles & runs natively** | 239-line unmodified CLI game using `str.format()` |
-| **Untyped SQL Engine (`examples/mini_sql.py`)** | **Exact byte-for-byte match** | 807-line untyped SQL engine (lexer, parser, 4-table joins, `GROUP BY`/`HAVING`, `LIKE`, `yield` pipelines, indexes, `ROLLBACK`/`COMMIT`, JSON) — transpiles in 0.78s, compiles in 2.89s |
-| **6-File MiniGit VCS & Spreadsheet Engine** | **Exact byte-for-byte match** | 6-module Git-like VCS (diamond imports, `Oid(str)`, `CommitMeta(dict)`, LCS diff, 3-way merge, `unittest`), plus 670-line reactive spreadsheet (`mini_excel.py`) |
+
+### GitHub & Stress-Test Benchmarks
+
+All benchmarks were freshly transpiled with `depyler-engine` and compiled with `rustc -O -C overflow-checks=on --edition 2021` into standalone native Windows binaries (zero Python runtime required):
+
+| Project / Source | Python Input | Generated Rust | Transpile | Compile (`-O`) | Binary Size | Verification |
+|------------------|-------------:|---------------:|----------:|---------------:|------------:|--------------|
+| **[thomasahle/sunfish](https://github.com/thomasahle/sunfish)** (`sunfish.py`, standalone chess engine) | 641 lines (31.3 KB) | 6,255 lines (225.3 KB) | **0.12s** | 10.86s | 864 KB | Live UCI search (`e2e4 e7e5` → `bestmove d2d4`) matches Python depth-for-depth & score-for-score |
+| **[iafisher/tiny-interpreter](https://github.com/iafisher/tiny-interpreter)** (`tiny.py`, 100% unmodified) | 657 lines (20.0 KB) | 7,059 lines (240.5 KB) | **0.07s** | 6.76s | 663 KB | Compiles & runs `--test` natively: **10 / 10 `unittest` tests OK** |
+| **[asweigart/PythonStdioGames](https://github.com/asweigart/PythonStdioGames)** (`blackjack.py`, 100% unmodified) | 239 lines (8.1 KB) | 5,496 lines (190.6 KB) | **0.03s** | 6.26s | 506 KB | Compiles & runs interactively natively (`str.format()` + CLI loop) |
+| **[examples/mini_sql.py](examples/mini_sql.py)** (Relational SQL engine, untyped) | 1,272 lines (42.3 KB) | 8,165 lines (282.7 KB) | **0.16s** | 14.01s | 1,112 KB | **Exact byte-for-byte match** vs Python (4-table joins, `GROUP BY`, `ROLLBACK`/`COMMIT`, JSON) |
+| **Multi-Sheet Reactive Spreadsheet** (`mini_excel.py`, untyped) | 899 lines (29.8 KB) | 7,251 lines (254.5 KB) | **0.14s** | 13.21s | 990 KB | **Exact byte-for-byte match** vs Python (`re`, `tempfile`, `VLOOKUP`, `#CYCLE!`, undo/redo) |
+| **6-File Git-like VCS** (`mini_git/`, 6 modules, untyped) | 449 lines (14.5 KB) | 6,350 lines (222.3 KB) | **0.07s** | 7.93s | 800 KB | **Exact hashes + 2 / 2 `unittest` tests OK** (diamond imports, `Oid(str)`, `CommitMeta(dict)`, 3-way merge) |
 
 ## Features
 
