@@ -15,6 +15,7 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
 ## Table of Contents
 
 - [What's New in DepylerPlus](#whats-new-in-depylerplus)
+- [Why DepylerPlus?](#why-depylerplus)
 - [Verified Test Results](#verified-test-results)
 - [Features](#features)
 - [Installation](#installation)
@@ -40,6 +41,34 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
   - Added `str.format()` (positional, numbered, keyword, `!s`/`!r`, format specs), `collections.namedtuple` (assignment, subclassing, defaults, and unpacking), `itertools.count`, tuple repetition (`tuple * int`), 64-bit bitshifts, and dynamic `str` methods on `py::Value`.
   - Added **multi-file local Python project bundling** (`import mod`, `from mod import ...`, relative imports, diamond deduplication, `__main__` guard stripping), **built-in subclassing** (`str`, `dict`, `list`, `int` with inner delegation, slicing & `isinstance`), **`unittest.TestCase`** (`assertEqual`/`assertRaises`/`unittest.main`), `collections.ChainMap`, `type()`, and `tempfile.gettempdir`.
   - Added **`argparse.ArgumentParser`** (`add_argument`, `parse_args`, `Namespace`), **dynamic `py::Value` kwargs/`*args` dispatch (`py::call_kw`)**, and **custom function & method decorators**.
+
+## Why DepylerPlus?
+
+### Plugin-Style Stand-In Library Layer (`DEPYLER_LAYERS`)
+
+Most Python-to-native tools either bundle CPython or hardcode a small list of stdlib mappings inside the compiler. **DepylerPlus takes a different approach:** nothing about third-party libraries is hardcoded in `depyler-engine`.
+
+Instead, you drop a thin Rust wrapper crate for any external Python package into a `DEPYLER_LAYERS` folder (e.g., `libraries/pygame/src/lib.rs`, `libraries/requests/src/lib.rs`) annotated with one-line doc comments:
+
+```rust
+/// python: rect(surface, color, rect, width=0)
+pub fn draw_rect(surface: &mut Surface, color: Color, rect: Rect, width: i32) { ... }
+
+/// python: iter(x, y)
+pub struct Vec2 { pub x: f64, pub y: f64 }
+```
+
+When a Python script does `import <package>`, `depyler-engine` parses `libraries/<package>/src/lib.rs` with `syn`, automatically learns every Python name, parameter default, borrow, and type cast, emits native Rust calls, and wires the dependency into `Cargo.toml` — **no compiler edits or rebuilds required**. Build a bridge once (by hand or with an offline model), and every future Python app using that library compiles to standalone native Rust deterministically in milliseconds.
+
+### How DepylerPlus Compares
+
+| Approach | Standalone Rust Binary | Untyped Multi-File Python | Third-Party Libraries | Deterministic (No AI at Transpile Time) |
+|----------|------------------------|---------------------------|-----------------------|-----------------------------------------|
+| **DepylerPlus (`depyler-engine`)** | **Yes** (zero Python runtime) | **Yes** (shared objects, inheritance, exceptions, `yield`, built-in subclasses) | **Drop-in `DEPYLER_LAYERS` Rust wrapper crates** (build once, reuse forever) | **Yes** (~0.03s–0.16s per app) |
+| **Nuitka / Cython** | No (bundles/links CPython) | Yes | Runs original Python packages via CPython runtime | Yes |
+| **Codon** | Native (LLVM), not Rust | Limited (typed/static subset) | Calls back into `libpython` (`from python import`) | Yes |
+| **`py2many` / upstream `depyler`** | Yes | Limited (type-annotated code) | Hardcoded inside compiler source (requires compiler rebuild) | Yes |
+| **Pure LLM Converters** | Varies | Varies | Re-invents mappings every run (token cost & hallucination risk) | No |
 
 ## Verified Test Results
 
