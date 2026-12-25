@@ -351,7 +351,7 @@ impl Gen {
         let a = self.with_facts(yes, |g| g.expr(&i.body, want))?;
         let b = self.with_facts(no, |g| g.expr(&i.orelse, want))?;
         let ty = self.t.join(&a.ty, &b.ty);
-        let ty = if matches!(want, Ty::Unknown) || self.full(&ty) == self.full(want) { ty } else { want.clone() };
+        let ty = if !matches!(self.full(want), Ty::Unknown) && self.fits(&ty, want) { want.clone() } else { ty };
         let (a, b) = (self.coerce(a, &ty)?, self.coerce(b, &ty)?);
         Ok(E::low(format!("if {test} {{ {} }} else {{ {} }}", a.own(), b.own()), ty))
     }
