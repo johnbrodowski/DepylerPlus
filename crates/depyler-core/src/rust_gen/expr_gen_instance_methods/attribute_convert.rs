@@ -32,11 +32,6 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
     }
 
     pub(crate) fn convert_attribute(&mut self, value: &HirExpr, attr: &str) -> Result<syn::Expr> {
-        if let Some(path) = self.unmapped_module_path(value) {
-            let item = keywords::safe_ident(attr);
-            return Ok(parse_quote! { #(#path)::*::#item });
-        }
-
         // DEPYLER-1402: Handle type(x).__name__ pattern
         if attr == "__name__" {
             if let HirExpr::Call { func, args, .. } = value {
@@ -175,6 +170,11 @@ impl<'a, 'b> ExpressionConverter<'a, 'b> {
         // CB-200 Batch 12: Module constant dispatcher (math, string, re, sys, imported modules)
         if let Some(result) = self.try_convert_module_constant(value, attr)? {
             return Ok(result);
+        }
+
+        if let Some(path) = self.unmapped_module_path(value) {
+            let item = keywords::safe_ident(attr);
+            return Ok(parse_quote! { #(#path)::*::#item });
         }
 
         // CB-200 Batch 12: Instance property dispatcher (fractions, pathlib, datetime, timedelta)
