@@ -615,6 +615,7 @@ impl Gen {
     fn other_module(&mut self, path: &str, g: &Given, whole: X) -> R<Option<E>> {
         let site = whole as *const Expr as usize;
         Ok(Some(match path {
+            "argparse.ArgumentParser" => atom("py::extra::ArgParser::new()", Ty::Native("argparser")),
             "collections.ChainMap" => {
                 let k = self.t.site(site, 0);
                 let v = self.t.site(site, 1);
@@ -704,6 +705,7 @@ impl Gen {
             (Ty::Native("path"), "name" | "stem" | "suffix") => atom(format!("{head}.{name}()"), Ty::Str),
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
             (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
+            (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
             _ => return None,
         })
@@ -725,6 +727,7 @@ impl Gen {
             Ty::Native("regex") => self.regex_method(&obj, name, &g)?,
             Ty::Native("csvwriter") => self.csv_method(&obj, name, &g)?,
             Ty::Native("datetime") => self.date_method(&obj, name, &g)?,
+            Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),
             _ => None,
         };
@@ -1053,6 +1056,43 @@ impl Gen {
             "readline" => atom(self.up(&format!("{f}.readline()")), Ty::Str),
             "readlines" => atom(self.up(&format!("{f}.readlines()")), list(Ty::Str)),
             "close" | "flush" => atom(self.up(&format!("{f}.{name}()")), Ty::None),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn argparser_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
+        let p = obj.head();
+        Ok(Some(match name {
+            "add_argument" => {
+                let mut names = Vec::new();
+                for a in &g.at {
+                    names.push(self.arg_as(a, &Ty::Str)?.own());
+                }
+                let dest = match g.named("dest") {
+                    Some(a) if !a.written().is_some_and(is_none) => format!("Some({})", self.arg_as(a, &Ty::Str)?.own()),
+                    _ => "None".to_string(),
+                };
+                let default = match g.named("default") {
+                    Some(a) => self.arg_as(a, &Ty::Any)?.own(),
+                    None => "py::Value::None".to_string(),
+                };
+                let action = match g.named("action") {
+                    Some(a) => self.arg_as(a, &Ty::Str)?.own(),
+                    None => "py::s(\"store\")".to_string(),
+                };
+                let kind = match g.named("type").and_then(Arg::written).and_then(name_of) {
+                    Some(k) => format!("py::s({k:?})"),
+                    None => "py::s(\"str\")".to_string(),
+                };
+                atom(format!("{p}.add_argument(vec![{}], {dest}, {default}, {action}, {kind})", names.join(", ")), Ty::None)
+            }
+            "parse_args" => {
+                let argv = match g.at.first() {
+                    Some(a) if !a.written().is_some_and(is_none) => format!("Some({})", self.arg_as(a, &list(Ty::Str))?.own()),
+                    _ => "None".to_string(),
+                };
+                atom(self.up(&format!("{p}.parse_args({argv})")), Ty::Native("namespace"))
+            }
             _ => return Ok(None),
         }))
     }

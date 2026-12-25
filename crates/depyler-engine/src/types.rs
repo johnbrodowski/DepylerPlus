@@ -57,6 +57,8 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("match", "py::regex::Match"),
     ("regex", "py::regex::Pattern"),
     ("datetime", "py::extra::DateTime"),
+    ("argparser", "py::extra::ArgParser"),
+    ("namespace", "py::extra::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
 ];
 
