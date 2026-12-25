@@ -1,0 +1,1304 @@
+//! Statements and function bodies
+use super::call::Arg;
+use super::expr::{op_text, typed};
+use super::names::ident;
+use super::*;
+use rustpython_parser::ast::{self, Ranged};
+
+pub type State = Option<HashSet<String>>;
+
+pub fn join_states(a: State, b: State) -> State {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+    }
+}
+
+fn start(s: &Stmt) -> u32 {
+    s.range().start().into()
+}
+
+fn target_paths(e: &Expr, out: &mut Vec<String>) {
+    match e {
+        Expr::Name(_) | Expr::Attribute(_) => out.extend(dotted(e)),
+        Expr::Subscript(s) => out.extend(dotted(&s.value)),
+        Expr::Tuple(t) => t.elts.iter().for_each(|x| target_paths(x, out)),
+        Expr::List(t) => t.elts.iter().for_each(|x| target_paths(x, out)),
+        Expr::Starred(s) => target_paths(&s.value, out),
+        _ => {}
+    }
+}
+
+/// Everything given a new value somewhere in these statements
+pub fn changed_names(body: &[Stmt], out: &mut Vec<String>) {
+    for s in body {
+        match s {
+            Stmt::Assign(x) => x.targets.iter().for_each(|t| target_paths(t, out)),
+            Stmt::AugAssign(x) => target_paths(&x.target, out),
+            Stmt::AnnAssign(x) => target_paths(&x.target, out),
+            Stmt::For(x) => {
+                target_paths(&x.target, out);
+                changed_names(&x.body, out);
+                changed_names(&x.orelse, out);
+            }
+            Stmt::While(x) => {
+                changed_names(&x.body, out);
+                changed_names(&x.orelse, out);
+            }
+            Stmt::If(x) => {
+                changed_names(&x.body, out);
+                changed_names(&x.orelse, out);
+            }
+            Stmt::With(x) => changed_names(&x.body, out),
+            Stmt::Try(x) => {
+                changed_names(&x.body, out);
+                for ast::ExceptHandler::ExceptHandler(h) in &x.handlers {
+                    changed_names(&h.body, out);
+                }
+                changed_names(&x.orelse, out);
+                changed_names(&x.finalbody, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The expressions a simple statement evaluates
+fn simple_parts(s: &'static Stmt) -> Vec<X> {
+    match s {
+        Stmt::Expr(x) => vec![&x.value],
+        Stmt::Assign(x) => std::iter::once(&*x.value).chain(&x.targets).collect(),
+        Stmt::AugAssign(x) => vec![&x.value, &x.target],
+        Stmt::AnnAssign(x) => x.value.as_deref().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Gen {
+    // ---------------------------------------------------------- blocks ----
+
+    pub fn block(&mut self, body: Body) -> R<String> {
+        let (Some(first), Some(last)) = (body.first(), body.last()) else { return Ok(String::new()) };
+        self.cx.blocks.push((start(first), end(last)));
+        let saved = self.cx.narrow.clone();
+        let out = self.statements(body);
+        self.cx.blocks.pop();
+        self.cx.narrow = saved;
+        let mut names = Vec::new();
+        changed_names(body, &mut names);
+        self.forget(&names);
+        out
+    }
+
+    fn statements(&mut self, body: Body) -> R<String> {
+        let mut out = String::new();
+        for s in body {
+            let depth = (self.cx.frames.len(), self.cx.layers.len(), self.cx.blocks.len(), self.cx.exc.len(), self.breaks.len());
+            match self.stmt(s) {
+                Ok(code) if code.is_empty() => {}
+                Ok(code) => {
+                    out.push_str(&code);
+                    out.push('\n');
+                }
+                Err(mut err) => {
+                    if err.offset == 0 {
+                        err.offset = start(s);
+                    }
+                    if self.strict {
+                        return Err(err);
+                    }
+                    // Still learning types: leave this statement for a later pass
+                    self.cx.frames.truncate(depth.0);
+                    self.cx.layers.truncate(depth.1);
+                    self.cx.blocks.truncate(depth.2);
+                    self.cx.exc.truncate(depth.3);
+                    self.breaks.truncate(depth.4);
+                }
+            }
+            if simple_parts(s).into_iter().any(has_call) {
+                self.after_call();
+            }
+        }
+        Ok(out)
+    }
+
+    /// A call may have changed anything another name can reach
+    fn after_call(&mut self) {
+        let facts = std::mem::take(&mut self.cx.narrow);
+        self.cx.narrow = facts
+            .into_iter()
+            .filter(|(path, ty)| {
+                let local = !path.contains(['.', '[']) && self.owner(path).is_some_and(|f| f != 0 && !self.shared.contains(&(f, path.clone())));
+                local || matches!(ty, Ty::Class(_))
+            })
+            .collect();
+    }
+
+    fn stmt(&mut self, s: &'static Stmt) -> R<String> {
+        match s {
+            Stmt::Expr(x) => self.expr_stmt(&x.value),
+            Stmt::Assign(x) => self.assign_stmt(&x.targets, &x.value),
+            Stmt::AnnAssign(x) => self.ann_assign(x),
+            Stmt::AugAssign(x) => self.aug_assign(x),
+            Stmt::Return(x) => self.return_stmt(x.value.as_deref()),
+            Stmt::If(x) => self.if_stmt(x),
+            Stmt::While(x) => self.while_stmt(x),
+            Stmt::For(x) => self.for_stmt(x, end(s)),
+            Stmt::Break(_) => self.jump(true, start(s)),
+            Stmt::Continue(_) => self.jump(false, start(s)),
+            Stmt::Raise(x) => self.raise(x),
+            Stmt::Try(x) => self.try_stmt(x, s),
+            Stmt::With(x) => self.with_stmt(x, end(s)),
+            Stmt::Assert(x) => self.assert_stmt(x),
+            Stmt::Delete(x) => self.delete(x),
+            Stmt::FunctionDef(_) => self.def_stmt(s),
+            Stmt::ClassDef(_) => self.class_stmt(s),
+            Stmt::Pass(_) | Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Import(_) | Stmt::ImportFrom(_) => Ok(String::new()),
+            _ => self.no(start(s), "this kind of statement"),
+        }
+    }
+
+    fn expr_stmt(&mut self, e: X) -> R<String> {
+        match e {
+            Expr::Constant(_) => Ok(String::new()),
+            Expr::YieldFrom(y) => self.yield_from(&y.value, at(e)),
+            Expr::IfExp(i) => {
+                let test = self.cond(&i.test)?;
+                let (yes, no) = self.learn(&i.test)?;
+                let a = self.with_facts(yes, |g| g.expr_stmt(&i.body))?;
+                let b = self.with_facts(no, |g| g.expr_stmt(&i.orelse))?;
+                Ok(format!("if {test} {{ {a} }} else {{ {b} }}"))
+            }
+            _ => {
+                let made = self.value(e)?;
+                Ok(match made.kind {
+                    Kind::Place | Kind::Ref => format!("let _ = &{};", made.code),
+                    _ => format!("{};", made.code),
+                })
+            }
+        }
+    }
+
+    fn yield_from(&mut self, source: X, offset: u32) -> R<String> {
+        let Some(out) = self.cx.yields.clone() else { return self.no(offset, "yield here") };
+        self.header = true;
+        let (items, ty) = self.iter(source)?;
+        let Ty::Iter(item) = self.fact(&(Slot::Return, self.cx.func, String::new())) else { return Ok(String::new()) };
+        let v = self.temp("item");
+        let made = self.put_made(E::place(v.clone(), ty), &item)?;
+        let check = self.check_generator();
+        let give = self.up(&format!("{out}.give({}).await", made.own()));
+        Ok(format!("for {v} in {items} {{ {give}; }}{check}"))
+    }
+
+    // ----------------------------------------------------- assignments ----
+
+    fn is_global(&self, name: &str) -> bool {
+        self.m.shared_globals.contains(name) || self.m.written_globals.contains(name)
+    }
+
+    /// The function that owns the variable an assignment changes; 0 is the module
+    fn target_owner(&self, name: &str) -> usize {
+        let f = &self.m.funcs[self.cx.func];
+        if f.names.contains_key(name) {
+            return self.cx.func;
+        }
+        if f.globals.contains(name) {
+            return 0;
+        }
+        self.owner(name).unwrap_or(0)
+    }
+
+    /// Whether the variable can be declared right where it first gets a value
+    fn can_inline(&self, name: &str, offset: u32) -> bool {
+        let f = &self.m.funcs[self.cx.func];
+        let Some(l) = f.names.get(name) else { return false };
+        let id = (self.cx.func, name.to_string());
+        !self.cx.inline.contains(name)
+            && !self.shared.contains(&id)
+            && !self.maybe.contains(&id)
+            && !f.params.iter().any(|p| p.name == name)
+            && !(self.cx.func == 0 && self.is_global(name))
+            && l.first == offset
+            && self.cx.blocks.last().is_some_and(|(_, end)| l.last < *end)
+    }
+
+    pub fn assign_name(&mut self, name: &str, value: E, offset: u32, walrus: bool) -> R<String> {
+        self.forget(&[name.to_string()]);
+        let owner = self.target_owner(name);
+        if owner == 0 && self.is_global(name) {
+            let key = Self::global_key(name);
+            let made = self.store(&key, value)?;
+            if self.consts.contains(name) {
+                return Ok(String::new());
+            }
+            return Ok(format!("py::set_global(&G_{name}, {});", typed(&made)));
+        }
+        let key = local(owner, name);
+        let made = self.store(&key, value)?;
+        let code = self.local_name(name);
+        let id = (owner, name.to_string());
+        let inline = !walrus && owner == self.cx.func && self.can_inline(name, offset);
+        if owner == self.cx.func {
+            if let Some(ready) = &mut self.cx.assigned {
+                ready.insert(name.to_string());
+            }
+        }
+        if self.shared.contains(&id) {
+            return Ok(format!("{code}.set({});", made.own()));
+        }
+        if self.maybe.contains(&id) {
+            return Ok(format!("{code} = Some({});", typed(&made)));
+        }
+        if inline {
+            self.cx.inline.insert(name.to_string());
+            let ty = self.rust(&self.fact(&key));
+            return Ok(format!("let mut {code}: {ty} = {};", made.own()));
+        }
+        Ok(format!("{code} = {};", made.own()))
+    }
+
+    /// What type the target already is, to shape the value built for it
+    fn hint_for(&mut self, target: X) -> Ty {
+        let known = |g: &Gen, key: Key| g.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
+        match target {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let owner = self.target_owner(name);
+                if owner == 0 && self.is_global(name) { known(self, Self::global_key(name)) } else { known(self, local(owner, name)) }
+            }
+            Expr::Attribute(a) => {
+                let Ok(obj) = self.value(&a.value) else { return Ty::Unknown };
+                match self.t.see(&obj.ty) {
+                    Ty::Class(c) => match self.field(c, a.attr.as_str()) {
+                        Some(owner) => known(self, (Slot::Field, owner, a.attr.to_string())),
+                        None => Ty::Unknown,
+                    },
+                    _ => Ty::Unknown,
+                }
+            }
+            Expr::Subscript(s) => {
+                if matches!(&*s.slice, Expr::Slice(_)) {
+                    return Ty::Unknown;
+                }
+                let Ok(obj) = self.value(&s.value) else { return Ty::Unknown };
+                match self.t.see(&obj.ty) {
+                    Ty::List(t) | Ty::Deque(t) | Ty::Dict(_, t) => self.t.see(&t),
+                    _ => Ty::Unknown,
+                }
+            }
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn assign_stmt(&mut self, targets: &'static [Expr], value: X) -> R<String> {
+        if self.cx.func == 0 && targets.iter().any(|t| name_of(t).is_some_and(|n| self.m.aliases.contains_key(n))) {
+            return Ok(String::new());
+        }
+        let hint = self.hint_for(&targets[0]);
+        let made = self.expr(value, &hint)?;
+        if let [target] = targets {
+            return self.assign_to(target, made);
+        }
+        let v = self.temp("v");
+        let mut out = format!("let {v} = {};\n", typed(&made));
+        for target in targets {
+            out.push_str(&self.assign_to(target, E::place(v.clone(), made.ty.clone()))?);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    pub fn assign_to(&mut self, target: X, value: E) -> R<String> {
+        match target {
+            Expr::Name(n) => self.assign_name(n.id.as_str(), value, at(target), false),
+            Expr::Attribute(a) => {
+                let obj = self.value(&a.value)?;
+                if let Some(path) = dotted(target) {
+                    self.forget(&[path]);
+                }
+                self.assign_attr(obj, a.attr.as_str(), value, at(target))
+            }
+            Expr::Subscript(s) => {
+                let obj = self.value(&s.value)?;
+                let obj = self.unopt(obj);
+                if let Some(path) = dotted(&s.value) {
+                    self.forget_parts(&path);
+                }
+                self.assign_item(obj, &s.slice, value)
+            }
+            Expr::Tuple(t) => self.unpack(&t.elts, value, at(target)),
+            Expr::List(t) => self.unpack(&t.elts, value, at(target)),
+            _ => self.no(at(target), "assigning to this"),
+        }
+    }
+
+    fn forget_parts(&mut self, path: &str) {
+        self.cx.narrow.retain(|(p, _)| !p.strip_prefix(path).is_some_and(|rest| rest.starts_with('[')));
+    }
+
+    pub fn assign_attr(&mut self, obj: E, name: &str, value: E, offset: u32) -> R<String> {
+        match self.t.see(&obj.ty) {
+            Ty::Unknown => Ok(format!("let _ = {};", value.own())),
+            Ty::Opt(inner) => {
+                let some = self.up(&format!("py::of_none({}, {name:?})", obj.own()));
+                self.assign_attr(E::atom(some, *inner), name, value, offset)
+            }
+            Ty::Class(c) => {
+                if let Some(id) = self.method(c, &format!("{name}=")) {
+                    let made = self.call_method(obj, c, name, id, vec![Arg::done(value)], offset)?;
+                    return Ok(format!("{};", made.code));
+                }
+                if self.class(c).is_enum {
+                    return self.no(offset, "changing an enum member");
+                }
+                let owner = self.declare_field(c, name);
+                let key = (Slot::Field, owner, name.to_string());
+                let made = self.store(&key, value)?;
+                Ok(format!("{}.set({});", self.field_cell(&obj, owner, name), made.own()))
+            }
+            Ty::Type(c) => {
+                let Some(owner) = self.attr_owner(c, name) else { return self.no(offset, format!("a new class attribute {name}")) };
+                let key = (Slot::Attr, owner, name.to_string());
+                let made = self.store(&key, value)?;
+                Ok(format!("py::set_global(&{}, {});", self.attr_static(owner, name), made.own()))
+            }
+            Ty::Ext(path) => self.layer_set(obj, &path, name, value, offset),
+            other => self.no(offset, format!("setting an attribute on {}", self.show(&other))),
+        }
+    }
+
+    pub fn assign_item(&mut self, obj: E, slice: X, value: E) -> R<String> {
+        let offset = at(slice);
+        match self.t.see(&obj.ty) {
+            Ty::Unknown => Ok(format!("let _ = {};", value.own())),
+            Ty::List(t) | Ty::Deque(t) => {
+                if let Expr::Slice(s) = slice {
+                    if s.step.is_some() {
+                        return self.no(offset, "assigning to a stepped slice");
+                    }
+                    let (a, b) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?);
+                    let (code, ty) = self.iter_of(value, offset)?;
+                    let items = self.convert_items(code, &ty, &t)?;
+                    return Ok(format!("{{ let v: Vec<_> = {items}.collect(); {}.put_slice({a}, {b}, v); }}", obj.head()));
+                }
+                let made = self.put_made(value, &t)?;
+                let v = self.temp("v");
+                let i = self.as_type(slice, &Ty::Int)?;
+                let put = self.up(&format!("{}.put({}, {v})", obj.head(), i.own()));
+                Ok(format!("{{ let {v} = {}; {put}; }}", typed(&made)))
+            }
+            Ty::Dict(k, val) => {
+                let made = self.put_made(value, &val)?;
+                let v = self.temp("v");
+                let key = self.put(slice, &k)?;
+                Ok(format!("{{ let {v} = {}; {}.put({}, {v}); }}", typed(&made), obj.head(), typed(&key)))
+            }
+            Ty::Any => {
+                let made = self.coerce(value, &Ty::Any)?;
+                let v = self.temp("v");
+                let key = self.as_type(slice, &Ty::Any)?;
+                let put = self.up(&format!("{}.put({}, {v})", obj.head(), key.by_ref()));
+                Ok(format!("{{ let {v} = {}; {put}; }}", made.own()))
+            }
+            Ty::Class(c) if self.method(c, "__setitem__").is_some() => {
+                let id = self.method(c, "__setitem__").unwrap_or(0);
+                let key = self.value(slice)?;
+                let made = self.call_method(obj, c, "__setitem__", id, vec![Arg::done(key), Arg::done(value)], offset)?;
+                Ok(format!("{};", made.code))
+            }
+            other => self.no(offset, format!("assigning into {}", self.show(&other))),
+        }
+    }
+
+    fn unpack(&mut self, elts: &'static [Expr], value: E, offset: u32) -> R<String> {
+        let star = elts.iter().position(|e| matches!(e, Expr::Starred(_)));
+        let ty = self.t.see(&value.ty);
+        let mut out = String::new();
+        if let (None, Ty::Tuple(items)) = (star, &ty) {
+            if items.len() == elts.len() {
+                let names: Vec<String> = elts.iter().map(|_| self.temp("v")).collect();
+                let comma = if names.len() == 1 { "," } else { "" };
+                out = format!("let ({}{comma}) = {};\n", names.join(", "), value.own());
+                for ((e, name), t) in elts.iter().zip(names).zip(items) {
+                    out.push_str(&self.assign_to(e, E::place(name, t.clone()))?);
+                    out.push('\n');
+                }
+                return Ok(out);
+            }
+            return self.no(offset, "unpacking a tuple of another size");
+        }
+        if ty == Ty::Unknown {
+            for e in elts {
+                let e = if let Expr::Starred(s) = e { &*s.value } else { e };
+                out.push_str(&self.assign_to(e, E::unknown())?);
+            }
+            return Ok(out);
+        }
+        let (items, one) = self.iter_of(value, offset)?;
+        if let Some(star) = star {
+            let all = self.temp("all");
+            let after = elts.len() - star - 1;
+            let short = self.throw("py::Exc::new(\"ValueError\", \"not enough values to unpack\")");
+            out = format!("let {all} = py::List::collect({items});\nif {all}.length() < {} {{ {short}; }}\n", elts.len() - 1);
+            for (i, e) in elts.iter().enumerate() {
+                let (target, made) = match e {
+                    Expr::Starred(s) => {
+                        let code = self.up(&format!("{all}.slice(Some({star}), Some({all}.length() - {after}), None)"));
+                        (&*s.value, E::atom(code, list(one.clone())))
+                    }
+                    _ => {
+                        let at = if i < star { i as i64 } else { i as i64 - elts.len() as i64 };
+                        (e, E::atom(self.up(&format!("{all}.at({at})")), one.clone()))
+                    }
+                };
+                out.push_str(&self.assign_to(target, made)?);
+                out.push('\n');
+            }
+            return Ok(out);
+        }
+        let it = self.temp("it");
+        let unpack = self.up(&format!("py::unpack({items}, {})", elts.len()));
+        out = format!("let mut {it} = {unpack};\n");
+        for e in elts {
+            let v = self.temp("v");
+            out.push_str(&format!("let {v} = {it}.next().unwrap();\n"));
+            out.push_str(&self.assign_to(e, E::place(v, one.clone()))?);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    fn ann_assign(&mut self, x: &'static ast::StmtAnnAssign) -> R<String> {
+        if self.cx.func == 0 && name_of(&x.target).is_some_and(|n| self.m.aliases.contains_key(n)) {
+            return Ok(String::new());
+        }
+        let ty = self.annotation(&x.annotation)?;
+        match &*x.target {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let owner = self.target_owner(name);
+                let key = if owner == 0 && self.is_global(name) { Self::global_key(name) } else { local(owner, name) };
+                self.fix(key, ty.clone());
+            }
+            Expr::Attribute(a) => {
+                let obj = self.value(&a.value)?;
+                if let Ty::Class(c) = self.t.see(&obj.ty) {
+                    let owner = self.declare_field(c, a.attr.as_str());
+                    self.fix((Slot::Field, owner, a.attr.to_string()), ty.clone());
+                }
+            }
+            _ => {}
+        }
+        let Some(value) = &x.value else { return Ok(String::new()) };
+        let made = self.expr(value, &ty)?;
+        let made = self.coerce(made, &ty)?;
+        self.assign_to(&x.target, made)
+    }
+
+    /// Changes that happen to the object itself, so other names see them
+    fn in_place(&mut self, cur: &E, op: &str, value: X) -> R<Option<String>> {
+        Ok(Some(match (self.t.see(&cur.ty), op) {
+            (Ty::List(t) | Ty::Deque(t), "+") => {
+                let items = self.iter_as(value, &t)?;
+                format!("{}.extend({items});", cur.head())
+            }
+            (Ty::Set(t), "|") => {
+                let items = self.iter_as(value, &t)?;
+                format!("{}.update({items});", cur.head())
+            }
+            (Ty::Dict(..), "|") => {
+                let other = self.as_type(value, &cur.ty.clone())?;
+                format!("{}.update({}.items());", cur.head(), other.head())
+            }
+            (Ty::Str, "+") if cur.kind == Kind::Place => {
+                let other = self.as_type(value, &Ty::Str)?;
+                if other.lit.is_some() {
+                    format!("{}.push(&{});", cur.code, other.code)
+                } else {
+                    let v = self.temp("v");
+                    format!("{{ let {v} = {}; {}.push(&{v}); }}", other.own(), cur.code)
+                }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// Give an object a name so that it is only worked out once
+    fn hold(&mut self, obj: E) -> (String, E) {
+        if obj.kind == Kind::Ref || (obj.kind == Kind::Place && !obj.code.contains('(')) {
+            return (String::new(), obj);
+        }
+        let name = self.temp("o");
+        (format!("let {name} = {};\n", obj.own()), E::place(name, obj.ty))
+    }
+
+    fn aug_assign(&mut self, x: &'static ast::StmtAugAssign) -> R<String> {
+        let op = op_text(x.op);
+        let offset = at(&x.target);
+        match &*x.target {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                let cur = self.read(name, offset)?;
+                if let Some(code) = self.in_place(&cur, op, &x.value)? {
+                    return Ok(code);
+                }
+                let other = self.value(&x.value)?;
+                let made = self.binop(op, cur, other, offset)?;
+                self.assign_name(name, made, offset, false)
+            }
+            Expr::Attribute(a) => {
+                let obj = self.value(&a.value)?;
+                let (first, obj) = self.hold(obj);
+                let cur = self.attribute_of(obj.clone(), a.attr.as_str(), &x.target, &Ty::Unknown)?;
+                if let Some(code) = self.in_place(&cur, op, &x.value)? {
+                    return Ok(first + &code);
+                }
+                let other = self.value(&x.value)?;
+                let made = self.binop(op, cur, other, offset)?;
+                let v = self.temp("v");
+                let set = self.assign_attr(obj, a.attr.as_str(), E::place(v.clone(), made.ty.clone()), offset)?;
+                Ok(format!("{first}let {v} = {};\n{set}", typed(&made)))
+            }
+            Expr::Subscript(s) => {
+                let obj = self.value(&s.value)?;
+                let obj = self.unopt(obj);
+                let (first, obj) = self.hold(obj);
+                let k = self.temp("k");
+                let (key, cur) = match self.t.see(&obj.ty) {
+                    Ty::Unknown => return Ok(String::new()),
+                    Ty::Dict(kt, vt) => {
+                        let key = self.put(&s.slice, &kt)?;
+                        let cur = E::atom(self.up(&format!("{}.at(&{k})", obj.head())), self.t.see(&vt));
+                        (key, cur)
+                    }
+                    Ty::List(t) | Ty::Deque(t) => {
+                        let key = self.as_type(&s.slice, &Ty::Int)?;
+                        (key, E::atom(self.up(&format!("{}.at({k})", obj.head())), self.t.see(&t)))
+                    }
+                    Ty::Any => {
+                        let key = self.as_type(&s.slice, &Ty::Any)?;
+                        (key, E::atom(self.up(&format!("{}.at(&{k})", obj.head())), Ty::Any))
+                    }
+                    other => return self.no(offset, format!("changing an item of {}", self.show(&other))),
+                };
+                let first = format!("{first}let {k} = {};\n", typed(&key));
+                if let Some(code) = self.in_place(&cur, op, &x.value)? {
+                    return Ok(first + &code);
+                }
+                let other = self.value(&x.value)?;
+                let made = self.binop(op, cur, other, offset)?;
+                let v = self.temp("v");
+                let value = E::place(v.clone(), made.ty.clone());
+                let put = match self.t.see(&obj.ty) {
+                    Ty::Dict(_, vt) => {
+                        let value = self.put_made(value, &vt)?;
+                        format!("{}.put({k}.clone(), {});", obj.head(), value.own())
+                    }
+                    Ty::List(t) | Ty::Deque(t) => {
+                        let value = self.put_made(value, &t)?;
+                        format!("{};", self.up(&format!("{}.put({k}, {})", obj.head(), value.own())))
+                    }
+                    _ => {
+                        let value = self.coerce(value, &Ty::Any)?;
+                        format!("{};", self.up(&format!("{}.put(&{k}, {})", obj.head(), value.own())))
+                    }
+                };
+                Ok(format!("{first}let {v} = {};\n{put}", typed(&made)))
+            }
+            _ => self.no(offset, "changing this"),
+        }
+    }
+
+    // ------------------------------------------------- leaving places ----
+
+    fn return_key(&self) -> Key {
+        (Slot::Return, self.cx.func, String::new())
+    }
+
+    /// Return a value that is already Rust code, through any `finally`
+    fn leave_return(&mut self, code: &str) -> String {
+        for i in (0..self.cx.frames.len()).rev() {
+            match self.cx.frames[i].kind {
+                FrameKind::Finally => {
+                    self.cx.frames[i].used[0] = true;
+                    return format!("break '{} Ok(py::Flow::Return({code}));", self.cx.frames[i].label);
+                }
+                FrameKind::Func => break,
+                _ => {}
+            }
+        }
+        format!("return Ok({code});")
+    }
+
+    fn return_stmt(&mut self, value: Option<X>) -> R<String> {
+        if self.cx.yields.is_some() {
+            // the generator just stops; what it "returns" is only seen by `yield from`
+            let first = match value.filter(|v| has_call(v)) {
+                Some(v) => format!("let _ = {};\n", typed(&self.value(v)?)),
+                None => String::new(),
+            };
+            let code = self.leave_return("()");
+            self.cx.assigned = None;
+            return Ok(format!("{first}{code}"));
+        }
+        let key = self.return_key();
+        let made = match value {
+            Some(v) => {
+                let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
+                self.expr(v, &hint)?
+            }
+            None => E::atom("()", Ty::None),
+        };
+        let made = self.store(&key, made)?;
+        let code = self.leave_return(&typed(&made));
+        self.cx.assigned = None;
+        Ok(code)
+    }
+
+    fn jump(&mut self, leave: bool, offset: u32) -> R<String> {
+        for i in (0..self.cx.frames.len()).rev() {
+            let frame = self.cx.frames[i].clone();
+            match frame.kind {
+                FrameKind::Finally => {
+                    self.cx.frames[i].used[if leave { 1 } else { 2 }] = true;
+                    let how = if leave { "Break" } else { "Continue" };
+                    self.note_break(leave);
+                    return Ok(format!("break '{} Ok(py::Flow::{how});", frame.label));
+                }
+                FrameKind::Loop => {
+                    self.note_break(leave);
+                    return Ok(match (leave, &frame.flag) {
+                        (true, Some(flag)) => format!("{flag} = false;\nbreak '{};", frame.label),
+                        (true, None) => format!("break '{};", frame.label),
+                        (false, _) => format!("continue '{};", frame.label),
+                    });
+                }
+                FrameKind::Func => break,
+                FrameKind::Try => {}
+            }
+        }
+        self.no(offset, "leaving a loop here")
+    }
+    fn note_break(&mut self, leave: bool) {
+        if leave {
+            let ready = self.cx.assigned.clone();
+            if let Some(list) = self.breaks.last_mut() {
+                list.push(ready);
+            }
+        }
+        self.cx.assigned = None;
+    }
+
+    // ------------------------------------------------- choices, loops ----
+
+    fn if_stmt(&mut self, x: &'static ast::StmtIf) -> R<String> {
+        let test = self.cond(&x.test)?;
+        let (yes, no) = self.learn(&x.test)?;
+        let saved = self.cx.narrow.clone();
+        if test == "true" || test == "false" {
+            let (facts, body) = if test == "true" { (yes, &x.body) } else { (no, &x.orelse) };
+            self.cx.narrow.extend(facts.clone());
+            let code = self.block(body);
+            self.cx.narrow = saved;
+            let mut names = Vec::new();
+            changed_names(body, &mut names);
+            self.forget(&names);
+            return code;
+        }
+        let before = self.cx.assigned.clone();
+        self.cx.narrow.extend(yes.clone());
+        let then = self.block(&x.body)?;
+        let then_state = std::mem::replace(&mut self.cx.assigned, before);
+        self.cx.narrow = saved.clone();
+        self.cx.narrow.extend(no.clone());
+        let otherwise = self.block(&x.orelse)?;
+        self.cx.narrow = saved;
+        self.cx.assigned = join_states(then_state, self.cx.assigned.take());
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        changed_names(&x.orelse, &mut names);
+        self.forget(&names);
+        match (diverges(&x.body), diverges(&x.orelse)) {
+            (true, false) => self.cx.narrow.extend(no),
+            (false, true) => self.cx.narrow.extend(yes),
+            _ => {}
+        }
+        Ok(if otherwise.is_empty() {
+            format!("if {test} {{\n{then}}}")
+        } else {
+            format!("if {test} {{\n{then}}} else {{\n{otherwise}}}")
+        })
+    }
+
+    fn while_stmt(&mut self, x: &'static ast::StmtWhile) -> R<String> {
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        self.forget(&names);
+        let label = self.push(FrameKind::Loop, "cycle");
+        let test = self.cond(&x.test)?;
+        let (yes, no) = self.learn(&x.test)?;
+        let flag = (!x.orelse.is_empty()).then(|| self.temp("finished"));
+        if let Some(frame) = self.cx.frames.last_mut() {
+            frame.flag = flag.clone();
+        }
+        self.breaks.push(Vec::new());
+        let before = self.cx.assigned.clone();
+        let saved = self.cx.narrow.clone();
+        self.cx.narrow.extend(yes);
+        let body = self.block(&x.body);
+        self.cx.narrow = saved;
+        self.cx.frames.pop();
+        let breaks = self.breaks.pop().unwrap_or_default();
+        let body = body?;
+        let forever = test == "true";
+        self.cx.assigned = if forever { breaks.into_iter().fold(None, join_states) } else { before };
+        let mut code = if forever {
+            format!("'{label}: loop {{\n{body}}}")
+        } else if test.contains('{') {
+            format!("'{label}: while ({test}) {{\n{body}}}")
+        } else {
+            format!("'{label}: while {test} {{\n{body}}}")
+        };
+        if let Some(flag) = flag {
+            let rest = self.block(&x.orelse)?;
+            code = format!("let mut {flag} = true;\n{code}\nif {flag} {{\n{rest}}}");
+        } else if !forever && !has_break(&x.body) {
+            self.cx.narrow.extend(no);
+        }
+        Ok(code)
+    }
+
+    /// A loop pattern that declares the variables directly
+    fn direct_pattern(&mut self, target: X, ty: &Ty) -> Option<String> {
+        match (target, self.t.see(ty)) {
+            (Expr::Name(n), seen) => {
+                let name = n.id.as_str();
+                if seen == Ty::Unknown || !self.can_inline(name, at(target)) {
+                    return None;
+                }
+                let key = local(self.cx.func, name);
+                self.feed(&key, &seen);
+                let fact = self.fact(&key);
+                if self.rust(&fact) != self.rust(&seen) {
+                    return None;
+                }
+                self.cx.inline.insert(name.to_string());
+                if let Some(ready) = &mut self.cx.assigned {
+                    ready.insert(name.to_string());
+                }
+                Some(format!("mut {}", self.local_name(name)))
+            }
+            (Expr::Tuple(t), Ty::Tuple(items)) if t.elts.len() == items.len() => {
+                let all = t.elts.iter().all(|e| name_of(e).is_some_and(|n| self.can_inline(n, at(e))));
+                if !all {
+                    return None;
+                }
+                let parts: Vec<Option<String>> = t.elts.iter().zip(&items).map(|(e, t)| self.direct_pattern(e, t)).collect();
+                let comma = if parts.len() == 1 { "," } else { "" };
+                Some(format!("({}{comma})", parts.into_iter().collect::<Option<Vec<_>>>()?.join(", ")))
+            }
+            _ => None,
+        }
+    }
+
+    fn for_stmt(&mut self, x: &'static ast::StmtFor, stop: u32) -> R<String> {
+        self.header = true;
+        let (items, item) = self.iter(&x.iter)?;
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        target_paths(&x.target, &mut names);
+        self.forget(&names);
+        let label = self.push(FrameKind::Loop, "each");
+        let flag = (!x.orelse.is_empty()).then(|| self.temp("finished"));
+        if let Some(frame) = self.cx.frames.last_mut() {
+            frame.flag = flag.clone();
+        }
+        self.breaks.push(Vec::new());
+        let before = self.cx.assigned.clone();
+        self.cx.blocks.push((at(&x.target), stop));
+        let made = self.loop_parts(&x.target, &item).and_then(|(pattern, first)| Ok((pattern, first, self.block(&x.body)?)));
+        self.cx.blocks.pop();
+        self.cx.frames.pop();
+        self.breaks.pop();
+        self.cx.assigned = before;
+        let (pattern, first, body) = made?;
+        let mut code = format!("'{label}: for {pattern} in {items} {{\n{first}{body}}}");
+        code.push_str(&self.check_generator());
+        if let Some(flag) = flag {
+            let rest = self.block(&x.orelse)?;
+            code = format!("let mut {flag} = true;\n{code}\nif {flag} {{\n{rest}}}");
+        }
+        Ok(code)
+    }
+    fn loop_parts(&mut self, target: X, item: &Ty) -> R<(String, String)> {
+        if let Some(pattern) = self.direct_pattern(target, item) {
+            return Ok((pattern, String::new()));
+        }
+        let v = self.temp("item");
+        let first = self.assign_to(target, E::place(v.clone(), self.t.see(item)))?;
+        Ok((v, first + "\n"))
+    }
+
+    // ------------------------------------------------------ exceptions ----
+
+    fn exception_value(&mut self, e: X) -> R<String> {
+        if let Some(name) = name_of(e) {
+            if !self.is_variable(name) {
+                if let Some(class) = self.m.class_ids.get(name).copied() {
+                    let made = self.construct(class, Vec::new(), at(e))?;
+                    return Ok(format!("py::Exc::user({})", made.by_ref()));
+                }
+            }
+        }
+        if let Some(path) = self.path(e) {
+            let short = path.rsplit('.').next().unwrap_or("");
+            if crate::runtime::is_exception(short) {
+                return Ok(format!("py::Exc::with_args({short:?}, vec![])"));
+            }
+        }
+        let made = self.value(e)?;
+        Ok(match self.t.see(&made.ty) {
+            Ty::Exc | Ty::Unknown => made.own(),
+            Ty::Class(c) if self.class(c).exc_base.is_some() => format!("py::Exc::user({})", made.by_ref()),
+            Ty::Type(c) => {
+                let made = self.construct(c, Vec::new(), at(e))?;
+                format!("py::Exc::user({})", made.by_ref())
+            }
+            Ty::Any => self.up(&format!("py::cast::<py::Exc>({})", made.by_ref())),
+            other => return self.no(at(e), format!("raising {}", self.show(&other))),
+        })
+    }
+
+    fn raise(&mut self, x: &'static ast::StmtRaise) -> R<String> {
+        let code = match &x.exc {
+            Some(e) => self.exception_value(e)?,
+            None => match self.cx.exc.last() {
+                Some(current) => format!("{current}.clone()"),
+                None => return self.no(x.range.start().into(), "a bare raise here"),
+            },
+        };
+        let code = match x.cause.as_deref().filter(|c| !is_none(c)) {
+            Some(cause) => {
+                let cause = self.exception_value(cause)?;
+                format!("{code}.caused_by({cause})")
+            }
+            None => code,
+        };
+        let out = format!("{};", self.throw(&code));
+        self.cx.assigned = None;
+        Ok(out)
+    }
+
+    fn assert_stmt(&mut self, x: &'static ast::StmtAssert) -> R<String> {
+        let test = self.cond(&x.test)?;
+        let message = match &x.msg {
+            Some(m) => self.as_type(m, &Ty::Any)?.own(),
+            None => String::new(),
+        };
+        let throw = self.throw(&format!("py::Exc::with_args(\"AssertionError\", vec![{message}])"));
+        let (yes, _) = self.learn(&x.test)?;
+        self.cx.narrow.extend(yes);
+        Ok(format!("if {} {{ {throw}; }}", expr::negate(&test)))
+    }
+
+    /// The test and the variable's type for one `except` clause
+    fn handler_test(&mut self, kind: Option<X>, exc: &str, offset: u32) -> R<(String, Ty)> {
+        let Some(kind) = kind else { return Ok(("true".to_string(), Ty::Exc)) };
+        let list: Vec<X> = match kind {
+            Expr::Tuple(t) => t.elts.iter().collect(),
+            one => vec![one],
+        };
+        let mut tests = Vec::new();
+        let mut class = None;
+        for e in &list {
+            let name = dotted(e).unwrap_or_default();
+            if let Some(id) = self.m.class_ids.get(&name).copied() {
+                class = Some(id);
+                tests.push(format!("{exc}.is({name:?})"));
+                continue;
+            }
+            let mut short = name.rsplit('.').next().unwrap_or("");
+            if short == "IOError" || short == "EnvironmentError" {
+                short = "OSError";
+            }
+            if !crate::runtime::is_exception(short) {
+                return self.no(offset, format!("catching {name}"));
+            }
+            tests.push(if short == "BaseException" { "true".to_string() } else { format!("{exc}.is({short:?})") });
+        }
+        let ty = match class {
+            Some(c) if list.len() == 1 => Ty::Class(c),
+            _ => Ty::Exc,
+        };
+        Ok((tests.join(" || "), ty))
+    }
+
+    fn try_stmt(&mut self, x: &'static ast::StmtTry, whole: &'static Stmt) -> R<String> {
+        if x.finalbody.is_empty() {
+            return self.try_except(x);
+        }
+        let label = self.push(FrameKind::Finally, "cleanup");
+        let before = self.cx.assigned.clone();
+        let inner = if x.handlers.is_empty() {
+            self.block(&x.body).and_then(|body| Ok(body + &self.block(&x.orelse)?))
+        } else {
+            self.try_except(x)
+        };
+        let frame = self.cx.frames.pop();
+        let inner = inner?;
+        let used = frame.map_or([false; 3], |f| f.used);
+        self.cx.assigned = before;
+        let cleanup = self.block(&x.finalbody)?;
+        let after = self.cx.assigned.clone();
+        let (flow, exc) = (self.temp("flow"), self.temp("exc"));
+        let mut arms = String::new();
+        if used[0] {
+            let v = self.temp("v");
+            arms.push_str(&format!("Ok(py::Flow::Return({v})) => {{ {} }}\n", self.leave_return(&v)));
+        }
+        for (i, leave) in [(1, true), (2, false)] {
+            if used[i] {
+                let how = if leave { "Break" } else { "Continue" };
+                let code = self.jump(leave, start(whole))?;
+                arms.push_str(&format!("Ok(py::Flow::{how}) => {{ {code} }}\n"));
+            }
+        }
+        self.cx.assigned = after;
+        let throw = self.throw(&exc);
+        let ret = self.fact(&self.return_key());
+        let ret = if self.cx.yields.is_some() { self.rust(&ret) } else if self.cx.func == 0 { "()".to_string() } else { self.rust(&ret) };
+        let mut code = format!(
+            "let {flow}: py::Res<py::Flow<{ret}>> = '{label}: {{\n{inner}Ok(py::Flow::Next)\n}};\n{cleanup}match {flow} {{\n{arms}Ok(_) => {{}}\nErr({exc}) => {{ {throw}; }}\n}}"
+        );
+        if diverges(std::slice::from_ref(whole)) {
+            code.push_str("\nunreachable!();");
+            self.cx.assigned = None;
+        }
+        Ok(code)
+    }
+
+    fn try_except(&mut self, x: &'static ast::StmtTry) -> R<String> {
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        let before = self.cx.assigned.clone();
+        let saved = self.cx.narrow.clone();
+        let label = self.push(FrameKind::Try, "attempt");
+        let body = self.block(&x.body);
+        self.cx.frames.pop();
+        let body = body?;
+        let exc = self.temp("exc");
+        let mut arms: Vec<(String, String)> = Vec::new();
+        let mut after: State = None;
+        for ast::ExceptHandler::ExceptHandler(h) in &x.handlers {
+            self.cx.assigned = before.clone();
+            self.cx.narrow = saved.clone();
+            self.forget(&names);
+            let (test, ty) = self.handler_test(h.type_.as_deref(), &exc, h.range.start().into())?;
+            let mut layer = HashMap::new();
+            let mut first = String::new();
+            if let Some(name) = &h.name {
+                let code = self.local_name(name.as_str());
+                first = match &ty {
+                    Ty::Class(_) => {
+                        let class = self.rust(&ty);
+                        format!("let {code} = {};\n", self.up(&format!("{exc}.object::<{class}>()")))
+                    }
+                    _ => format!("let {code} = {exc}.clone();\n"),
+                };
+                layer.insert(name.to_string(), (code, ty.clone()));
+            }
+            self.cx.layers.push(layer);
+            self.cx.exc.push(exc.clone());
+            let code = self.block(&h.body);
+            self.cx.exc.pop();
+            self.cx.layers.pop();
+            after = join_states(after, self.cx.assigned.take());
+            let all = test == "true";
+            arms.push((test, first + &code?));
+            if all {
+                break;
+            }
+        }
+        self.cx.narrow = saved;
+        self.forget(&names);
+        self.cx.assigned = before;
+        let done = if x.orelse.is_empty() {
+            if diverges(&x.body) {
+                self.cx.assigned = None;
+                "unreachable!()".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            self.block(&x.orelse)?
+        };
+        self.cx.assigned = join_states(after, self.cx.assigned.take());
+        let mut handlers = String::new();
+        let mut all = false;
+        for (i, (test, code)) in arms.iter().enumerate() {
+            let join = if i == 0 { "" } else { " else " };
+            if test == "true" {
+                all = true;
+                handlers.push_str(&if i == 0 { code.clone() } else { format!(" else {{\n{code}}}") });
+            } else {
+                handlers.push_str(&format!("{join}if {test} {{\n{code}}}"));
+            }
+        }
+        if !all {
+            let throw = self.throw(&exc);
+            handlers.push_str(&if arms.is_empty() { format!("{throw};") } else { format!(" else {{ {throw}; }}") });
+        }
+        Ok(format!("match '{label}: {{\n{body}Ok::<(), py::Exc>(())\n}} {{\nOk(()) => {{\n{done}}}\nErr({exc}) => {{\n{handlers}\n}}\n}}"))
+    }
+
+    fn with_stmt(&mut self, x: &'static ast::StmtWith, stop: u32) -> R<String> {
+        let Some(first) = x.items.first() else { return self.block(&x.body) };
+        self.cx.blocks.push((at(&first.context_expr), stop));
+        let made = self.with_parts(x);
+        self.cx.blocks.pop();
+        Ok(format!("{{\n{}}}", made?))
+    }
+    fn with_parts(&mut self, x: &'static ast::StmtWith) -> R<String> {
+        let mut out = String::new();
+        for item in &x.items {
+            let made = self.value(&item.context_expr)?;
+            match self.t.see(&made.ty) {
+                Ty::Native("file") => {
+                    let (file, closer) = (self.temp("file"), self.temp("_closer"));
+                    out.push_str(&format!("let {file} = {};\nlet {closer} = py::files::Closer({file}.clone());\n", made.own()));
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::place(file, Ty::Native("file")))?);
+                        out.push('\n');
+                    }
+                }
+                Ty::Unknown => {
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::unknown())?);
+                    }
+                }
+                _ => return self.no(at(&item.context_expr), "`with` on anything but a file"),
+            }
+        }
+        Ok(out + &self.block(&x.body)?)
+    }
+
+    fn delete(&mut self, x: &'static ast::StmtDelete) -> R<String> {
+        let mut out = String::new();
+        for target in &x.targets {
+            let Expr::Subscript(s) = target else { return self.no(at(target), "`del` of anything but an item") };
+            let obj = self.value(&s.value)?;
+            let obj = self.unopt(obj);
+            let code = match self.t.see(&obj.ty) {
+                Ty::List(_) if matches!(*s.slice, Expr::Slice(_)) => {
+                    let Expr::Slice(part) = &*s.slice else { continue };
+                    let (a, b) = (self.bound(part.lower.as_deref())?, self.bound(part.upper.as_deref())?);
+                    let step = self.bound(part.step.as_deref())?;
+                    self.up(&format!("{}.delete_slice({a}, {b}, {step})", obj.head()))
+                }
+                Ty::List(_) | Ty::Deque(_) => {
+                    let i = self.as_type(&s.slice, &Ty::Int)?;
+                    self.up(&format!("{}.delete({})", obj.head(), i.own()))
+                }
+                Ty::Dict(k, _) => {
+                    let key = self.put(&s.slice, &k)?;
+                    self.up(&format!("{}.delete({})", obj.head(), expr::typed_ref(&key)))
+                }
+                Ty::Unknown => continue,
+                _ => return self.no(at(target), "`del` here"),
+            };
+            out.push_str(&format!("{code};\n"));
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------- functions ----
+
+    /// Defaults are worked out once, where the function is defined
+    fn defaults(&mut self, id: usize) -> R<String> {
+        let mut out = String::new();
+        let params: Vec<(String, X)> = self.m.funcs[id].params.iter().filter_map(|p| Some((p.name.clone(), p.default?))).collect();
+        for (name, default) in params {
+            if Gen::plain_default(default) {
+                continue;
+            }
+            let key = local(id, &name);
+            let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
+            let made = self.expr(default, &hint)?;
+            let made = self.store(&key, made)?;
+            out.push_str(&format!("py::set_global(&{}, {});\n", Gen::default_static(id, &name), made.own()));
+        }
+        Ok(out)
+    }
+
+    fn class_stmt(&mut self, s: &'static Stmt) -> R<String> {
+        let Some(class) = self.m.by_node.get(&(s as *const Stmt as usize)).copied() else { return Ok(String::new()) };
+        let mut out = String::new();
+        if !self.class(class).is_enum {
+            let attrs: Vec<(String, X)> = self.class(class).attrs.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
+            for (name, value) in attrs {
+                let key = (Slot::Attr, class, name.clone());
+                let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
+                let made = self.expr(value, &hint)?;
+                let made = self.store(&key, made)?;
+                out.push_str(&format!("py::set_global(&{}, {});\n", self.attr_static(class, &name), made.own()));
+            }
+        }
+        let methods: Vec<usize> = self.class(class).methods.iter().map(|(_, id)| *id).collect();
+        for id in methods {
+            out.push_str(&self.defaults(id)?);
+        }
+        Ok(out)
+    }
+
+    /// A function inside a function becomes a value that keeps what it uses
+    fn def_stmt(&mut self, s: &'static Stmt) -> R<String> {
+        let Stmt::FunctionDef(f) = s else { return Ok(String::new()) };
+        let Some(id) = self.m.by_node.get(&(s as *const Stmt as usize)).copied() else { return Ok(String::new()) };
+        if self.cx.func == 0 {
+            return self.defaults(id);
+        }
+        let name = f.name.to_string();
+        let params: Vec<Ty> = self.m.funcs[id].params.iter().map(|p| self.fact(&local(id, &p.name))).collect();
+        let ret = self.fact(&(Slot::Return, id, String::new()));
+        let ty = Ty::Func(params, Box::new(ret));
+        self.feed(&local(self.cx.func, &name), &ty);
+        let used = names_used(&f.args, &f.body);
+        let (mut closure, clones) = self.capture(&used, |g| g.nested_body(id))?;
+        if self.m.funcs[id].generator {
+            // each call of a nested generator keeps its own handles on what it captured
+            let again: String = clones.split("let ").filter_map(|c| c.split_once(" = ")).map(|(n, _)| format!("let {n} = {n}.clone();\n")).collect();
+            if let Some(body) = closure.find("{\n") {
+                closure.insert_str(body + 2, &again);
+            }
+        }
+        let shape = self.rust(&ty);
+        let made = E::atom(format!("{{ {clones}std::rc::Rc::new({closure}) as {shape} }}"), ty);
+        self.assign_name(&name, made, start(s), false)
+    }
+
+    fn nested_body(&mut self, id: usize) -> R<String> {
+        let inner = self.context(id, self.cx.me.clone(), self.cx.layers.clone());
+        let outer = std::mem::replace(&mut self.cx, inner);
+        let body = self.function_body(id);
+        let head = self.parameters(id);
+        let ret = self.fact(&self.return_key());
+        let ret = self.rust(&ret);
+        self.cx = outer;
+        Ok(format!("move |{}| -> py::Res<{ret}> {{\n{}}}", head.join(", "), body?))
+    }
+
+    pub fn context(&self, id: usize, me: String, layers: Vec<HashMap<String, (String, Ty)>>) -> Ctx {
+        Ctx {
+            func: id,
+            frames: vec![Frame { kind: FrameKind::Func, label: String::new(), used: [false; 3], flag: None }],
+            layers,
+            assigned: Some(self.m.funcs[id].params.iter().map(|p| p.name.clone()).collect()),
+            me,
+            ..Ctx::default()
+        }
+    }
+
+    /// `name: Type` for each parameter
+    pub fn parameters(&mut self, id: usize) -> Vec<String> {
+        let params: Vec<String> = self.m.funcs[id].params.iter().map(|p| p.name.clone()).collect();
+        let one = |name: String| {
+            let changes = self.m.funcs[id].names.get(&name).is_some_and(|l| l.sets > 1);
+            let ty = self.rust(&self.fact(&local(id, &name)));
+            let code = if self.consts.iter().any(|c| names::const_name(c) == name) { format!("{name}_") } else { ident(&name) };
+            format!("{}{code}: {ty}", if changes { "mut " } else { "" })
+        };
+        params.into_iter().map(one).collect()
+    }
+
+    fn recursive(&self, id: usize) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![id];
+        while let Some(from) = todo.pop() {
+            for (a, b) in &self.calls {
+                if *a == from && seen.insert(*b) {
+                    todo.push(*b);
+                }
+            }
+        }
+        seen.contains(&id)
+    }
+
+    /// Declarations for the variables that could not be declared in place
+    fn declarations(&mut self, id: usize) -> String {
+        let f = &self.m.funcs[id];
+        let mut names: Vec<(u32, String)> = f
+            .names
+            .iter()
+            .filter(|(name, _)| !f.params.iter().any(|p| p.name == **name) && !self.cx.inline.contains(*name))
+            .filter(|(name, _)| id != 0 || !(self.is_global(name) || self.m.top_funcs.contains_key(*name) || self.m.aliases.contains_key(*name)))
+            .map(|(name, l)| (l.first, name.clone()))
+            .collect();
+        names.sort();
+        let mut out = String::new();
+        for (_, name) in names {
+            let code = self.local_name(&name);
+            let ty = self.rust(&self.fact(&local(id, &name)));
+            let key = (id, name);
+            out.push_str(&if self.shared.contains(&key) {
+                format!("let {code} = py::Shared::<{ty}>::empty();\n")
+            } else if self.maybe.contains(&key) {
+                format!("let mut {code}: Option<{ty}> = None;\n")
+            } else {
+                format!("let mut {code}: {ty};\n")
+            });
+        }
+        out
+    }
+
+    /// The inside of a function; `self.cx` is already set up for it
+    pub fn function_body(&mut self, id: usize) -> R<String> {
+        if self.m.funcs[id].stub {
+            let class = self.m.funcs[id].class.map_or(String::new(), |c| self.class(c).name.clone());
+            let text = format!("'{class}' object has no attribute '{}'", self.m.funcs[id].name);
+            return Ok(format!("Err(py::Exc::new(\"AttributeError\", {text:?}))\n"));
+        }
+        let body = self.m.funcs[id].body;
+        let generator = self.m.funcs[id].generator;
+        let key = (Slot::Return, id, String::new());
+        let falls = !diverges(body);
+        if generator {
+            self.cx.yields = Some(self.temp("made"));
+            if !self.fixed.contains(&key) {
+                let item = self.t.site(id, usize::MAX);
+                self.feed(&key, &Ty::Iter(Box::new(item)));
+            }
+        } else if falls && !self.fixed.contains(&key) {
+            self.feed(&key, &Ty::None);
+        }
+        let mut first = String::new();
+        if id != 0 && !generator && self.recursive(id) {
+            first.push_str(&format!("let _depth = {};\n", self.up("py::enter()")));
+        }
+        let params: Vec<String> = self.m.funcs[id].params.iter().map(|p| p.name.clone()).collect();
+        for name in params {
+            if self.shared.contains(&(id, name.clone())) {
+                let code = self.local_name(&name);
+                first.push_str(&format!("let {code} = py::Shared::new({code});\n"));
+            }
+        }
+        let code = self.block(body)?;
+        let declared = self.declarations(id);
+        let tail = if generator {
+            let out = self.cx.yields.clone().unwrap_or_default();
+            let Ty::Iter(item) = self.fact(&key) else { return Ok(String::new()) };
+            let item = self.rust(&item);
+            return Ok(format!("Ok(py::Iter::generator(move |{out}: py::Yield<{item}>| async move {{\n{first}{declared}{code}Ok(())\n}}))\n"));
+        } else if !falls {
+            String::new()
+        } else {
+            match self.full(&self.fact(&key)) {
+                Ty::None | Ty::Unknown => "Ok(())\n".to_string(),
+                Ty::Opt(_) => "Ok(None)\n".to_string(),
+                Ty::Any => "Ok(py::Value::None)\n".to_string(),
+                _ => "Err(py::Exc::new(\"TypeError\", \"a function ended without returning a value\"))\n".to_string(),
+            }
+        };
+        Ok(format!("{first}{declared}{code}{tail}"))
+    }
+}

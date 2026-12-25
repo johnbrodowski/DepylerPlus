@@ -28,6 +28,7 @@ members = [
     "crates/depyler-lambda",
     "crates/depyler-analysis",
     "crates/depyler-tooling",
+    "crates/depyler-engine",
 ]
 exclude = [
     "crates/depyler-mcp",

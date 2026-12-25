@@ -1,0 +1,36 @@
+1 4
+before
+make 0
+make 1
+[0, 10]
+[2, 4, 6, 8]
+10
+20
+30
+mapped
+t1
+t2
+['1', '2']
+2 4
+3
+[4, 6]
+[1, 2, 3]
+[3, 6, 9]
+[1, 2] [3, 4]
+1
+2
+[0, 5, 10]
+closed
+end
+1
+closed
+after one
+got 1
+closed
+outer closed
+end2
+still open
+2
+closed
+11
+caught integer division or modulo by zero

@@ -1,0 +1,11 @@
+partial 2
+partial 6
+6
+partial 6
+caught negative: -1
+caught negative: -2
+12 [2, 6] 10
+[1, 2, 3, 4]
+1 2 3 4 
+item0, item1; item0, item1, item2
+[1] [1, 2]

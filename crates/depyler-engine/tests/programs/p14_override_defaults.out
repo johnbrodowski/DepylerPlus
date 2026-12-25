@@ -1,0 +1,5 @@
+a2 a5 z2 a2
+b10 b5 z10 b10
+b10 b5 z10 b10
+make
+b10 b1

@@ -1,0 +1,711 @@
+//! What the program contains, found before any code is written: functions,
+//! classes, imports, and how each function uses its names.
+use rustpython_parser::ast::{self, Constant, Ranged};
+use std::collections::{HashMap, HashSet};
+
+pub type Expr = ast::Expr;
+pub type Stmt = ast::Stmt;
+/// The syntax tree lives as long as the process
+pub type X = &'static Expr;
+pub type Body = &'static [Stmt];
+
+#[derive(Clone, Debug)]
+pub struct Unsupported {
+    pub offset: u32,
+    pub what: String,
+}
+pub type R<T> = Result<T, Unsupported>;
+
+pub fn no<T>(at: u32, what: impl Into<String>) -> R<T> {
+    Err(Unsupported { offset: at, what: what.into() })
+}
+pub fn at(e: &Expr) -> u32 {
+    e.range().start().into()
+}
+pub fn end(s: &Stmt) -> u32 {
+    s.range().end().into()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParamKind {
+    Normal,
+    KeywordOnly,
+    Rest,
+    Keywords,
+}
+
+#[derive(Clone)]
+pub struct Param {
+    pub name: String,
+    pub ann: Option<X>,
+    pub default: Option<X>,
+    pub kind: ParamKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FnKind {
+    Module,
+    Plain,
+    Method,
+    Static,
+    ClassMethod,
+    Property,
+    Setter,
+}
+
+pub struct Func {
+    pub name: String,
+    pub class: Option<usize>,
+    pub parent: Option<usize>,
+    pub kind: FnKind,
+    pub self_name: Option<String>,
+    pub params: Vec<Param>,
+    pub body: Body,
+    pub returns: Option<X>,
+    pub offset: u32,
+    pub generator: bool,
+    /// Added for a base class that calls a method only its subclasses have
+    pub stub: bool,
+    pub names: HashMap<String, Local>,
+    pub globals: HashSet<String>,
+    pub nested: HashMap<String, usize>,
+}
+
+/// How one function uses one of its own names
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub first: u32,
+    pub last: u32,
+    /// Times it is given a value; a loop counts as many
+    pub sets: usize,
+    /// Used by a function that may outlive this moment
+    pub captured: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct DataOpts {
+    pub frozen: bool,
+    pub order: bool,
+    pub no_eq: bool,
+}
+
+pub struct FieldDef {
+    pub name: String,
+    pub ann: Option<X>,
+    pub default: Option<X>,
+}
+
+pub struct Class {
+    pub name: String,
+    pub base: Option<usize>,
+    /// The built-in exception this is based on
+    pub exc_base: Option<String>,
+    pub is_enum: bool,
+    pub int_enum: bool,
+    pub data: Option<DataOpts>,
+    pub fields: Vec<FieldDef>,
+    pub attrs: Vec<(String, X, Option<X>)>,
+    pub methods: Vec<(String, usize)>,
+}
+
+#[derive(Default)]
+pub struct Model {
+    pub funcs: Vec<Func>,
+    pub classes: Vec<Class>,
+    pub class_ids: HashMap<String, usize>,
+    pub top_funcs: HashMap<String, usize>,
+    pub by_node: HashMap<usize, usize>,
+    pub imports: HashMap<String, String>,
+    pub aliases: HashMap<String, X>,
+    /// Module-level names that functions use
+    pub shared_globals: HashSet<String>,
+    /// Module-level names that a function changes with `global`
+    pub written_globals: HashSet<String>,
+}
+
+pub fn text(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Constant(c) => match &c.value {
+            Constant::Str(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+pub fn name_of(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Name(n) => Some(n.id.as_str()),
+        _ => None,
+    }
+}
+/// `a.b.c` as written
+pub fn dotted(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Name(n) => Some(n.id.to_string()),
+        Expr::Attribute(a) => Some(format!("{}.{}", dotted(&a.value)?, a.attr)),
+        _ => None,
+    }
+}
+pub fn is_none(e: &Expr) -> bool {
+    matches!(e, Expr::Constant(c) if c.value == Constant::None)
+}
+
+/// The direct parts of an expression, except those of lambdas and comprehensions
+fn parts(e: X) -> Vec<X> {
+    let some = |o: &'static Option<Box<Expr>>| o.as_deref().into_iter().collect::<Vec<X>>();
+    match e {
+        Expr::BoolOp(x) => x.values.iter().collect(),
+        Expr::NamedExpr(x) => vec![&x.value, &x.target],
+        Expr::BinOp(x) => vec![&x.left, &x.right],
+        Expr::UnaryOp(x) => vec![&x.operand],
+        Expr::IfExp(x) => vec![&x.test, &x.body, &x.orelse],
+        Expr::Dict(x) => x.keys.iter().flatten().chain(&x.values).collect(),
+        Expr::Set(x) => x.elts.iter().collect(),
+        Expr::Await(x) => vec![&x.value],
+        Expr::Yield(x) => some(&x.value),
+        Expr::YieldFrom(x) => vec![&x.value],
+        Expr::Compare(x) => std::iter::once(&*x.left).chain(&x.comparators).collect(),
+        Expr::Call(x) => std::iter::once(&*x.func).chain(&x.args).chain(x.keywords.iter().map(|k| &k.value)).collect(),
+        Expr::FormattedValue(x) => std::iter::once(&*x.value).chain(some(&x.format_spec)).collect(),
+        Expr::JoinedStr(x) => x.values.iter().collect(),
+        Expr::Attribute(x) => vec![&x.value],
+        Expr::Subscript(x) => vec![&x.value, &x.slice],
+        Expr::Starred(x) => vec![&x.value],
+        Expr::List(x) => x.elts.iter().collect(),
+        Expr::Tuple(x) => x.elts.iter().collect(),
+        Expr::Slice(x) => some(&x.lower).into_iter().chain(some(&x.upper)).chain(some(&x.step)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn comprehension(e: X) -> Option<(Vec<X>, &'static [ast::Comprehension])> {
+    match e {
+        Expr::ListComp(x) => Some((vec![&*x.elt], &x.generators)),
+        Expr::SetComp(x) => Some((vec![&*x.elt], &x.generators)),
+        Expr::GeneratorExp(x) => Some((vec![&*x.elt], &x.generators)),
+        Expr::DictComp(x) => Some((vec![&*x.key, &*x.value], &x.generators)),
+        _ => None,
+    }
+}
+
+/// Every name a pattern such as `a, (b, c)` gives a value to
+pub fn targets(e: X, out: &mut Vec<String>) {
+    match e {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|x| targets(x, out)),
+        Expr::List(t) => t.elts.iter().for_each(|x| targets(x, out)),
+        Expr::Starred(s) => targets(&s.value, out),
+        _ => {}
+    }
+}
+
+/// The key function of `sorted` and friends runs at once, so it can borrow
+pub fn runs_at_once(call: &ast::ExprCall) -> bool {
+    let name = match &*call.func {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => "",
+    };
+    matches!(name, "sorted" | "min" | "max" | "sort" | "map" | "filter" | "sub")
+}
+
+struct Use {
+    name: String,
+    at: u32,
+    set: bool,
+    looped: bool,
+    captured: bool,
+}
+
+/// Collects how a function's body uses names
+#[derive(Default)]
+struct Walker {
+    uses: Vec<Use>,
+    hidden: Vec<String>,
+    globals: HashSet<String>,
+    nonlocals: HashSet<String>,
+    defs: Vec<&'static Stmt>,
+    loops: usize,
+    captured: bool,
+    yields: bool,
+}
+
+impl Walker {
+    fn note(&mut self, name: &str, at: u32, set: bool) {
+        if !self.hidden.iter().any(|h| h == name) {
+            self.uses.push(Use { name: name.to_string(), at, set, looped: self.loops > 0, captured: self.captured });
+        }
+    }
+    fn expr(&mut self, e: X) {
+        if let Some((elts, gens)) = comprehension(e) {
+            let mark = self.hidden.len();
+            for g in gens {
+                self.expr(&g.iter);
+                targets(&g.target, &mut self.hidden);
+                g.ifs.iter().for_each(|x| self.expr(x));
+            }
+            elts.into_iter().for_each(|x| self.expr(x));
+            self.hidden.truncate(mark);
+            return;
+        }
+        match e {
+            Expr::Name(n) => self.note(n.id.as_str(), at(e), !matches!(n.ctx, ast::ExprContext::Load)),
+            Expr::Lambda(l) => self.lambda(l, true),
+            Expr::Call(c) if runs_at_once(c) => {
+                for part in parts(e) {
+                    match part {
+                        Expr::Lambda(l) => self.lambda(l, false),
+                        _ => self.expr(part),
+                    }
+                }
+            }
+            _ => {
+                self.yields |= matches!(e, Expr::Yield(_) | Expr::YieldFrom(_));
+                parts(e).into_iter().for_each(|x| self.expr(x));
+            }
+        }
+    }
+    fn lambda(&mut self, l: &'static ast::ExprLambda, kept: bool) {
+        let (mark, was) = (self.hidden.len(), self.captured);
+        self.hidden.extend(params(&l.args).into_iter().map(|p| p.name));
+        self.captured |= kept;
+        self.expr(&l.body);
+        self.captured = was;
+        self.hidden.truncate(mark);
+    }
+    fn looped(&mut self, body: Body) {
+        self.loops += 1;
+        self.body(body);
+        self.loops -= 1;
+    }
+    fn body(&mut self, body: Body) {
+        body.iter().for_each(|s| self.stmt(s));
+    }
+    fn stmt(&mut self, s: &'static Stmt) {
+        let offset: u32 = s.range().start().into();
+        match s {
+            Stmt::FunctionDef(f) => {
+                self.note(f.name.as_str(), offset, true);
+                self.defs.push(s);
+            }
+            Stmt::ClassDef(_) => self.defs.push(s),
+            Stmt::Return(x) => x.value.iter().for_each(|e| self.expr(e)),
+            Stmt::Delete(x) => x.targets.iter().for_each(|e| self.expr(e)),
+            Stmt::Assign(x) => {
+                self.expr(&x.value);
+                x.targets.iter().for_each(|e| self.expr(e));
+            }
+            Stmt::AugAssign(x) => {
+                self.expr(&x.value);
+                self.expr(&x.target);
+            }
+            Stmt::AnnAssign(x) => {
+                x.value.iter().for_each(|e| self.expr(e));
+                self.expr(&x.target);
+            }
+            Stmt::For(x) => {
+                self.expr(&x.iter);
+                self.loops += 1;
+                self.expr(&x.target);
+                self.loops -= 1;
+                self.looped(&x.body);
+                self.body(&x.orelse);
+            }
+            Stmt::While(x) => {
+                self.loops += 1;
+                self.expr(&x.test);
+                self.loops -= 1;
+                self.looped(&x.body);
+                self.body(&x.orelse);
+            }
+            Stmt::If(x) => {
+                self.expr(&x.test);
+                self.body(&x.body);
+                self.body(&x.orelse);
+            }
+            Stmt::With(x) => {
+                for item in &x.items {
+                    self.expr(&item.context_expr);
+                    item.optional_vars.iter().for_each(|e| self.expr(e));
+                }
+                self.body(&x.body);
+            }
+            Stmt::Raise(x) => x.exc.iter().chain(&x.cause).for_each(|e| self.expr(e)),
+            Stmt::Try(x) => {
+                self.body(&x.body);
+                for ast::ExceptHandler::ExceptHandler(h) in &x.handlers {
+                    h.type_.iter().for_each(|e| self.expr(e));
+                    if let Some(name) = &h.name {
+                        self.note(name.as_str(), h.range.start().into(), true);
+                    }
+                    self.body(&h.body);
+                }
+                self.body(&x.orelse);
+                self.body(&x.finalbody);
+            }
+            Stmt::Assert(x) => {
+                self.expr(&x.test);
+                x.msg.iter().for_each(|e| self.expr(e));
+            }
+            Stmt::Global(x) => self.globals.extend(x.names.iter().map(|n| n.to_string())),
+            Stmt::Nonlocal(x) => self.nonlocals.extend(x.names.iter().map(|n| n.to_string())),
+            Stmt::Expr(x) => self.expr(&x.value),
+            Stmt::Match(x) => self.expr(&x.subject),
+            _ => {}
+        }
+    }
+}
+
+pub fn params(args: &'static ast::Arguments) -> Vec<Param> {
+    let one = |a: &'static ast::Arg, default: Option<X>, kind| Param {
+        name: a.arg.to_string(),
+        ann: a.annotation.as_deref(),
+        default,
+        kind,
+    };
+    let many = |list: &'static [ast::ArgWithDefault], kind| {
+        list.iter().map(move |a| one(&a.def, a.default.as_deref(), kind)).collect::<Vec<Param>>()
+    };
+    let mut out = many(&args.posonlyargs, ParamKind::Normal);
+    out.extend(many(&args.args, ParamKind::Normal));
+    out.extend(args.vararg.iter().map(|a| one(a, None, ParamKind::Rest)));
+    out.extend(many(&args.kwonlyargs, ParamKind::KeywordOnly));
+    out.extend(args.kwarg.iter().map(|a| one(a, None, ParamKind::Keywords)));
+    out
+}
+
+impl Model {
+    pub fn read(body: Body) -> R<Model> {
+        let mut m = Model::default();
+        m.collect_imports(body);
+        m.func(FnKind::Module, "program", None, None, None, body, None, 0)?;
+        for id in 1..m.funcs.len() {
+            let own: HashSet<String> = m.funcs[id].globals.clone();
+            m.shared_globals.extend(own);
+        }
+        m.aliases = body.iter().filter_map(|s| m.alias(s)).collect();
+        Ok(m)
+    }
+
+    fn collect_imports(&mut self, body: Body) {
+        for s in body {
+            match s {
+                Stmt::Import(x) => {
+                    for a in &x.names {
+                        let full = a.name.to_string();
+                        let first = full.split('.').next().unwrap_or("").to_string();
+                        match &a.asname {
+                            Some(name) => self.imports.insert(name.to_string(), full),
+                            None => self.imports.insert(first.clone(), first),
+                        };
+                    }
+                }
+                Stmt::ImportFrom(x) => {
+                    let module = x.module.as_ref().map_or(String::new(), |m| m.to_string());
+                    for a in &x.names {
+                        let name = a.asname.as_ref().unwrap_or(&a.name).to_string();
+                        self.imports.insert(name, format!("{module}.{}", a.name));
+                    }
+                }
+                Stmt::Try(x) => self.collect_imports(&x.body),
+                Stmt::If(x) => self.collect_imports(&x.body),
+                Stmt::FunctionDef(x) => self.collect_imports(&x.body),
+                _ => {}
+            }
+        }
+    }
+
+    /// `Name = int | str` and the like
+    fn alias(&self, s: &'static Stmt) -> Option<(String, X)> {
+        let Stmt::Assign(a) = s else { return None };
+        let name = name_of(a.targets.first()?)?.to_string();
+        let is_type = |n: &str| {
+            matches!(n, "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple" | "set" | "object")
+                || self.class_ids.contains_key(n)
+                || self.imports.get(n).is_some_and(|p| p.starts_with("typing."))
+        };
+        fn holds(e: &Expr, is_type: &dyn Fn(&str) -> bool) -> bool {
+            match e {
+                Expr::Name(n) => is_type(n.id.as_str()),
+                Expr::BinOp(b) => b.op == ast::Operator::BitOr && holds(&b.left, is_type) && holds(&b.right, is_type),
+                Expr::Subscript(x) => holds(&x.value, is_type),
+                Expr::Constant(c) => c.value == Constant::None,
+                _ => false,
+            }
+        }
+        let fits = matches!(&*a.value, Expr::BinOp(_) | Expr::Subscript(_)) && holds(&a.value, &is_type);
+        fits.then(|| (name, &*a.value))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn func(
+        &mut self,
+        kind: FnKind,
+        name: &str,
+        class: Option<usize>,
+        parent: Option<usize>,
+        args: Option<&'static ast::Arguments>,
+        body: Body,
+        returns: Option<X>,
+        offset: u32,
+    ) -> R<usize> {
+        let mut params = args.map(params).unwrap_or_default();
+        let takes_self = matches!(kind, FnKind::Method | FnKind::Property | FnKind::Setter | FnKind::ClassMethod);
+        if takes_self && params.is_empty() {
+            return no(offset, format!("method {name} has no self parameter"));
+        }
+        let self_name = takes_self.then(|| params.remove(0).name);
+        let mut w = Walker::default();
+        w.body(body);
+        let id = self.funcs.len();
+        let mut names: HashMap<String, Local> = HashMap::new();
+        for p in &params {
+            names.insert(p.name.clone(), Local { first: offset, last: offset, sets: 1, captured: false });
+        }
+        for u in w.uses.iter().filter(|u| u.set) {
+            if !w.globals.contains(&u.name) && !w.nonlocals.contains(&u.name) {
+                names.entry(u.name.clone()).or_insert(Local { first: u.at, last: u.at, sets: 0, captured: false });
+            }
+        }
+        self.funcs.push(Func {
+            name: name.to_string(),
+            class,
+            parent,
+            kind,
+            self_name,
+            params,
+            body,
+            returns,
+            offset,
+            generator: w.yields,
+            stub: false,
+            names,
+            globals: HashSet::new(),
+            nested: HashMap::new(),
+        });
+        for u in w.uses {
+            if u.set && w.globals.contains(&u.name) {
+                self.written_globals.insert(u.name.clone());
+            }
+            self.use_name(id, &u, false);
+        }
+        for def in w.defs {
+            self.define(id, def)?;
+        }
+        Ok(id)
+    }
+
+    /// Record a use in the function that owns the name
+    fn use_name(&mut self, func: usize, u: &Use, from_inner: bool) {
+        let captured = u.captured || from_inner;
+        if let Some(l) = self.funcs[func].names.get_mut(&u.name) {
+            l.first = l.first.min(u.at);
+            l.last = l.last.max(u.at);
+            l.sets += if u.set { 1 + usize::from(u.looped) } else { 0 };
+            l.captured |= captured;
+        } else if let Some(parent) = self.funcs[func].parent.filter(|p| *p != 0) {
+            self.use_name(parent, u, true);
+        } else if func != 0 {
+            self.funcs[func].globals.insert(u.name.clone());
+        }
+    }
+
+    fn define(&mut self, owner: usize, def: &'static Stmt) -> R<()> {
+        match def {
+            Stmt::FunctionDef(f) => {
+                let returns = f.returns.as_deref();
+                let start = f.range.start().into();
+                if let Some(d) = f.decorator_list.first() {
+                    return no(at(d), "a decorated function");
+                }
+                let id = self.func(FnKind::Plain, f.name.as_str(), None, Some(owner), Some(&f.args), &f.body, returns, start)?;
+                self.by_node.insert(def as *const Stmt as usize, id);
+                if owner == 0 {
+                    self.top_funcs.insert(f.name.to_string(), id);
+                } else {
+                    self.funcs[owner].nested.insert(f.name.to_string(), id);
+                }
+                Ok(())
+            }
+            Stmt::ClassDef(c) if owner == 0 => self.class(c, def),
+            Stmt::ClassDef(c) => no(c.range.start().into(), "a class defined inside a function"),
+            _ => Ok(()),
+        }
+    }
+
+    fn class(&mut self, c: &'static ast::StmtClassDef, def: &'static Stmt) -> R<()> {
+        let offset: u32 = c.range.start().into();
+        let id = self.classes.len();
+        let mut class = Class {
+            name: c.name.to_string(),
+            base: None,
+            exc_base: None,
+            is_enum: false,
+            int_enum: false,
+            data: None,
+            fields: Vec::new(),
+            attrs: Vec::new(),
+            methods: Vec::new(),
+        };
+        for base in &c.bases {
+            let name = dotted(base).unwrap_or_default();
+            let full = self.imports.get(&name).cloned().unwrap_or(name.clone());
+            match full.as_str() {
+                "object" | "abc.ABC" | "ABC" => {}
+                "enum.Enum" => class.is_enum = true,
+                "enum.IntEnum" => (class.is_enum, class.int_enum) = (true, true),
+                _ if self.class_ids.contains_key(&name) && class.base.is_none() => class.base = self.class_ids.get(&name).copied(),
+                _ if crate::runtime::is_exception(&name) => class.exc_base = Some(name),
+                _ => return no(offset, format!("class {} based on {name}", c.name)),
+            }
+        }
+        if let Some(base) = class.base {
+            class.exc_base = self.classes[base].exc_base.clone();
+        }
+        for d in &c.decorator_list {
+            class.data = Some(self.dataclass(d)?);
+        }
+        self.class_ids.insert(class.name.clone(), id);
+        self.by_node.insert(def as *const Stmt as usize, id);
+        self.classes.push(class);
+        for s in &c.body {
+            self.member(id, s)?;
+        }
+        Ok(())
+    }
+
+    fn dataclass(&self, d: X) -> R<DataOpts> {
+        let (func, keywords): (X, &[ast::Keyword]) = match d {
+            Expr::Call(c) => (&c.func, &c.keywords),
+            other => (other, &[]),
+        };
+        let name = dotted(func).unwrap_or_default();
+        let full = self.imports.get(&name).cloned().unwrap_or(name);
+        if !full.ends_with("dataclass") {
+            return no(at(d), format!("class decorator {full}"));
+        }
+        let on = |want: &str, value: bool| {
+            keywords.iter().any(|k| {
+                k.arg.as_ref().is_some_and(|a| a.as_str() == want)
+                    && matches!(&k.value, Expr::Constant(c) if c.value == Constant::Bool(value))
+            })
+        };
+        Ok(DataOpts { frozen: on("frozen", true), order: on("order", true), no_eq: on("eq", false) })
+    }
+
+    fn member(&mut self, class: usize, s: &'static Stmt) -> R<()> {
+        match s {
+            Stmt::FunctionDef(f) => {
+                let mut kind = FnKind::Method;
+                for d in &f.decorator_list {
+                    kind = match dotted(d).unwrap_or_default().rsplit('.').next().unwrap_or("") {
+                        "staticmethod" => FnKind::Static,
+                        "classmethod" => FnKind::ClassMethod,
+                        "property" | "cached_property" => FnKind::Property,
+                        "setter" => FnKind::Setter,
+                        "abstractmethod" | "override" => kind,
+                        other => return no(at(d), format!("method decorator {other}")),
+                    };
+                }
+                let start = f.range.start().into();
+                let id = self.func(kind, f.name.as_str(), Some(class), None, Some(&f.args), &f.body, f.returns.as_deref(), start)?;
+                let key = if kind == FnKind::Setter { format!("{}=", f.name) } else { f.name.to_string() };
+                self.classes[class].methods.push((key, id));
+            }
+            Stmt::AnnAssign(a) => {
+                let Some(name) = name_of(&a.target) else { return no(at(&a.target), "this class-level statement") };
+                let shared = dotted(&a.annotation).or_else(|| match &*a.annotation {
+                    Expr::Subscript(x) => dotted(&x.value),
+                    _ => None,
+                });
+                let shared = shared.is_some_and(|n| n.ends_with("ClassVar"));
+                match (&a.value, self.classes[class].data.is_some() && !shared) {
+                    (value, true) => {
+                        let field = FieldDef { name: name.to_string(), ann: Some(&a.annotation), default: value.as_deref() };
+                        self.classes[class].fields.push(field);
+                    }
+                    (Some(value), false) => self.classes[class].attrs.push((name.to_string(), value, Some(&a.annotation))),
+                    (None, false) => {
+                        let field = FieldDef { name: name.to_string(), ann: Some(&a.annotation), default: None };
+                        self.classes[class].fields.push(field);
+                    }
+                }
+            }
+            Stmt::Assign(a) => {
+                let Some(name) = a.targets.first().and_then(name_of) else { return no(at(&a.value), "this class-level statement") };
+                if name != "__slots__" {
+                    self.classes[class].attrs.push((name.to_string(), &a.value, None));
+                }
+            }
+            Stmt::Expr(e) if matches!(&*e.value, Expr::Constant(_)) => {}
+            Stmt::Pass(_) => {}
+            other => return no(other.range().start().into(), "this statement inside a class"),
+        }
+        Ok(())
+    }
+}
+
+/// Whether running these statements can never reach what follows them
+pub fn diverges(body: Body) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::If(x) => diverges(&x.body) && diverges(&x.orelse),
+        Stmt::While(x) => is_true(&x.test) && !has_break(&x.body),
+        Stmt::With(x) => diverges(&x.body),
+        Stmt::Try(x) => {
+            let handled = x.handlers.iter().all(|ast::ExceptHandler::ExceptHandler(h)| diverges(&h.body));
+            diverges(&x.finalbody) || (handled && (diverges(&x.body) || diverges(&x.orelse)))
+        }
+        Stmt::Expr(x) => matches!(&*x.value, Expr::Call(c) if matches!(dotted(&c.func).as_deref(), Some("sys.exit" | "exit" | "quit"))),
+        _ => false,
+    })
+}
+pub fn is_true(e: &Expr) -> bool {
+    matches!(e, Expr::Constant(c) if matches!(&c.value, Constant::Bool(true)) || c.value == Constant::Int(1.into()))
+}
+/// Whether a `break` in these statements leaves the loop around them
+pub fn has_break(body: Body) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::Break(_) => true,
+        Stmt::If(x) => has_break(&x.body) || has_break(&x.orelse),
+        Stmt::With(x) => has_break(&x.body),
+        Stmt::For(x) => has_break(&x.orelse),
+        Stmt::While(x) => has_break(&x.orelse),
+        Stmt::Try(x) => {
+            let handlers = x.handlers.iter().any(|ast::ExceptHandler::ExceptHandler(h)| has_break(&h.body));
+            handlers || has_break(&x.body) || has_break(&x.orelse) || has_break(&x.finalbody)
+        }
+        _ => false,
+    })
+}
+
+/// Every outside name an expression uses, in order
+pub fn names_in(e: X) -> Vec<String> {
+    let mut w = Walker::default();
+    w.expr(e);
+    unique(w.uses.into_iter().map(|u| u.name))
+}
+/// Every outside name a function uses, functions inside it included
+pub fn names_used(args: &'static ast::Arguments, body: Body) -> Vec<String> {
+    let mut w = Walker::default();
+    w.body(body);
+    let mut own: HashSet<String> = params(args).into_iter().map(|p| p.name).collect();
+    let outer: HashSet<String> = w.globals.iter().chain(&w.nonlocals).cloned().collect();
+    own.extend(w.uses.iter().filter(|u| u.set && !outer.contains(&u.name)).map(|u| u.name.clone()));
+    let mut all: Vec<String> = w.uses.into_iter().map(|u| u.name).collect();
+    for def in w.defs {
+        if let Stmt::FunctionDef(f) = def {
+            all.extend(names_used(&f.args, &f.body));
+        }
+    }
+    unique(all.into_iter().filter(|n| !own.contains(n)))
+}
+fn unique(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names.filter(|n| seen.insert(n.clone())).collect()
+}
+
+/// Whether evaluating this can run other code
+pub fn has_call(e: X) -> bool {
+    matches!(e, Expr::Call(_) | Expr::Await(_)) || comprehension(e).is_some() || parts(e).into_iter().any(has_call)
+}

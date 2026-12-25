@@ -456,6 +456,21 @@ pub fn transpile_command(
     use depyler_core::cargo_toml_gen::{generate_cargo_toml_auto, Dependency};
 
     let python_source = fs::read_to_string(&input)?;
+
+    // DEPYLER-ENGINE: the typed engine goes first; anything it does not support
+    // is converted by the previous one
+    let libraries = std::env::var_os("DEPYLER_LAYERS").map(PathBuf::from);
+    match depyler_engine::convert(&python_source, libraries.as_deref()) {
+        Ok(made) => {
+            let output_path = output.unwrap_or_else(|| input.with_extension("rs"));
+            made.write(&input, &output_path)?;
+            println!("{} {}", "✓".green(), output_path.display());
+            println!("{} {}", "✓".green(), output_path.with_file_name("Cargo.toml").display());
+            return Ok(());
+        }
+        Err(problem) => println!("note: using the previous engine ({problem})"),
+    }
+
     let pipeline = DepylerPipeline::new();
 
     // DEPYLER-0384: Use transpile_with_dependencies for automatic Cargo.toml emission

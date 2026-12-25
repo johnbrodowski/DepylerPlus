@@ -1,0 +1,15 @@
+[package]
+name = "depyler-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed conversion engine: Python programs to Rust with Python's object semantics"
+
+[dependencies]
+anyhow.workspace = true
+rustpython-parser.workspace = true
+rustpython-ast.workspace = true
+syn.workspace = true
+quote.workspace = true
