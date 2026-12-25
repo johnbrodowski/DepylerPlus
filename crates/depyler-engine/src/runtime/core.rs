@@ -2366,6 +2366,18 @@ impl Value {
             },
         }
     }
+    pub fn abs(&self) -> Res<Value> {
+        match self {
+            Value::Float(f) => Ok(Value::Float(f.abs())),
+            _ => match self.whole() {
+                Some(i) => i
+                    .checked_abs()
+                    .map(Value::Int)
+                    .ok_or_else(|| Exc::new("OverflowError", "int too large")),
+                None => Err(Exc::new("TypeError", &format!("bad operand type for abs(): '{}'", self.type_name()))),
+            },
+        }
+    }
 }
 
 impl Py for Value {

@@ -626,7 +626,11 @@ impl Gen {
             },
             "abs" => {
                 let e = first(self)?;
-                E::atom(format!("({}).abs()", typed(&e)), e.ty)
+                match self.full(&e.ty) {
+                    Ty::Any => E::atom(self.up(&format!("({}).abs()", typed(&e))), Ty::Any),
+                    Ty::Bool => E::atom(format!("({} as i64)", typed(&e)), Ty::Int),
+                    _ => E::atom(format!("({}).abs()", typed(&e)), e.ty),
+                }
             }
             "round" => {
                 let e = first(self)?;
