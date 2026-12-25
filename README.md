@@ -60,8 +60,8 @@ All benchmarks were freshly transpiled with `depyler-engine` and compiled with `
 | **[iafisher/tiny-interpreter](https://github.com/iafisher/tiny-interpreter)** (`tiny.py`, 100% unmodified) | 657 lines (20.0 KB) | 7,059 lines (240.5 KB) | **0.07s** | 6.76s | 663 KB | Compiles & runs `--test` natively: **10 / 10 `unittest` tests OK** |
 | **[asweigart/PythonStdioGames](https://github.com/asweigart/PythonStdioGames)** (`blackjack.py`, 100% unmodified) | 239 lines (8.1 KB) | 5,496 lines (190.6 KB) | **0.03s** | 6.26s | 506 KB | Compiles & runs interactively natively (`str.format()` + CLI loop) |
 | **[examples/mini_sql.py](examples/mini_sql.py)** (Relational SQL engine, untyped) | 1,272 lines (42.3 KB) | 8,165 lines (282.7 KB) | **0.16s** | 14.01s | 1,112 KB | **Exact byte-for-byte match** vs Python (4-table joins, `GROUP BY`, `ROLLBACK`/`COMMIT`, JSON) |
-| **Multi-Sheet Reactive Spreadsheet** (`mini_excel.py`, untyped) | 899 lines (29.8 KB) | 7,251 lines (254.5 KB) | **0.14s** | 13.21s | 990 KB | **Exact byte-for-byte match** vs Python (`re`, `tempfile`, `VLOOKUP`, `#CYCLE!`, undo/redo) |
-| **6-File Git-like VCS** (`mini_git/`, 6 modules, untyped) | 449 lines (14.5 KB) | 6,350 lines (222.3 KB) | **0.07s** | 7.93s | 800 KB | **Exact hashes + 2 / 2 `unittest` tests OK** (diamond imports, `Oid(str)`, `CommitMeta(dict)`, 3-way merge) |
+| **[examples/mini_excel.py](examples/mini_excel.py)** (Multi-sheet reactive spreadsheet, untyped) | 899 lines (29.8 KB) | 7,251 lines (254.5 KB) | **0.14s** | 13.21s | 990 KB | **Exact byte-for-byte match** vs Python (`re`, `tempfile`, `VLOOKUP`, `#CYCLE!`, undo/redo) |
+| **[examples/mini_git/](examples/mini_git/)** (6-file Git-like VCS, untyped) | 449 lines (14.5 KB) | 6,350 lines (222.3 KB) | **0.07s** | 7.93s | 800 KB | **Exact hashes + 2 / 2 `unittest` tests OK** (diamond imports, `Oid(str)`, `CommitMeta(dict)`, 3-way merge) |
 
 ## Features
 
