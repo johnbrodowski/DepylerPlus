@@ -38,7 +38,8 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
   - Dynamic `abs()` support on `py::Value` (with overflow and type checks) and `bool`.
   - Ternary expression (`a if cond else b`) type inference no longer forces branches into an incompatible narrower type from an earlier pass.
   - Added `str.format()` (positional, numbered, keyword, `!s`/`!r`, format specs), `collections.namedtuple` (assignment, subclassing, defaults, and unpacking), `itertools.count`, tuple repetition (`tuple * int`), 64-bit bitshifts, and dynamic `str` methods on `py::Value`.
-  - Added **multi-file local Python project bundling** (`import mod`, `from mod import ...`, relative imports, diamond deduplication, `__main__` guard stripping), **built-in subclassing** (`str`, `dict`, `list`, `int` with inner delegation & `isinstance`), **`unittest.TestCase`** (`assertEqual`/`assertRaises`/`unittest.main`), `collections.ChainMap`, `type()`, and `tempfile.gettempdir`.
+  - Added **multi-file local Python project bundling** (`import mod`, `from mod import ...`, relative imports, diamond deduplication, `__main__` guard stripping), **built-in subclassing** (`str`, `dict`, `list`, `int` with inner delegation, slicing & `isinstance`), **`unittest.TestCase`** (`assertEqual`/`assertRaises`/`unittest.main`), `collections.ChainMap`, `type()`, and `tempfile.gettempdir`.
+  - Added **`argparse.ArgumentParser`** (`add_argument`, `parse_args`, `Namespace`), **dynamic `py::Value` kwargs/`*args` dispatch (`py::call_kw`)**, and **custom function & method decorators**.
 
 ## Verified Test Results
 
@@ -47,10 +48,10 @@ DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-eng
 | **`depyler-engine` end-to-end tests** | **25 / 25 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 | **GitHub: `thomasahle/sunfish` (chess engine)** | **Exact UCI search match** | 662-line standalone chess engine — transpiles, compiles (`rustc -O -C overflow-checks=on`), matches Python depth-for-depth & centipawn score |
-| **GitHub: `iafisher/tiny-interpreter` (bytecode VM)** | **10 / 10 unit tests passed** | 657-line compiler & VM + embedded `unittest.TestCase` suite (`Ran 10 tests — OK`) |
+| **GitHub: `iafisher/tiny-interpreter` (bytecode VM)** | **10 / 10 unit tests passed** | 657-line **100% unmodified** compiler, VM, `argparse` CLI & `unittest.TestCase` suite (`--test` → `Ran 10 tests — OK`) |
 | **GitHub: `asweigart/PythonStdioGames` (`blackjack.py`)** | **Compiles & runs natively** | 239-line unmodified CLI game using `str.format()` |
 | **Untyped SQL Engine (`examples/mini_sql.py`)** | **Exact byte-for-byte match** | 807-line untyped SQL engine (lexer, parser, 4-table joins, `GROUP BY`/`HAVING`, `LIKE`, `yield` pipelines, indexes, `ROLLBACK`/`COMMIT`, JSON) — transpiles in 0.78s, compiles in 2.89s |
-| **Multi-File Project & Built-In Subclasses** | **Exact byte-for-byte match** | Verified 4-module diamond-import app, 670-line reactive spreadsheet (`mini_excel.py`), and `str`/`dict`/`list` subclassing (`Symbol`, `Env`, `Stack`) |
+| **6-File MiniGit VCS & Spreadsheet Engine** | **Exact byte-for-byte match** | 6-module Git-like VCS (diamond imports, `Oid(str)`, `CommitMeta(dict)`, LCS diff, 3-way merge, `unittest`), plus 670-line reactive spreadsheet (`mini_excel.py`) |
 
 ## Features
 

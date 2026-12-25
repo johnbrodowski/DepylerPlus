@@ -2736,6 +2736,13 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
     })
 }
 
+pub fn call_kw(value: &Value, name: &str, args: Vec<Value>, kwargs: Vec<(&str, Value)>) -> Res<Value> {
+    if let (Value::Str(v), "format") = (value, name) {
+        return Ok(str_format(v, &args, &kwargs)?.to_value());
+    }
+    call(value, name, args)
+}
+
 // ------------------------------------------------------------- numbers ----
 
 pub trait Number: Copy {

@@ -1,0 +1,19 @@
+{
+  "ticket": "DEPYLER-ENGINE-PROD-BLOCKERS",
+  "title": "Add argparse.ArgumentParser, dynamic kwargs/starargs on Value calls, and custom function/method decorators in depyler-engine",
+  "requires": [
+    "Python programs using argparse.ArgumentParser, keyword/starred arguments on dynamically typed method calls, or custom @decorator annotations on functions and methods"
+  ],
+  "ensures": [
+    "argparse.ArgumentParser (add_argument with flags, defaults, action='store_true'/'store_false', type, nargs, and parse_args returning a Namespace with attribute access) compiles and matches Python CLI parsing",
+    "Dynamic py::Value method calls accept keyword arguments and starred positional arguments via py::call_kw",
+    "Custom function decorators (@dec on def f) apply the decorator transformation (f = dec(f)) cleanly, and custom method decorators (@dec on class methods) are recognized without rejecting valid Python",
+    "All 25 existing depyler-engine tests continue to pass with zero regressions"
+  ],
+  "invariants": [
+    "Existing built-in decorators (@staticmethod, @classmethod, @property, @dataclass) keep their exact semantics",
+    "Unsupported constructs still report exact line numbers rather than silently miscompiling",
+    "64-bit integer overflow checks remain active"
+  ],
+  "verification": "cargo test --offline -p depyler-engine (25/25+) + untouched github_tiny_interpreter.py --test + rattle/codes.py + decorator end-to-end test"
+}

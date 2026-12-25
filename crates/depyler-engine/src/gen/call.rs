@@ -468,14 +468,34 @@ impl Gen {
             Ty::Any | Ty::Exc => {
                 self.dyn_calls.insert(name.to_string());
                 let obj = self.coerce(obj, &Ty::Any)?;
-                let mut codes = Vec::new();
-                for a in &args {
-                    if a.star || a.spread || a.name.is_some() {
-                        return self.no(offset, "this argument on a value of unknown type");
+                let has_star_or_kw = args.iter().any(|a| a.star || a.spread || a.name.is_some());
+                if !has_star_or_kw {
+                    let mut codes = Vec::new();
+                    for a in &args {
+                        codes.push(self.arg_as(a, &Ty::Any)?.own());
                     }
-                    codes.push(self.arg_as(a, &Ty::Any)?.own());
+                    return Ok(E::atom(self.up(&format!("py::call({}, {name:?}, vec![{}])", obj.by_ref(), codes.join(", "))), Ty::Any));
                 }
-                Ok(E::atom(self.up(&format!("py::call({}, {name:?}, vec![{}])", obj.by_ref(), codes.join(", "))), Ty::Any))
+                let pos_var = self.temp("args");
+                let mut steps = vec![format!("let mut {pos_var}: Vec<py::Value> = Vec::new();")];
+                let mut kw_codes = Vec::new();
+                for a in &args {
+                    if a.spread {
+                        return self.no(offset, "**kwargs on a value of unknown type");
+                    } else if a.star {
+                        let it = self.arg_as(a, &Ty::Any)?.own();
+                        let ex = self.up(&format!("{it}.iter()"));
+                        steps.push(format!("{pos_var}.extend({ex});"));
+                    } else if let Some(k) = &a.name {
+                        let v = self.arg_as(a, &Ty::Any)?.own();
+                        kw_codes.push(format!("({k:?}, {v})"));
+                    } else {
+                        let v = self.arg_as(a, &Ty::Any)?.own();
+                        steps.push(format!("{pos_var}.push({v});"));
+                    }
+                }
+                let call = self.up(&format!("py::call_kw({}, {name:?}, {pos_var}, vec![{}])", obj.by_ref(), kw_codes.join(", ")));
+                Ok(E::atom(format!("{{ {} {call} }}", steps.join(" ")), Ty::Any))
             }
             Ty::Ext(path) => self.layer_method(obj, &path, name, args, offset),
             ty => self.library_method(obj, ty, name, args, whole, want),

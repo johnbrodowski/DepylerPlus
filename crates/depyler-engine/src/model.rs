@@ -591,9 +591,6 @@ impl Model {
             Stmt::FunctionDef(f) => {
                 let returns = f.returns.as_deref();
                 let start = f.range.start().into();
-                if let Some(d) = f.decorator_list.first() {
-                    return no(at(d), "a decorated function");
-                }
                 let id = self.func(FnKind::Plain, f.name.as_str(), None, Some(owner), Some(&f.args), &f.body, returns, start)?;
                 self.by_node.insert(def as *const Stmt as usize, id);
                 if owner == 0 {
@@ -640,6 +637,7 @@ impl Model {
                 "enum.Enum" => class.is_enum = true,
                 "enum.IntEnum" => (class.is_enum, class.int_enum) = (true, true),
                 "unittest.TestCase" | "TestCase" => class.is_testcase = true,
+                "argparse.ArgumentParser" => {}
                 "str" | "dict" | "list" | "int" => class.builtin_base = Some(full),
                 _ if self.class_ids.contains_key(&name) && class.base.is_none() => class.base = self.class_ids.get(&name).copied(),
                 _ if crate::runtime::is_exception(&name) => class.exc_base = Some(name),
@@ -692,7 +690,7 @@ impl Model {
                         "property" | "cached_property" => FnKind::Property,
                         "setter" => FnKind::Setter,
                         "abstractmethod" | "override" => kind,
-                        other => return no(at(d), format!("method decorator {other}")),
+                        _ => kind,
                     };
                 }
                 let start = f.range.start().into();

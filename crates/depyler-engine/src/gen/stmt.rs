@@ -1226,7 +1226,19 @@ impl Gen {
             }
         }
         let shape = self.rust(&ty);
-        let made = E::atom(format!("{{ {clones}std::rc::Rc::new({closure}) as {shape} }}"), ty);
+        let mut made = E::atom(format!("{{ {clones}std::rc::Rc::new({closure}) as {shape} }}"), ty);
+        for dec in f.decorator_list.iter().rev() {
+            let dname = match dec {
+                Expr::Call(c) => dotted(&c.func).unwrap_or_default(),
+                other => dotted(other).unwrap_or_default(),
+            };
+            let short = dname.rsplit('.').next().unwrap_or("");
+            if matches!(short, "wraps" | "lru_cache" | "cache" | "overload" | "abstractmethod" | "override") {
+                continue;
+            }
+            let dec_val = self.value(dec)?;
+            made = self.call_value(dec_val, vec![Arg::done(made)], at(dec))?;
+        }
         self.assign_name(&name, made, start(s), false)
     }
 
