@@ -1,0 +1,69 @@
+# Sovereign CI — calls reusable workflow from paiml/.github
+# Change once in paiml/.github → applies to all repos
+#
+# Jobs provided by sovereign-ci.yml:
+#   test: cargo test --lib (self-hosted clean-room)
+#   lint: cargo clippy --all-targets -- -D warnings + cargo fmt --check
+#   coverage: cargo llvm-cov + codecov upload
+#   security: cargo audit (ubuntu-latest, continue-on-error)
+#   provenance: SLSA attest-build-provenance
+#   gate: aggregates test+lint results
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: paiml/.github/.github/workflows/sovereign-ci.yml@63b915eb1073a5dea780ed10a08d3204b6bd27ea
+    with:
+      repo: ${{ github.event.repository.name }}
+      runs_on: '["self-hosted","clean-room","X64"]'
+    secrets: inherit
+
+  release-hygiene:
+    name: release-hygiene
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || fromJSON('["self-hosted","gate-light"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Verify no stale nightly binary publishing (R297)
+        run: |
+          bash scripts/lint-no-nightly-binary.sh --self-test
+          bash scripts/lint-no-nightly-binary.sh
+      - name: Verify release.yml invariants and mutants
+        run: |
+          bash scripts/test-release-workflow.sh --self-test
+          bash scripts/test-release-workflow.sh
+      - name: Verify ci.yml SHA pin and X64 runner label
+        run: |
+          bash scripts/check-ci-x64-pin.sh --self-test
+          bash scripts/check-ci-x64-pin.sh
+
+  # Top-level gate: org ruleset requires a check context named exactly "gate".
+  # The reusable workflow produces "ci / gate" (prefixed by this job name),
+  # which does not match. This aggregator emits "gate" at the workflow level.
+  gate:
+    runs-on: ubuntu-latest
+    needs: [ci, release-hygiene]
+    if: always()
+    steps:
+      - name: Check required jobs
+        run: |
+          if [ "${{ needs.ci.result }}" != "success" ]; then
+            echo "ci failed: ${{ needs.ci.result }}"
+            exit 1
+          fi
+          if [ "${{ needs.release-hygiene.result }}" != "success" ]; then
+            echo "release-hygiene failed: ${{ needs.release-hygiene.result }}"
+            exit 1
+          fi
+          echo "All required jobs passed"
+

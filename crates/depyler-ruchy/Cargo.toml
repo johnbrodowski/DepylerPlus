@@ -1,0 +1,44 @@
+[package]
+name = "depyler-ruchy"
+version = "3.25.0"
+edition = "2021"
+authors = ["Depyler Contributors"]
+description = "Ruchy script format backend for Depyler Python-to-Rust transpiler"
+repository = "https://github.com/depyler-lang/depyler"
+license = "MIT OR Apache-2.0"
+keywords = ["python", "rust", "transpiler", "ruchy", "script"]
+categories = ["development-tools", "compilers"]
+
+[dependencies]
+# Core dependencies
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+
+# Internal dependencies
+depyler-core = { path = "../depyler-core", version = "4.1.3" }
+
+[dev-dependencies]
+pretty_assertions = "1.4"
+proptest = "1.0"
+quickcheck = "1.0"
+tempfile = "3.3"
+insta = { version = "1.40", features = ["yaml"] }
+
+[features]
+default = []
+interpreter = []  # Ruchy interpreter (requires external ruchy dep - not shipped)
+validation = []
+dataframe = []  # DataFrame support (requires external polars dep - not shipped)
+actor = []
+
+# Note: Benchmark disabled temporarily - needs update for new HirModule API (v3.2.0)
+# [[bench]]
+# name = "ruchy_transpilation"
+# harness = false
+
+[lib]
+name = "depyler_ruchy"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

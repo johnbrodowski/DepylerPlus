@@ -1,0 +1,3764 @@
+roadmap_version: '1.0'
+github_enabled: true
+github_repo: paiml/depyler
+roadmap:
+- id: DEPYLER-0963
+  github_issue: null
+  item_type: refactor
+  title: Module extraction refactoring for rust_gen and direct_rules
+  status: completed
+  priority: medium
+  assigned_to: Claude
+  created: 2025-01-06T12:00:00+00:00
+  updated: 2025-01-06T12:00:00+00:00
+  spec: null
+  acceptance_criteria:
+  - expr_gen.rs split into expr_gen_instance_methods.rs (~7400 lines)
+  - func_gen.rs split into func_gen_inference.rs (~1100 lines)
+  - stmt_gen.rs split into stmt_gen_complex.rs (~2100 lines)
+  - direct_rules.rs split into direct_rules_convert.rs (~4200 lines)
+  - All modules compile and pass clippy
+  - No regressions in test suite
+  phases:
+  - name: Phase 1 - Extract modules
+    status: completed
+    estimated_effort: 2h
+    completion: 100
+  - name: Phase 2 - Update imports and references
+    status: completed
+    estimated_effort: 1h
+    completion: 100
+  - name: Phase 3 - Verify compilation and tests
+    status: completed
+    estimated_effort: 30m
+    completion: 100
+  subtasks: []
+  estimated_effort: 3.5h
+  labels:
+  - refactor
+  - code-organization
+  - DEPYLER-COVERAGE-95
+  notes: Extracted ~15k lines into 4 focused modules to improve testability and reduce file complexity
+- id: DEPYLER-0496
+  github_issue: null
+  item_type: bug
+  title: Binary operations on Result-returning expressions missing ? operator
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-23T21:30:00+00:00
+  updated: 2025-11-25T10:04:13.517391531+00:00
+  spec: docs/bugs/DEPYLER-0496-result-binop-error-propagation.md
+  acceptance_criteria:
+  - fibonacci_memoized(n-1) + fibonacci_memoized(n-2) uses ? operator
+  - 'Generated code: fibonacci_memoized(n-1)? + fibonacci_memoized(n-2)?'
+  - fibonacci_memoized compiles without E0369 error
+  - No regressions in error handling tests
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Fix binop error propagation (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - P0-critical
+  - error-handling
+  - result-type
+  - binop
+  notes: 'STOP THE LINE: Cannot add Result<T> + Result<T> without ? operator'
+- id: DEPYLER-0497
+  github_issue: null
+  item_type: bug
+  title: Option/Result types in format! macro need Debug formatting or unwrap
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2025-11-23T21:30:00+00:00
+  updated: 2025-11-24T21:39:22.975162625+00:00
+  spec: docs/bugs/DEPYLER-0497-format-macro-display-trait.md
+  acceptance_criteria:
+  - Result/Option/Vec in format! use {:?} or .unwrap()
+  - fibonacci.rs compiles without E0277 Display errors
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Fix format macro codegen (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - P1-high
+  - format-macro
+  - display-trait
+  notes: 3 Display trait errors in fibonacci.rs
+- id: DEPYLER-0498
+  github_issue: null
+  item_type: bug
+  title: Option type mismatches - borrowing and comparison issues
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2025-11-23T21:30:00+00:00
+  updated: 2025-11-24T10:50:07.660905682+00:00
+  spec: docs/bugs/DEPYLER-0498-option-type-mismatches.md
+  acceptance_criteria:
+  - '&Option<T> vs Option<T> correctly handled (clone/deref)'
+  - T compared with Option<T> uses .unwrap_or() or pattern match
+  - fibonacci.rs compiles without E0308 type mismatch errors
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Fix Option handling (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 3h
+  labels:
+  - P1-high
+  - option-type
+  - type-inference
+  notes: 7 type mismatch errors in fibonacci.rs
+- id: DEPYLER-0495
+  github_issue: null
+  item_type: bug
+  title: Generator return type incorrect - Iterator[T] transpiles to Iterator<Item = Iterator<T>>
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-23T21:15:00+00:00
+  updated: 2025-11-24T14:25:00.152992830+00:00
+  spec: docs/bugs/DEPYLER-0495-generator-return-type.md
+  acceptance_criteria:
+  - Generator with Iterator[int] transpiles to impl Iterator<Item = i32>
+  - Generated type Item = i32 (not Iterator<i32>)
+  - fibonacci_generator compiles without E0107/E0191 errors
+  - No regression in existing 6 generator tests
+  - Test coverage for Iterator[T] with multiple element types
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Fix generator return type mapping (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Quality gates and regression testing (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 3h
+  labels:
+  - P0-critical
+  - generators
+  - type-mapping
+  - iterator
+  notes: 'STOP THE LINE: Iterator[int] incorrectly maps to Iterator<Item = Iterator<i32>> instead of Iterator<Item = i32>'
+- id: DEPYLER-0494
+  github_issue: null
+  item_type: bug
+  title: Generator variable scoping - variables not accessible across yield states
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-23T18:45:00+00:00
+  updated: 2025-11-23T21:02:02.434962801+00:00
+  spec: docs/bugs/DEPYLER-0494-generator-variable-scoping.md
+  acceptance_criteria:
+  - fibonacci_generator compiles without errors
+  - Generated state struct contains a, b, count fields
+  - Variables accessed via self.a, self.b, self.count
+  - No "cannot find value in scope" errors
+  - Test coverage ≥80% for generator transpilation
+  - All existing tests pass
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Implement generator variable analysis (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Quality gates and regression testing (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 6h
+  labels:
+  - P0-critical
+  - generators
+  - yield
+  - state-machine
+  notes: 'STOP THE LINE: Breaks ALL Python generators with yield (36 compilation errors in fibonacci.rs)'
+- id: DEPYLER-0492
+  github_issue: null
+  item_type: bug
+  title: Type inference for unannotated parameters - Hindley-Milner integration
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-23T16:44:09.512548668+00:00
+  updated: 2025-11-23T16:44:09.512548668+00:00
+  spec: docs/bugs/DEPYLER-0492-type-inference-unannotated-params.md
+  acceptance_criteria:
+  - Hindley-Milner solver integrated into transpilation pipeline
+  - Constraints collected from indexing, slicing, function calls
+  - example_subprocess compiles without errors
+  - 'Parameter types: cmd: Vec<String>, check: bool (not serde_json::Value)'
+  - Test coverage 5+ property tests for constraint collection
+  - No regression in existing 7 passing examples
+  - 'Performance: <50ms overhead for type inference'
+  phases:
+  - name: Phase 1 - Create failing test
+    status: completed
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Implement constraint collection
+    status: completed
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Integration testing on real examples
+    status: completed
+    estimated_effort: null
+    completion: 0
+  - name: Phase 4 - Re-transpile and verify
+    status: completed
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 4h
+  labels:
+  - type-inference
+  - hindley-milner
+  - highest-impact
+  notes: 'Completed: All 4 phases successful, 4/7 tests passing'
+- id: DEPYLER-0493
+  github_issue: null
+  item_type: bug
+  title: Constructor pattern recognition for tempfile and stdlib types
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-11-23T17:17:00+00:00
+  updated: 2025-11-23T17:52:09.899075443+00:00
+  spec: docs/bugs/DEPYLER-0493-constructor-patterns.md
+  acceptance_criteria:
+  - tempfile::NamedTempFile constructed correctly (::new() pattern) ✅
+  - Constructor patterns infrastructure in place for future types ✅
+  - ConstructorPattern enum with New/Function/Method variants ✅
+  - Module mapper updated with constructor metadata ✅
+  phases:
+  - name: Phase 1 - Analyze constructor errors
+    status: completed
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Implement constructor recognition
+    status: completed
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Test and validate
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - stdlib-mappings
+  - constructor-patterns
+  - high-impact
+  notes: 'Completed Phases 1-2: Root cause found (MethodCall path in ast_bridge), infrastructure implemented, tempfile working'
+- id: DEPYLER-0483
+  github_issue: null
+  item_type: bug
+  title: Incorrect &mut parameter type inference for immutable parameters
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-11-23T18:30:00+00:00
+  updated: 2025-11-23T21:03:31.361457130+00:00
+  spec: docs/bugs/DEPYLER-0483-mut-parameter-inference.md
+  acceptance_criteria:
+  - Parameters used immutably inferred as & (not &mut)
+  - set_nested_value compiles without E0596 error
+  - Function parameter mutability correctly analyzed
+  - No regression in existing 2 compiling examples
+  - Test coverage for mutability inference edge cases
+  phases:
+  - name: Phase 1 - Investigate root cause
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Fix mutability inference logic
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Test and validate
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 3h
+  labels:
+  - type-inference
+  - mutability
+  - P1-blocker
+  notes: Affects example_config, causes E0596 borrow checker error
+- id: DEPYLER-0269
+  github_issue: null
+  item_type: bug
+  title: isinstance() generates invalid Rust code
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-10-27T00:00:00+00:00
+  updated: 2025-11-23T21:03:54.137243208+00:00
+  spec: docs/bugs/DEPYLER-0269-isinstance-transpilation.md
+  acceptance_criteria:
+  - isinstance() calls removed from generated Rust code
+  - Type-annotated parameters return true (type system guarantees)
+  - Generated code compiles without isinstance errors
+  - No regression in existing compiling examples
+  - Test coverage for isinstance with int, str, list, dict types
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 2 - Implement isinstance removal (GREEN)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  - name: Phase 3 - Test and validate (REFACTOR)
+    status: planned
+    estimated_effort: null
+    completion: 0
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - P0-critical
+  - type-checking
+  - builtins
+  notes: 'STOP THE LINE: isinstance(x, int) generates undefined isinstance() and int'
+- id: DEPYLER-0499
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0499'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T10:13:24.711450624+00:00
+  updated: 2025-11-24T10:20:40.708107718+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0500
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0500'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T10:27:52.403010211+00:00
+  updated: 2025-11-24T11:46:00.116248914+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0501
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0501'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T11:49:33.015638509+00:00
+  updated: 2025-11-24T11:52:54.479822338+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0502
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0502'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T11:52:49.304653533+00:00
+  updated: 2025-11-24T15:07:57.230154466+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0503
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0503'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T12:14:35.910762399+00:00
+  updated: 2025-11-24T12:31:44.188984488+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0504
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0504'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T12:32:04.407626759+00:00
+  updated: 2025-11-24T15:05:45.420659479+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0505
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0505'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T13:13:53.999994866+00:00
+  updated: 2025-11-24T13:17:20.318312746+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0506
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0506'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T13:54:52.533704423+00:00
+  updated: 2025-11-24T13:59:27.263790223+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0507
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0507'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T14:04:05.432966825+00:00
+  updated: 2025-11-24T14:24:01.509985071+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0508
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0508'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T15:14:18.375006960+00:00
+  updated: 2025-11-24T15:39:58.207600499+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0509
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0509'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T15:41:04.252194118+00:00
+  updated: 2025-11-24T15:48:38.682201181+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0510
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0510'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T16:54:25.378558912+00:00
+  updated: 2025-11-24T20:55:43.285733073+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0511
+  github_issue: null
+  item_type: bug
+  title: Range Comprehension Parentheses Bug (Operator Precedence)
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-24T16:58:25.820352427+00:00
+  updated: 2025-11-24T17:30:00+00:00
+  spec: crates/depyler-core/tests/depyler_0511_range_parentheses.rs
+  acceptance_criteria:
+  - 'Range expressions in comprehensions generate correct Rust: (0..5).into_iter()'
+  - All 5 DEPYLER-0511 tests pass (list/dict/set/nested/range_with_start)
+  - Original 3 failing tests pass (test_25, test_30, test_35)
+  - Generated code compiles without operator precedence errors
+  phases:
+  - name: RED - Create failing tests
+    status: completed
+    estimated_effort: null
+    completion: 100
+  - name: GREEN - Fix 9 code paths
+    status: completed
+    estimated_effort: null
+    completion: 100
+  - name: REFACTOR - Quality gates
+    status: completed
+    estimated_effort: null
+    completion: 100
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - P0-critical
+  - comprehensions
+  - operator-precedence
+  - ranges
+  notes: 'STOP THE LINE: 0..5.into_iter() parsed as 0..(5.into_iter()) - fixed 9 code paths'
+- id: DEPYLER-0512
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0512'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T17:28:15.909996052+00:00
+  updated: 2025-11-24T17:35:19.043604449+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0513
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0513'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T17:36:09.874901712+00:00
+  updated: 2025-11-24T17:51:20.369607532+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-74
+  github_issue: 74
+  item_type: task
+  title: Seconds is incorrectly generated
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T17:52:20.527774558+00:00
+  updated: 2025-11-24T17:58:23.343773698+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-72
+  github_issue: 72
+  item_type: task
+  title: Min operation is incorrectly converted
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T18:03:51.956727857+00:00
+  updated: 2025-11-24T18:11:50.566518237+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-103
+  github_issue: 103
+  item_type: task
+  title: 'Codegen Bug: Missing `Args::parse()` call in argparse-generated CLI code'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T18:13:17.211159025+00:00
+  updated: 2025-11-25T08:31:47.253524019+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - bug
+  notes: null
+- id: GH-70
+  github_issue: 70
+  item_type: task
+  title: Nested function definitions not supported - Blocks itertools.groupby with key functions
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T19:54:00.092118063+00:00
+  updated: 2025-11-25T09:58:04.203719373+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - bug
+  - enhancement
+  notes: null
+- id: GH-69
+  github_issue: null
+  item_type: task
+  title: 'New task: GH-69'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T21:43:10.586517508+00:00
+  updated: 2025-11-24T21:44:49.935057618+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0514
+  github_issue: null
+  item_type: bug
+  title: Optimizer removes assignments before try/with blocks
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-11-24T21:52:36.549469880+00:00
+  updated: 2025-11-24T23:00:00.000000000+00:00
+  spec: null
+  acceptance_criteria:
+  - Variables assigned before try blocks preserved in generated code
+  - Dead code elimination recurses into try/except/else/finally blocks
+  - Dead code elimination recurses into with statement bodies
+  - All 545 unit tests pass
+  - Integration test validates ternary assignment before try block
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: completed
+    estimated_effort: null
+    completion: 100
+  - name: Phase 2 - Fix optimizer (GREEN)
+    status: completed
+    estimated_effort: null
+    completion: 100
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: completed
+    estimated_effort: null
+    completion: 100
+  subtasks: []
+  estimated_effort: 3h
+  labels:
+  - P0-critical
+  - optimizer
+  - dead-code-elimination
+  - try-except
+  notes: 'ROOT CAUSE: Optimizer.collect_truly_used_vars_stmt did not recurse into Try/With statements. Added handlers for HirStmt::Try and HirStmt::With to collect used variables from all nested blocks.'
+- id: CLEANUP-2025-11-24
+  github_issue: null
+  item_type: task
+  title: 'New task: CLEANUP-2025-11-24'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T22:44:52.292389504+00:00
+  updated: 2025-11-24T22:44:52.292389504+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-REFACTOR-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-REFACTOR-001'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-24T22:50:44.446137517+00:00
+  updated: 2025-11-25T05:53:17.120345722+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0515
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0515'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T03:23:49.671383519+00:00
+  updated: 2025-11-25T03:23:49.671383519+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-001'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:05:43.321045518+00:00
+  updated: 2025-11-25T13:07:51.198048041+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-002
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-002'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:07:57.547807421+00:00
+  updated: 2025-11-25T13:09:41.948408388+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-003
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-003'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:11:36.726078270+00:00
+  updated: 2025-11-25T13:19:59.283619135+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-004
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-004'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:12:34.985010218+00:00
+  updated: 2025-11-25T13:13:35.431225041+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-005
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-005'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:13:35.534228769+00:00
+  updated: 2025-11-25T13:14:30.237569809+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-006
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-006'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:14:30.249360463+00:00
+  updated: 2025-11-25T13:14:30.258291201+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-007
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-007'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:14:30.270145210+00:00
+  updated: 2025-11-25T13:14:30.278918140+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CODEGEN-008
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CODEGEN-008'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-25T13:14:30.290040533+00:00
+  updated: 2025-11-25T13:14:30.299831512+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0529
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0529'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T07:19:23.454351914+00:00
+  updated: 2025-11-26T07:19:23.454351914+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0562
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0562'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T17:53:16.286129533+00:00
+  updated: 2025-11-26T17:53:16.286129533+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-105
+  github_issue: 105
+  item_type: task
+  title: 'feat: depyler-oracle - ML-powered compile error auto-fixer using aprender'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T22:11:39.364507537+00:00
+  updated: 2025-11-26T22:17:53.674590452+00:00
+  spec: null
+  acceptance_criteria:
+  - Hook into depyler verify pipeline
+  - Log (error_msg, AST_location, fix_diff) tuples
+  - Export to verificar-compatible parquet format
+  - Error classifier using aprender Decision Tree
+  - Fix pattern predictor using N-gram model
+  - Template-based fix application
+  - Integration tests with known error patterns
+  - '`--auto-fix` and `--suggest-fixes` CLI flags'
+  - Confidence threshold configuration
+  - Ship pre-trained .apr model in depyler binary
+  - Incremental model updates from user fixes
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-106
+  github_issue: 106
+  item_type: task
+  title: 'feat: Wire aprender RandomForestClassifier to oracle'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T22:11:40.555608012+00:00
+  updated: 2025-11-26T22:17:55.186662281+00:00
+  spec: null
+  acceptance_criteria:
+  - '`aprender::tree::RandomForestClassifier` used for error classification'
+  - Model trained on verificar synthetic corpus
+  - AUC-ROC > 0.80 on held-out test set
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0574
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0574'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T22:18:35.606131965+00:00
+  updated: 2025-11-26T22:18:35.606131965+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-107
+  github_issue: 107
+  item_type: task
+  title: 'CODEGEN: Module-level dict returns HashMap instead of serde_json::Value'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-26T23:57:27.782709586+00:00
+  updated: 2025-11-27T00:12:37.153240031+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-108
+  github_issue: 108
+  item_type: task
+  title: 'CODEGEN: Option<String> moved then borrowed - needs clone or reference'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T00:12:37.633674694+00:00
+  updated: 2025-11-27T09:56:03.851326977+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-109
+  github_issue: 109
+  item_type: task
+  title: 'CODEGEN: log_analyzer example has 28 errors - multiple codegen issues'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-29T11:26:47.496293815+00:00
+  updated: 2025-11-29T11:26:47.496293815+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'Metaheuristic Oracle: Self-Supervised Corpus Generation'
+  github_issue: null
+  item_type: task
+  title: 'New task: Metaheuristic Oracle: Self-Supervised Corpus Generation'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T09:40:57.194014341+00:00
+  updated: 2025-11-27T09:53:56.674013178+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'Metaheuristic Oracle Phase 2: Optimizer Execution and Autofixer Integration'
+  github_issue: null
+  item_type: task
+  title: 'New task: Metaheuristic Oracle Phase 2: Optimizer Execution and Autofixer Integration'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T09:58:29.426785470+00:00
+  updated: 2025-11-27T09:58:29.426785470+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: reprorusted-python-cli compiles ALL using oracle
+  github_issue: null
+  item_type: task
+  title: 'New task: reprorusted-python-cli compiles ALL using oracle'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T13:59:28.242745022+00:00
+  updated: 2025-11-27T14:05:05.753702337+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0580
+  github_issue: null
+  item_type: feature
+  title: MoE Oracle for Error Classification
+  status: completed
+  priority: medium
+  assigned_to: Claude
+  created: 2025-11-27T15:40:06.959385125+00:00
+  updated: 2025-11-27T16:30:00+00:00
+  spec: tdd-book/docs/oracle.md
+  acceptance_criteria:
+  - Implement 4 specialized experts (TypeSystem, ScopeResolution, MethodField, SyntaxBorrowing)
+  - Route errors by error code (E0308, E0425, E0599, E0369, etc.)
+  - Provide domain-specific fix suggestions
+  - Works without training (default patterns)
+  - Integrate with depyler training corpus
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: completed
+    estimated_effort: 30m
+    completion: 100
+  - name: Phase 2 - Implement MoE Oracle (GREEN)
+    status: completed
+    estimated_effort: 1h
+    completion: 100
+  - name: Phase 3 - Integration tests (REFACTOR)
+    status: completed
+    estimated_effort: 30m
+    completion: 100
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - oracle
+  - ml
+  - moe
+  - error-classification
+  notes: 'Implemented Mixture of Experts model with 4 domain experts. 27 tests passing. Exports: classify_with_moe(), train_moe_oracle(), MoeOracle, ExpertDomain'
+- id: DEPYLER-0590
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0590'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T20:11:08.744961197+00:00
+  updated: 2025-11-27T20:11:08.744961197+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0595
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0595'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-27T21:51:59.074849969+00:00
+  updated: 2025-11-27T21:51:59.074849969+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0599: Complete entrenar CITL spec integration'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0599: Complete entrenar CITL spec integration'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-28T12:20:19.069893876+00:00
+  updated: 2025-11-29T09:05:47.499095001+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-158
+  github_issue: 158
+  item_type: task
+  title: 'feat: `depyler converge` - Automated finish line command'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-28T16:17:29.860100827+00:00
+  updated: 2025-11-29T09:11:19.066485325+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: DEPYLER-0600
+  github_issue: null
+  item_type: enhancement
+  title: reprorusted-python-cli restructured as CITL-only training corpus
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-11-28T22:30:00+00:00
+  updated: 2025-11-30T06:47:53.358966486+00:00
+  spec: null
+  acceptance_criteria:
+  - Removed root Cargo.toml and Rust I/O equivalence tests
+  - Removed 1054 hand-written .rs files from examples
+  - Removed 573 Cargo.toml/Cargo.lock files from examples
+  - Kept 607 Python source files and 296 test files
+  - All 6745 Python tests passing
+  - New Makefile with citl-train, citl-improve, citl-export commands
+  - README updated to reflect CITL-only purpose
+  phases:
+  - name: Phase 1 - Remove Rust infrastructure
+    status: completed
+    estimated_effort: 15m
+    completion: 100
+  - name: Phase 2 - Update Makefile for CITL
+    status: completed
+    estimated_effort: 10m
+    completion: 100
+  - name: Phase 3 - Update README
+    status: completed
+    estimated_effort: 10m
+    completion: 100
+  subtasks: []
+  estimated_effort: 35m
+  labels:
+  - citl
+  - training-corpus
+  - reprorusted
+  notes: |
+    reprorusted-python-cli is now a pure Python training corpus for CITL.
+    No pre-written Rust code - depyler generates all Rust during transpilation.
+    Integration commands: make citl-train, make citl-improve, make citl-export.
+    See: https://github.com/paiml/reprorusted-python-cli
+- id: DEPYLER-0628
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0628'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-29T08:26:12.650555747+00:00
+  updated: 2025-11-29T08:26:12.650555747+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-172
+  github_issue: 172
+  item_type: task
+  title: 'feat: Oracle Query Loop (ROI Multiplier)'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-29T11:21:57.885546958+00:00
+  updated: 2025-11-29T11:26:00.381915826+00:00
+  spec: null
+  acceptance_criteria:
+  - Add \`--oracle\` flag to transpile command
+  - 'Add \`--oracle-threshold\` flag (default: 0.7)'
+  - Add \`--auto-fix\` flag
+  - Add \`--patterns\` flag for custom .apr path
+  - 'Add \`--max-retries\` flag (default: 3)'
+  - Add \`--llm-fallback\` flag
+  - 'Add entrenar dependency: \`entrenar = { version = "0.2", features = ["citl"], optional = true }\`'
+  - Add \`oracle\` feature to Cargo.toml
+  - Unit tests for CLI parsing
+  - Create \`src/oracle/mod.rs\`
+  - Implement \`RustErrorCode\` enum
+  - Implement \`Oracle::load(path)\`
+  - Implement \`Oracle::suggest(error_code, context)\`
+  - Implement \`OracleConfig\` struct
+  - Implement \`OracleStats\` tracking
+  - Integrate into transpile pipeline
+  - Display suggestions to user with confidence
+  - Unit tests for Oracle struct
+  - Create \`src/oracle/auto_fix.rs\`
+  - Implement \`apply_unified_diff(code, diff)\`
+  - Implement \`verify_compiles(code)\`
+  - Implement retry loop (max N attempts)
+  - Track which fixes compiled successfully
+  - Update pattern success_count on verified fix
+  - Circular fix detection
+  - Unit tests for diff application
+  - Integration tests for auto-fix
+  - Create \`src/oracle/metrics.rs\`
+  - 'Counter: \`depyler_oracle_queries_total\`'
+  - 'Counter: \`depyler_oracle_hits\`'
+  - 'Counter: \`depyler_oracle_misses\`'
+  - 'Counter: \`depyler_oracle_fixes_verified\`'
+  - 'Counter: \`depyler_oracle_llm_fallbacks\`'
+  - 'Gauge: \`depyler_oracle_hit_rate\`'
+  - 'Histogram: query latencies'
+  - Cost savings calculation
+  - \`depyler oracle stats\` command
+  - Prometheus export endpoint
+  - Unit tests for metrics
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: Improve test coverage
+  github_issue: null
+  item_type: task
+  title: 'New task: Improve test coverage'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-29T15:44:56.204839671+00:00
+  updated: 2025-11-29T15:44:56.204839671+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0601
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0601'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T06:49:46.437167929+00:00
+  updated: 2025-11-30T06:49:46.437167929+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-187
+  github_issue: 187
+  item_type: task
+  title: 'feat(oracle): Implement Hybrid Retrieval with BM25 + TF-IDF RRF Fusion'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T13:37:23.856625215+00:00
+  updated: 2025-11-30T13:37:23.856625215+00:00
+  spec: null
+  acceptance_criteria:
+  - BM25 scoring implemented
+  - RRF fusion combines BM25 + TF-IDF results
+  - Property tests verify retrieval quality
+  - Integration with oracle query loop
+  - Documentation updated
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: GH-189
+  github_issue: 189
+  item_type: task
+  title: 'feat(oracle): Add TranspileHanseiAnalyzer for post-run reflection analysis'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T13:48:57.889213129+00:00
+  updated: 2025-11-30T13:54:41.536116047+00:00
+  spec: null
+  acceptance_criteria:
+  - '`TranspileHanseiAnalyzer` struct with analyze method'
+  - Issue severity levels (Critical/Error/Warning/Info)
+  - Trend detection for error categories
+  - Recommendation generation
+  - Property tests for analysis consistency
+  - Integration with CorpusCITL
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: GH-188
+  github_issue: 188
+  item_type: task
+  title: 'Tarantula Fault Localization: Priority Features from Corpus Analysis'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T15:09:06.669208870+00:00
+  updated: 2025-11-30T15:09:06.669208870+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: ORACLE-SYNTHETIC
+  github_issue: null
+  item_type: task
+  title: 'New task: ORACLE-SYNTHETIC'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T15:27:00.516537227+00:00
+  updated: 2025-11-30T15:27:00.516537227+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: ORACLE-WEAKSUP
+  github_issue: null
+  item_type: task
+  title: 'New task: ORACLE-WEAKSUP'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-11-30T15:27:09.942825527+00:00
+  updated: 2025-11-30T15:27:09.942825527+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0629
+  github_issue: null
+  item_type: bug
+  title: Test files (test_*.py) should generate [lib] Cargo.toml instead of [[bin]]
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T06:30:00+00:00
+  updated: 2025-12-01T07:00:00+00:00
+  spec: null
+  acceptance_criteria:
+  - Test files (test_*) generate [lib] section in Cargo.toml
+  - Non-test files generate [[bin]] section as before
+  - Added generate_cargo_toml_auto() function for centralized logic
+  - rsplit method routed to convert_string_method (was falling through)
+  phases:
+  - name: Phase 1 - Identify issue
+    status: completed
+    estimated_effort: 15m
+    completion: 100
+  - name: Phase 2 - Add auto-select function
+    status: completed
+    estimated_effort: 30m
+    completion: 100
+  - name: Phase 3 - Add rsplit to dispatch
+    status: completed
+    estimated_effort: 10m
+    completion: 100
+  subtasks: []
+  estimated_effort: 1h
+  labels:
+  - cargo-toml
+  - test-files
+  - codegen
+  notes: CI enforces test files -> [lib]. Fixed in cargo_toml_gen.rs, lib.rs, compilation_trainer.rs
+- id: DEPYLER-0630
+  github_issue: null
+  item_type: bug
+  title: self/Self parameters cannot be raw identifiers - must rename
+  status: completed
+  priority: medium
+  assigned_to: Claude
+  created: 2025-12-01T06:45:00+00:00
+  updated: 2025-12-01T07:00:00+00:00
+  spec: null
+  acceptance_criteria:
+  - Parameters named 'self' renamed to 'self_' in generated code
+  - Parameters named 'Self' renamed to 'Self_' in generated code
+  - Other Rust keywords still use raw identifiers (r#keyword)
+  - test_unsupported_python_features passes
+  phases:
+  - name: Phase 1 - Identify raw identifier panic
+    status: completed
+    estimated_effort: 10m
+    completion: 100
+  - name: Phase 2 - Add self/Self special handling
+    status: completed
+    estimated_effort: 15m
+    completion: 100
+  subtasks: []
+  estimated_effort: 30m
+  labels:
+  - codegen
+  - parameter-names
+  - raw-identifiers
+  notes: Rust does not allow r#self or r#Self - they are special identifiers
+- id: DEPYLER-0631
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #1: Tarantula-Guided Codegen Hotfixes'
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T07:44:04.982915307+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#102-strategy-1-tarantula-guided-codegen-hotfixes-p0
+  acceptance_criteria:
+  - Decision tracing added to HIR lowering
+  - Tarantula fault localization identifies top 5 suspicious decisions
+  - Top 5 codegen rules fixed based on analysis
+  - Single-shot compile rate improves by +12%
+  phases:
+  - name: Phase 1 - Add decision tracing (RED)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  - name: Phase 2 - Implement Tarantula analysis (GREEN)
+    status: planned
+    estimated_effort: 1d
+    completion: 0
+  - name: Phase 3 - Fix top suspicious decisions (REFACTOR)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  subtasks: []
+  estimated_effort: 5d
+  labels:
+  - P0-critical
+  - acceleration
+  - tarantula
+  - fault-localization
+  notes: 'Source: entrenar::citl::DecisionCITL. Impact: +10-15% single-shot rate'
+- id: DEPYLER-0632
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #2: CITL Error-Pattern Library from Decy Oracle'
+  status: completed
+  priority: critical
+  assigned_to: null
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T07:50:34.506378713+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#103-strategy-2-citl-error-pattern-library-from-decy-oracle-p0
+  acceptance_criteria:
+  - HNSW index for error embeddings implemented
+  - Bootstrap from 50 Golden Traces
+  - Bootstrap from 473 corpus successes
+  - Oracle query integrated into transpile pipeline
+  - Jidoka feedback loop captures LLM fixes
+  phases:
+  - name: Phase 1 - Port decy-oracle pattern storage (RED)
+    status: planned
+    estimated_effort: 3d
+    completion: 0
+  - name: Phase 2 - Implement HNSW index (GREEN)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  - name: Phase 3 - Integrate into pipeline (REFACTOR)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  subtasks: []
+  estimated_effort: 7d
+  labels:
+  - P0-critical
+  - acceleration
+  - oracle
+  - pattern-library
+  notes: 'Source: decy-oracle. Impact: +15-20% single-shot rate'
+- id: DEPYLER-0633
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #3: Curriculum Learning for Error Categories'
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T07:53:53.301744880+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#104-strategy-3-curriculum-learning-for-error-categories-p1
+  acceptance_criteria:
+  - Error difficulty classification (EASY/MEDIUM/HARD/EXPERT)
+  - Curriculum scheduler processes easy errors first
+  - Rule-based fixes for EASY errors
+  - Oracle lookup for MEDIUM errors
+  - 2.3x faster convergence per StepCoder paper
+  phases:
+  - name: Phase 1 - Difficulty classification (RED)
+    status: planned
+    estimated_effort: 1d
+    completion: 0
+  - name: Phase 2 - Curriculum scheduler (GREEN)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  - name: Phase 3 - Integrate with fix pipeline (REFACTOR)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  subtasks: []
+  estimated_effort: 5d
+  labels:
+  - P1-high
+  - acceleration
+  - curriculum-learning
+  - stepcoder
+  notes: 'Source: aprender::citl. Impact: +8-12% single-shot rate'
+- id: DEPYLER-0634
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #4: Knowledge Distillation from LLM to Local Oracle'
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T08:14:21.658612237+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#105-strategy-4-knowledge-distillation-from-llm-to-local-oracle-p1
+  acceptance_criteria:
+  - LLM fix collection from production logs
+  - Temperature-scaled KD training
+  - Local decision model export to Oracle
+  - Pattern retirement to HIR lowering
+  - LLM calls reduced from 200+ to <20 per 1000 files
+  phases:
+  - name: Phase 1 - LLM fix collection (RED)
+    status: planned
+    estimated_effort: 2d
+    completion: 0
+  - name: Phase 2 - Distillation trainer (GREEN)
+    status: planned
+    estimated_effort: 5d
+    completion: 0
+  - name: Phase 3 - Pattern retirement (REFACTOR)
+    status: planned
+    estimated_effort: 3d
+    completion: 0
+  subtasks: []
+  estimated_effort: 10d
+  labels:
+  - P1-high
+  - acceleration
+  - distillation
+  - jidoka
+  notes: 'Source: entrenar::distill + decy-oracle. Impact: +10-15% long-term'
+- id: DEPYLER-0635
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #5: GNN Error Encoder for Structural Pattern Matching'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T08:14:21.728850597+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#106-strategy-5-gnn-error-encoder-for-structural-pattern-matching-p2
+  acceptance_criteria:
+  - Program-feedback graph construction
+  - GNN encoder with message passing
+  - Error embedding generation (256-dim)
+  - HNSW search for similar patterns
+  - Structural similarity detection across error types
+  phases:
+  - name: Phase 1 - Graph construction (RED)
+    status: planned
+    estimated_effort: 5d
+    completion: 0
+  - name: Phase 2 - GNN encoder training (GREEN)
+    status: planned
+    estimated_effort: 7d
+    completion: 0
+  - name: Phase 3 - Integration with Oracle (REFACTOR)
+    status: planned
+    estimated_effort: 3d
+    completion: 0
+  subtasks: []
+  estimated_effort: 15d
+  labels:
+  - P2-medium
+  - acceleration
+  - gnn
+  - research
+  notes: 'Source: aprender::citl::GNNErrorEncoder. Impact: +5-10% (research track)'
+- id: DEPYLER-0636
+  github_issue: null
+  item_type: feature
+  title: 'Strategy #6: OIP CITL Export + ErrorCodeClass Integration'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T00:00:00+00:00
+  updated: 2025-12-01T08:27:31.035653132+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#107-strategy-6-oip-citl-bidirectional-integration-p1
+  acceptance_criteria:
+  - Export Depyler CITL corpus to OIP DepylerExport format (NEW - reverse direction)
+  - Use ErrorCodeClass (Type/Borrow/Name/Trait/Other) for GNN feature extraction (NEW)
+  - Parquet batch loading via alimentar DataLoader (NEW)
+  phases:
+  - name: Phase 1 - DepylerExport format implementation
+    status: planned
+    estimated_effort: 1d
+    completion: 0
+  - name: Phase 2 - ErrorCodeClass GNN integration
+    status: planned
+    estimated_effort: 1d
+    completion: 0
+  - name: Phase 3 - alimentar Parquet support
+    status: planned
+    estimated_effort: 1d
+    completion: 0
+  subtasks: []
+  estimated_effort: 3d
+  labels:
+  - P2-medium
+  - acceleration
+  - oip-integration
+  - citl
+  notes: 'Delta from existing github_corpus.rs: Export pipeline (vs import-only), ErrorCodeClass for GNN, alimentar Parquet. OIP→Depyler import already exists.'
+- id: DEPYLER-0637
+  github_issue: null
+  item_type: feature
+  title: 'Strategy Integration Pipeline: Wire 6 Strategies into Transpiler'
+  status: inprogress
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T08:40:32.544990419+00:00
+  updated: 2025-12-01T08:40:32.544990419+00:00
+  spec: docs/specifications/single-shot-80-percentage-review.md#109-integration-architecture
+  acceptance_criteria:
+  - Create AccelerationPipeline struct combining all 6 strategies
+  - Implement analyze_and_suggest() method using Tarantula + ErrorPatterns
+  - Implement prioritize_fixes() using CurriculumScheduler
+  - Wire to OracleQueryLoop for auto-fix integration
+  - Add integration tests with sample errors
+  phases:
+  - name: Phase 1 - AccelerationPipeline struct
+    status: planned
+    estimated_effort: 2h
+    completion: 0
+  - name: Phase 2 - Wire to OracleQueryLoop
+    status: planned
+    estimated_effort: 2h
+    completion: 0
+  - name: Phase 3 - Integration tests
+    status: planned
+    estimated_effort: 1h
+    completion: 0
+  subtasks: []
+  estimated_effort: 5h
+  labels:
+  - P0-critical
+  - acceleration
+  - integration
+  - pipeline
+  notes: Wires DEPYLER-0631 through 0636 into unified pipeline for transpiler use
+- id: DEPYLER-0638
+  github_issue: null
+  item_type: feature
+  title: Add sys.stdin.readlines() support (Action Item A2)
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T08:51:05.235401053+00:00
+  updated: 2025-12-01T08:55:00+00:00
+  spec: null
+  acceptance_criteria:
+  - sys.stdin.readlines() transpiles to std::io::stdin().lock().lines().collect()
+  - No panic on empty stdin (returns empty Vec)
+  - Test coverage for readlines in depyler_0432_stream_handling.rs
+  - Unblocks log_parser corpus example
+  phases: []
+  subtasks: []
+  estimated_effort: 30m
+  labels:
+  - P0-critical
+  - quick-win
+  - stdlib
+  - io
+  notes: 'Action Item A2 from single-shot-80-percentage-review.md: Quick win that unblocks log_parser corpus example'
+- id: DEPYLER-0639
+  github_issue: null
+  item_type: documentation
+  title: Walrus Operator Support Verification (Action Item A3) - Already Implemented
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T08:55:20.063813641+00:00
+  updated: 2025-12-01T09:00:00+00:00
+  spec: null
+  acceptance_criteria:
+  - 'Walrus operator (:=) transpiles correctly (verified: DEPYLER-0188)'
+  - 'if (n := len(text)) > 5: generates let n = ... before if block'
+  - All 7 walrus tests pass in walrus_operator_test.rs
+  - Remove stale
+  phases: []
+  subtasks: []
+  estimated_effort: 15m
+  labels:
+  - verification
+  - documentation
+  - quick-win
+  notes: 'Action Item A3 from single-shot-80-percentage-review.md: Already implemented in DEPYLER-0188. Removed stale ignore marker from test.'
+- id: DEPYLER-0640
+  github_issue: null
+  item_type: feature
+  title: Add --auto-fix --async mode (Action Item A1)
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T08:57:24.089992077+00:00
+  updated: 2025-12-01T09:10:00+00:00
+  spec: null
+  acceptance_criteria:
+  - New --async flag added (requires --auto-fix)
+  - Fast path outputs immediately, Oracle runs in background thread
+  - Oracle results written to <file>.autofix.rs when complete
+  - Clippy passes with no warnings
+  phases: []
+  subtasks: []
+  estimated_effort: 1h
+  labels:
+  - P0-critical
+  - cli
+  - performance
+  - async
+  notes: 'Action Item A1 from single-shot-80-percentage-review.md: Eliminates Waste of Waiting by making Oracle async'
+- id: DEPYLER-0641
+  github_issue: null
+  item_type: documentation
+  title: Generator Expression Support Verification (Action Item A6) - Already Implemented
+  status: completed
+  priority: high
+  assigned_to: Claude
+  created: 2025-12-01T09:03:58.530127179+00:00
+  updated: 2025-12-01T09:15:00+00:00
+  spec: null
+  acceptance_criteria:
+  - Generator expressions transpile to iterator chains (verified)
+  - All 20 tests pass in generator_expression_test.rs
+  - Single generators use .into_iter().map()
+  - Multiple generators use .flat_map()
+  phases: []
+  subtasks: []
+  estimated_effort: 15m
+  labels:
+  - verification
+  - documentation
+  - iterator
+  notes: 'Action Item A6 from single-shot-80-percentage-review.md: Already implemented with full test coverage'
+- id: DEPYLER-0643
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0643'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T09:26:46.430187469+00:00
+  updated: 2025-12-01T10:21:38.444516737+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-197
+  github_issue: 197
+  item_type: task
+  title: 'feat: Map Callable type to fn() pointer'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T10:38:25.006134718+00:00
+  updated: 2025-12-01T11:13:29.838675934+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: GH-195
+  github_issue: 195
+  item_type: task
+  title: 'fix: main() should return () not i32'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T17:02:08.485598978+00:00
+  updated: 2025-12-01T17:02:08.485598978+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - bug
+  notes: null
+- id: GH-169
+  github_issue: 169
+  item_type: task
+  title: 'Issue #169'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-01T11:36:47.634451144+00:00
+  updated: 2025-12-01T11:36:47.634451144+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-204
+  github_issue: 204
+  item_type: task
+  title: '[P0-CRITICAL] E0433 Systematic Import Resolution - Top Blocker (2744 examples)'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-03T07:19:30.405566504+00:00
+  updated: 2026-02-03T06:22:41.383261+00:00
+  spec: null
+  acceptance_criteria:
+  - E0433 blocked count reduced from 2744 to <500
+  - All stdlib imports auto-generated correctly
+  - Cargo.toml includes all required dependencies
+  - +15-20% improvement in single-shot compile rate
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - bug
+  - P0-critical
+  - imports
+  - tarantula-verified
+  notes: null
+- id: DEPYLER-0440
+  github_issue: null
+  item_type: bug
+  title: Option type mismatch - None literal not wrapped in Option
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-12-03T21:00:00+00:00
+  updated: 2025-12-03T21:49:42.097169219+00:00
+  spec: docs/qa/tech-debt-dec3.md
+  acceptance_criteria:
+  - None literal wrapped in Option::None in if-else branches
+  - Option<T> returned consistently from conditional expressions
+  - All 5 DEPYLER-0440 tests pass
+  - No regressions in Option type handling
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  - name: Phase 2 - Fix None wrapping (GREEN)
+    status: planned
+    estimated_effort: 2h
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  subtasks: []
+  estimated_effort: 8h
+  labels:
+  - P0-critical
+  - option-type
+  - codegen
+  - tech-debt-dec3
+  notes: '5 failing tests: cli_output_format_real_world, simple_none_if_else, property_none_placeholder_compiles, none_with_elif_chain, nested_if_with_none'
+- id: DEPYLER-0437
+  github_issue: null
+  item_type: bug
+  title: Try-except control flow generates incorrect match expressions
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-12-03T21:00:00+00:00
+  updated: 2025-12-03T21:49:47.879179607+00:00
+  spec: docs/qa/tech-debt-dec3.md
+  acceptance_criteria:
+  - try-except blocks generate correct match Result<T,E> expressions
+  - except handler in Err branch, try body in Ok branch
+  - Nested try blocks handled correctly
+  - All 5 DEPYLER-0437 tests pass
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  - name: Phase 2 - Fix try-except codegen (GREEN)
+    status: planned
+    estimated_effort: 3h
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  subtasks: []
+  estimated_effort: 12h
+  labels:
+  - P0-critical
+  - try-except
+  - control-flow
+  - codegen
+  - tech-debt-dec3
+  notes: '5 failing tests: compiles_without_warnings, except_handler_in_err_branch, nested_try_in_ok_branch, multiple_statements_in_try, try_except_generates_match'
+- id: DEPYLER-0303
+  github_issue: null
+  item_type: bug
+  title: Dict/HashMap mutations missing mut inference
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-12-03T21:00:00+00:00
+  updated: 2025-12-03T21:49:49.070731544+00:00
+  spec: docs/qa/tech-debt-dec3.md
+  acceptance_criteria:
+  - Dict operations (.insert, .clear, .remove) trigger mut inference
+  - let mut generated for dicts that are mutated
+  - Conditional dict mutations handled correctly
+  - All 4 DEPYLER-0303 tests pass
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  - name: Phase 2 - Fix mut inference for dicts (GREEN)
+    status: planned
+    estimated_effort: 2h
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  subtasks: []
+  estimated_effort: 8h
+  labels:
+  - P0-critical
+  - dict
+  - mutability
+  - codegen
+  - tech-debt-dec3
+  notes: '4 failing tests: dict_combined_mutations, dict_clear_adds_mut, dict_insert_adds_mut, dict_remove_in_conditional'
+- id: DEPYLER-0272
+  github_issue: null
+  item_type: bug
+  title: Unused loop variables not prefixed with underscore
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2025-12-03T21:00:00+00:00
+  updated: 2025-12-03T21:49:35.163705951+00:00
+  spec: docs/qa/tech-debt-dec3.md
+  acceptance_criteria:
+  - Unused loop variables prefixed with _ (e.g., _i, _item)
+  - Enumerate pattern unused index handled
+  - Nested loops with unused variables work
+  - All 4 DEPYLER-0272 tests pass
+  phases:
+  - name: Phase 1 - Create failing tests (RED)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  - name: Phase 2 - Fix unused var prefixing (GREEN)
+    status: planned
+    estimated_effort: 1h
+    completion: 0
+  - name: Phase 3 - Quality gates (REFACTOR)
+    status: planned
+    estimated_effort: 30m
+    completion: 0
+  subtasks: []
+  estimated_effort: 4h
+  labels:
+  - P0-critical
+  - unused-vars
+  - loops
+  - codegen
+  - tech-debt-dec3
+  notes: '4 failing tests: enumerate_pattern_unused_index, nested_loops_unused_compiles, range_loop_unused_variable_compiles, list_loop_unused_variable_compiles'
+- id: DEPYLER-HUNT-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-HUNT-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-05T10:23:02.523607321+00:00
+  updated: 2025-12-05T10:23:02.523607321+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CARGO-FIRST
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CARGO-FIRST'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-06T08:09:53.281188587+00:00
+  updated: 2025-12-06T08:44:54.135092334+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CORPUS-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CORPUS-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-06T13:35:59.370197160+00:00
+  updated: 2025-12-06T13:35:59.370197160+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CORPUS-REPORT
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CORPUS-REPORT'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-06T13:52:26.451362593+00:00
+  updated: 2025-12-06T13:52:26.451362593+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0723
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0723'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-06T16:41:12.211941764+00:00
+  updated: 2025-12-06T16:41:12.211941764+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-EXTDEPS-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-EXTDEPS-001'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-07T07:51:12.580850014+00:00
+  updated: 2025-12-07T08:08:20.184163965+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-EXTDEPS-002
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-EXTDEPS-002'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-07T08:09:12.166821504+00:00
+  updated: 2025-12-07T08:09:12.166821504+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-209
+  github_issue: 209
+  item_type: task
+  title: '[Enhancement] Implement Rich Signal Reporting with ML Clustering & Graph Analysis (DEPYLER-REPORT-V2)'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-07T13:38:14.679592947+00:00
+  updated: 2025-12-07T13:38:14.679592947+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: DEPYLER-BISECT-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-BISECT-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-07T18:37:39.722933711+00:00
+  updated: 2025-12-07T18:37:39.722933711+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-210
+  github_issue: 210
+  item_type: task
+  title: '[Enhancement] Upgrade Depyler Oracle with Aprender Code2Vec & GNN'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-07T20:16:13.819675130+00:00
+  updated: 2025-12-07T20:16:13.819675130+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: GH-212
+  github_issue: 212
+  item_type: task
+  title: '[Refactor] Replace Custom TrainingState with Entrenar Lineage (DEPYLER-REFACTOR-001)'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T15:29:37.276114564+00:00
+  updated: 2025-12-08T15:29:37.276114564+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: GH-213
+  github_issue: 213
+  item_type: task
+  title: Migrate to aprender online module and delete custom drift/lineage code
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T15:54:03.808961645+00:00
+  updated: 2025-12-08T16:15:22.716293747+00:00
+  spec: null
+  acceptance_criteria:
+  - 'Fix import: `aprender::online::drift` not `aprender::metrics::drift`'
+  - Replace manual `performance_history` with `ADWIN::with_delta(0.002)`
+  - Delete `check_drift()` method in lib.rs (lines 610-625)
+  - Use `DriftDetectorFactory::recommended()` for default config
+  - Evaluate if `oracle_lineage.rs` duplicates `entrenar::ModelLineage`
+  - Consolidate to single lineage implementation
+  - Delete redundant code in `oracle_lineage.rs`
+  - Replace `unified_training.rs` manual merging with `CorpusMerger`
+  - Use `CorpusBuffer` with `EvictionPolicy::Reservoir` for sampling
+  - 'Enable deduplication via `CorpusBufferConfig { deduplicate: true }`'
+  - Map 5 sources to `SampleSource` enum
+  - Complete entrenar integration in `training_monitor.rs`
+  - Add `HanseiAnalyzer` for post-training reflection
+  - Integrate `AndonSystem` alerts with drift detection
+  - Add `RetrainOrchestrator` for automatic drift-triggered retraining
+  - 'Configure:'
+  - Add real-time drift status visualization
+  - Show corpus composition breakdown (synthetic/production/verificar/oip)
+  - Display model lineage history with regression markers
+  - Add Andon-style alerts for drift warnings
+  - Curriculum stage progression (if implemented)
+  - Import path fixed to `aprender::online::drift`
+  - Zero manual drift detection code
+  - Single lineage implementation (not duplicated)
+  - CorpusMerger replaces manual corpus merging
+  - Full entrenar monitoring integration
+  - Visualization dashboard for drift/corpus/lineage
+  - ~550 lines of code deleted
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - enhancement
+  notes: null
+- id: 'UTOL-001: Implement Unified Training Oracle Loop'
+  github_issue: null
+  item_type: task
+  title: 'New task: UTOL-001: Implement Unified Training Oracle Loop'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T20:37:11.872244987+00:00
+  updated: 2025-12-08T20:37:11.872244987+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'UTOL-002: Implement run_utol main loop with real corpus compilation'
+  github_issue: null
+  item_type: task
+  title: 'New task: UTOL-002: Implement run_utol main loop with real corpus compilation'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T21:04:32.228015432+00:00
+  updated: 2025-12-08T21:04:32.228015432+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0824
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0824'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T21:43:58.349076683+00:00
+  updated: 2025-12-08T21:43:58.349076683+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0826
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0826'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T22:20:00.870106929+00:00
+  updated: 2025-12-08T22:20:00.870106929+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0827
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0827'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T22:47:36.896019633+00:00
+  updated: 2025-12-08T22:47:36.896019633+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0828
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0828'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-08T22:57:23.782108393+00:00
+  updated: 2025-12-08T22:57:23.782108393+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0829
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0829'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T07:41:33.198132765+00:00
+  updated: 2025-12-09T07:41:33.198132765+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0830
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0830'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T07:49:46.119998598+00:00
+  updated: 2025-12-09T07:49:46.119998598+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-207
+  github_issue: 207
+  item_type: task
+  title: '[P1-HIGH] E0599 Method Resolution Enhancement - ~1000 Blocked Examples'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T09:09:09.637091275+00:00
+  updated: 2026-02-03T09:16:43.817152+00:00
+  spec: null
+  acceptance_criteria:
+  - E0599 blocked count reduced from ~1000 to <300
+  - All common string methods mapped
+  - All common collection methods mapped
+  - +8-10% improvement in single-shot compile rate
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels:
+  - bug
+  - P1-high
+  - tarantula-verified
+  notes: null
+- id: DEPYLER-0833
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0833'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T13:02:19.738538368+00:00
+  updated: 2025-12-09T13:02:19.738538368+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CACHE-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CACHE-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T17:23:34.341238739+00:00
+  updated: 2025-12-09T17:23:34.341238739+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-CACHE-002
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CACHE-002'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T18:55:00.807132808+00:00
+  updated: 2025-12-09T18:59:50.408193244+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0834
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0834'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T21:14:13.042594374+00:00
+  updated: 2025-12-09T21:27:22.259336279+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0835
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0835'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T21:26:37.088177674+00:00
+  updated: 2025-12-09T21:51:17.720975803+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0836
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0836'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-09T22:18:06.959302706+00:00
+  updated: 2025-12-09T22:18:27.634173651+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-EXPLAIN-001
+  github_issue: 214
+  item_type: task
+  title: 'Explainable Single-Shot Transpilation: Decision Traces for Every Compile'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-10T12:55:49.708614526+00:00
+  updated: 2025-12-10T17:35:00.000000000+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: Added explain command with error categorization, decision tracing, and documentation
+- id: DEPYLER-CONVERGE-RICH
+  github_issue: null
+  item_type: task
+  title: Add --display option to converge command for rich TUI progress
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-10T16:09:10.069930333+00:00
+  updated: 2025-12-10T16:12:00.000000000+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: Added DisplayMode enum (rich, minimal, json, silent) to converge command for consistent progress feedback with UTOL
+- id: DEPYLER-CONVERGE-FULL
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-CONVERGE-FULL'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-10T16:54:11.584686494+00:00
+  updated: 2025-12-10T18:48:06.531930111+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-TUI-HANG: Converge TUI hangs instead of showing progress'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-TUI-HANG: Converge TUI hangs instead of showing progress'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-10T17:57:46.711976175+00:00
+  updated: 2025-12-10T17:57:46.711976175+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: docs/prompts/converge-corpus.md
+  github_issue: null
+  item_type: task
+  title: 'New task: docs/prompts/converge-corpus.md'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-10T22:21:54.023861684+00:00
+  updated: 2025-12-10T22:21:54.023861684+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0911
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0911'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T08:43:12.780066238+00:00
+  updated: 2025-12-11T08:43:12.780066238+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0914
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0914'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T09:15:22.422441858+00:00
+  updated: 2025-12-11T09:15:22.422441858+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0925-INFRASTRUCTURE-FIRST
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0925-INFRASTRUCTURE-FIRST'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T10:42:34.289909769+00:00
+  updated: 2025-12-11T10:50:50.737553246+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0926-VECTOR-ARITHMETIC
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0926-VECTOR-ARITHMETIC'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T10:52:31.096158218+00:00
+  updated: 2025-12-11T11:00:21.363322905+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0927-NESTED-COMPARISONS
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0927-NESTED-COMPARISONS'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T11:00:54.735337711+00:00
+  updated: 2025-12-11T11:00:54.735337711+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0928
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0928'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T11:15:27.544027238+00:00
+  updated: 2025-12-11T18:26:25.699234037+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0930
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0930'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T11:49:59.507582741+00:00
+  updated: 2025-12-11T17:48:06.498285876+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0931
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0931'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T12:05:01.045558031+00:00
+  updated: 2025-12-11T12:11:45.923996619+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0932
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0932'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T12:14:30.248288212+00:00
+  updated: 2025-12-12T13:11:15.637124130+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0935
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0935'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-11T14:14:15.974918967+00:00
+  updated: 2025-12-11T14:14:15.974918967+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-COVERAGE-95: Fast coverage like bashrs with 95% target'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-COVERAGE-95: Fast coverage like bashrs with 95% target'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:06:56.478796900+00:00
+  updated: 2026-01-06T17:05:45.964548+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0950: Implement Transparent Incremental Caching Layer for single-shot compilation scalability'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0950: Implement Transparent Incremental Caching Layer for single-shot compilation scalability'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:25:40.789801273+00:00
+  updated: 2025-12-12T17:14:43.934509473+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0951: Implement Depylint tool for proactive detection of unsupported Python features (eval, exec, metaclasses)'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0951: Implement Depylint tool for proactive detection of unsupported Python features (eval, exec, metaclasses)'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:25:46.260365406+00:00
+  updated: 2025-12-12T12:57:01.985481742+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0952: Implement Auto-Coercion Injection Pass for systemic E0308 type mismatch resolution'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0952: Implement Auto-Coercion Injection Pass for systemic E0308 type mismatch resolution'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:25:51.330453645+00:00
+  updated: 2025-12-12T12:36:14.867716047+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0953: Implement Flow-Sensitive Nullability Analysis for improved Option<T> inference'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0953: Implement Flow-Sensitive Nullability Analysis for improved Option<T> inference'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:25:56.684885448+00:00
+  updated: 2025-12-12T13:06:20.948405878+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0954: Integrate Test Impact Analysis (TIA) for 50-80% faster CI cycles'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0954: Integrate Test Impact Analysis (TIA) for 50-80% faster CI cycles'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:26:01.053212143+00:00
+  updated: 2025-12-12T12:56:00.556507630+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0955: Standardize Mutation Testing with cargo-mutants (target: 80% mutation score)'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0955: Standardize Mutation Testing with cargo-mutants (target: 80% mutation score)'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:26:05.666496952+00:00
+  updated: 2025-12-12T12:38:55.716310315+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0956: Integrate Renacer Golden Trace Validation into CI for regression detection'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0956: Integrate Renacer Golden Trace Validation into CI for regression detection'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:26:11.250137486+00:00
+  updated: 2025-12-12T13:03:20.842106683+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0957: Implement Risk-Based Testing (RBT) framework for release sprints'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0957: Implement Risk-Based Testing (RBT) framework for release sprints'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:26:16.099260543+00:00
+  updated: 2025-12-12T12:59:08.655977707+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: 'DEPYLER-0958: Expand WASM bindings for high-performance browser-based Python applications'
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0958: Expand WASM bindings for high-performance browser-based Python applications'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-12T12:26:21.787018057+00:00
+  updated: 2025-12-12T13:04:57.038826304+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0960
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0960'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-13T09:04:49.499354094+00:00
+  updated: 2025-12-13T10:43:55.103757106+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-0962
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-0962'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-13T12:06:01.088617545+00:00
+  updated: 2025-12-13T12:06:01.088617545+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-QUALITY-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-QUALITY-001'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-17T08:22:48.180600879+00:00
+  updated: 2025-12-17T08:41:07.217968839+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-QUALITY-002
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-QUALITY-002'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2025-12-17T08:47:20.360388286+00:00
+  updated: 2025-12-17T09:03:57.009217614+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-QUALITY-003
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-QUALITY-003'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2025-12-17T09:20:52.667759557+00:00
+  updated: 2026-01-02T17:38:06.402539826+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-QUALITY-004
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-QUALITY-004'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-03T09:56:20.446113694+00:00
+  updated: 2026-01-03T09:56:20.446113694+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-SPLIT-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-SPLIT-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-04T14:40:38.711509771+00:00
+  updated: 2026-01-04T14:40:38.711509771+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-SPLIT-002
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-SPLIT-002'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-04T14:56:27.244289903+00:00
+  updated: 2026-01-04T14:56:27.244289903+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-SINGLE-SHOT-80
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-SINGLE-SHOT-80'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-07T20:18:08.513377+00:00
+  updated: 2026-01-27T14:01:36.927337+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1026
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1026'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-08T17:15:32.640341+00:00
+  updated: 2026-01-08T17:15:32.640341+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1038
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1038'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-08T23:21:16.763345+00:00
+  updated: 2026-01-08T23:21:16.763345+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: docs/specifications/1.0-single-shot-compile.md
+  github_issue: null
+  item_type: task
+  title: 'New task: docs/specifications/1.0-single-shot-compile.md'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-09T15:30:06.945011+00:00
+  updated: 2026-01-09T15:30:06.945011+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1075
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1075'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T16:14:21.206198+00:00
+  updated: 2026-01-11T16:54:23.367021+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1076
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1076'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T16:54:56.460680+00:00
+  updated: 2026-01-11T17:06:48.060924+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1077
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1077'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T17:07:57.509549+00:00
+  updated: 2026-01-11T17:21:07.391520+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1078
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1078'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T17:25:14.513928+00:00
+  updated: 2026-01-11T17:25:14.513928+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1079
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1079'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T18:23:37.407992+00:00
+  updated: 2026-01-11T18:23:37.407992+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1080
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1080'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-11T21:12:35.119963+00:00
+  updated: 2026-01-11T21:12:35.119963+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1090
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1090'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-12T14:51:12.419314+00:00
+  updated: 2026-01-12T14:51:12.419314+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1091
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1091'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-12T15:30:48.903701+00:00
+  updated: 2026-01-12T15:30:48.903701+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1092
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1092'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-12T15:56:40.044356+00:00
+  updated: 2026-01-12T15:56:40.044356+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1101
+  github_issue: null
+  item_type: feature
+  title: 'Enhanced Oracle Loop Phase 1: E0308 Type Constraint Learning'
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2026-01-13T10:24:15.787490+00:00
+  updated: 2026-01-13T10:45:35.410619+00:00
+  spec: docs/specifications/1.0-single-shot-compile.md
+  acceptance_criteria:
+  - Parse E0308 'expected X, found Y' error messages systematically
+  - Extract type constraints from rustc error output
+  - Store learned type constraints in oracle lineage
+  - Integrate constraints into re-transpilation attempts
+  - Reduce E0308 errors by 10%+ on convergence corpus
+  phases:
+  - name: Phase 1 - E0308 Message Parser (RED)
+    status: inprogress
+    estimated_effort: 1h
+    completion: 0
+  - name: Phase 2 - Type Constraint Store (GREEN)
+    status: planned
+    estimated_effort: 1h
+    completion: 0
+  - name: Phase 3 - Pipeline Integration (REFACTOR)
+    status: planned
+    estimated_effort: 2h
+    completion: 0
+  subtasks: []
+  estimated_effort: 4h
+  labels:
+  - oracle
+  - E0308
+  - type-inference
+  - convergence
+  notes: Strategic recommendation from DEPYLER-1100. Building on existing 70% oracle infrastructure (OracleCategory, ErrorClassifier, OracleQueryLoop) to systematically learn type constraints from compiler feedback.
+- id: DEPYLER-1102
+  github_issue: null
+  item_type: feature
+  title: 'Close the Oracle Loop: Auto-Retranspile with Learned Constraints'
+  status: completed
+  priority: critical
+  assigned_to: Claude
+  created: 2026-01-13T10:59:52.732318+00:00
+  updated: 2026-01-13T11:39:20.891612+00:00
+  spec: docs/specifications/1.0-single-shot-compile.md
+  acceptance_criteria:
+  - Integrate TypeConstraintLearner into transpile pipeline
+  - When E0308 fails, automatically extract constraints
+  - Update type inference with learned constraints
+  - Trigger automatic re-transpilation pass
+  - Self-healing test case that requires 2 passes to compile
+  phases:
+  - name: Phase 1 - Pipeline Integration (RED)
+    status: inprogress
+    estimated_effort: 1h
+    completion: 0
+  - name: Phase 2 - Constraint Application (GREEN)
+    status: planned
+    estimated_effort: 1h
+    completion: 0
+  - name: Phase 3 - Self-Healing Tests (REFACTOR)
+    status: planned
+    estimated_effort: 1h
+    completion: 0
+  subtasks: []
+  estimated_effort: 3h
+  labels:
+  - oracle
+  - E0308
+  - auto-repair
+  - convergence
+  notes: 'Closes the Oracle Loop from DEPYLER-1101. Full cycle: Transpile (fail) -> Learn (extract) -> Re-Transpile (apply) -> Verify (pass).'
+- id: DEPYLER-1103
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1103'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-13T11:53:23.831479+00:00
+  updated: 2026-01-13T12:29:30.144951+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1104
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1104'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-13T12:32:35.814913+00:00
+  updated: 2026-01-13T14:09:01.854033+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1105
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1105'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-13T14:15:38.522135+00:00
+  updated: 2026-01-13T14:15:38.522135+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1106
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1106'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-13T16:03:16.852514+00:00
+  updated: 2026-01-13T16:03:16.852514+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1107
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1107'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-13T18:10:12.387038+00:00
+  updated: 2026-01-13T18:10:12.387038+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1115
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1115'
+  status: completed
+  priority: medium
+  assigned_to: null
+  created: 2026-01-14T10:09:36.965710+00:00
+  updated: 2026-01-14T11:20:21.662800+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1149
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1149'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-20T17:00:38.319099+00:00
+  updated: 2026-01-20T17:00:38.319099+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1150
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1150'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-20T17:40:01.352710+00:00
+  updated: 2026-01-20T17:40:01.352710+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: Refactor high-complexity codegen files under 500 lines for A+ TDG
+  github_issue: null
+  item_type: task
+  title: 'New task: Refactor high-complexity codegen files under 500 lines for A+ TDG'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-21T16:03:58.537836+00:00
+  updated: 2026-01-21T16:03:58.537836+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1321
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1321'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-24T23:15:38.462919+00:00
+  updated: 2026-01-24T23:15:38.462919+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1360
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1360'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-25T17:23:52.547111+00:00
+  updated: 2026-01-25T17:23:52.547111+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1327
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1327'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-25T17:26:40.722294+00:00
+  updated: 2026-01-25T17:26:40.722294+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1324
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1324'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-25T17:29:37.977089+00:00
+  updated: 2026-01-25T17:29:37.977089+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1361
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-1361'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-25T17:38:40.389802+00:00
+  updated: 2026-01-25T17:38:40.389802+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-DAY2-GREEN-50
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-DAY2-GREEN-50'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-01-25T21:31:38.293868+00:00
+  updated: 2026-01-25T21:31:38.293868+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-1400
+  github_issue: null
+  item_type: task
+  title: Elide TYPE_CHECKING blocks to prevent E0425 errors
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2026-01-31T06:27:59.831761262+00:00
+  updated: 2026-01-31T07:15:00.000000000+00:00
+  spec: |
+    Handle `if TYPE_CHECKING:` pattern common in typed Python codebases.
+    TYPE_CHECKING is always False at runtime, so these blocks should be elided.
+  acceptance_criteria:
+  - TYPE_CHECKING blocks are completely elided from transpiled output
+  - No E0425 errors for TYPE_CHECKING references
+  - Tests added for TYPE_CHECKING elision
+  phases: []
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - codegen
+  - type-system
+  notes: |
+    Results on reprorusted-std-only corpus:
+    - Convergence rate: 51.2% → 56.1% (+5%)
+    - E0425 errors: 24 files → 8 files (-16 files)
+- id: DEPYLER-99MODE-001
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-99MODE-001'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-02-02T11:00:35.232792+00:00
+  updated: 2026-02-03T22:08:31.109463+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: GH-207-PHASE2
+  github_issue: null
+  item_type: task
+  title: 'GH-207 Phase 2: Fix self.dict.items() iteration pattern'
+  status: completed
+  priority: medium
+  assigned_to: Claude
+  created: 2026-02-03T12:00:00+00:00
+  updated: 2026-02-03T12:30:00+00:00
+  spec: null
+  acceptance_criteria:
+  - self.dict.items() generates .iter() not .items()
+  - Class attribute dict iteration works correctly
+  phases: []
+  subtasks: []
+  estimated_effort: 2h
+  labels:
+  - bug-fix
+  - E0599
+  - dict-iteration
+  notes: 'Fixed in commit 10d780d2. Root cause: Class method bodies generated via direct_rules_convert.rs which bypassed stmt_gen.rs GH-207 fix. Added items/keys/values handling to both for-loop handlers in direct_rules_convert.rs.'
+- id: DEPYLER-99MODE-E0308
+  github_issue: null
+  item_type: task
+  title: E0308 Type Mismatch Analysis and Fixes for 99-mode
+  status: completed
+  priority: high
+  assigned_to: null
+  created: 2026-02-03T12:25:51.579329+00:00
+  updated: 2026-02-03T19:35:00+00:00
+  spec: docs/specifications/99-mode.spec.md
+  acceptance_criteria:
+  - 'P0: Fix is_none() method call on &mut Option<T> params - COMPLETED (4831647e)'
+  - 'P1: Add unwrap for method calls on &mut Option<T> params - COMPLETED'
+  - 'P2: Fix DepylerValue → concrete type coercions - COMPLETED (cross-type traits + .into() coercion)'
+  - 'P3: Fix argparse subcommand false positive matching - COMPLETED (a61cf03e)'
+  phases: []
+  subtasks: []
+  estimated_effort: 2d
+  labels:
+  - E0308
+  - type-inference
+  - 99-mode
+  notes: E0308 is the top error code (~40% of failures). All priorities (P0, P1, P2, P3) now COMPLETED. See 99-mode.spec.md section 9.7 for details.
+- id: DEPYLER-99MODE-S8
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-99MODE-S8'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-02-05T06:09:14.214425+00:00
+  updated: 2026-02-05T06:09:14.214425+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: DEPYLER-99MODE-S9
+  github_issue: null
+  item_type: task
+  title: 'New task: DEPYLER-99MODE-S9'
+  status: inprogress
+  priority: medium
+  assigned_to: null
+  created: 2026-02-05T13:50:28.406587+00:00
+  updated: 2026-02-05T13:50:28.406587+00:00
+  spec: null
+  acceptance_criteria: []
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null
+- id: PMAT-266
+  github_issue: 266
+  item_type: task
+  title: 'ci(nightly): restore nightly on the self-hosted fleet as rolling dated prereleases'
+  status: planned
+  priority: high
+  assigned_to: null
+  created: 2026-09-26T07:50:29Z
+  updated: 2026-09-26T08:12:14Z
+  spec: null
+  acceptance_criteria:
+  - 'See docs/audits/impl-PMAT-266-receipt.md (authoritative scope). Hosted runners banned (paiml/infra#231): x86_64 linux + check-activity + release on intel clean-room (native; intel has no docker label), aarch64 linux in rust:1.93.0-bullseye on gx10 docker, darwin on the mini; drop dead provable-contracts checkout + pv codegen; NEW prerelease tag nightly-<YYYYMMDD>-<sha7> per night, never delete a tag, never make_latest; SKIP line when no commits; Windows NotRun; folds #251/#252/#253.'
+  phases: []
+  subtasks: []
+  estimated_effort: null
+  labels: []
+  notes: null

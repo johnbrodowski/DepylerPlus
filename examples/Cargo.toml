@@ -1,0 +1,9 @@
+[package]
+name = "semantic_test_list_reverse"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "semantic_test_list_reverse"
+path = "semantic_test_list_reverse.rs"
+

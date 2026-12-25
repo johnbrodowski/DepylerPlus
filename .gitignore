@@ -1,0 +1,235 @@
+deep_context.md
+# Rust
+/target/
+**/target/
+/Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Build outputs
+debug/
+release/
+dist/
+
+# Generated code and artifacts
+*.so
+*.dylib
+*.dll
+*.a
+*.lib
+
+# Benchmark results
+criterion/
+bench_results/
+*.bench
+
+# Compiled benchmark binaries (DO NOT COMMIT)
+benchmarks/rust/*_bin
+benchmarks/rust/*_optimized
+**/lib*.rlib
+*.bak
+
+# Compilation test artifacts
+.compile_test_tmp/
+
+# Testing artifacts
+**/mutants.out*/
+coverage/
+tarpaulin-report.html
+*.profraw
+*.profdata
+lcov.info
+
+# PMAT quality gates and TDG baseline
+.pmat/baseline.json
+.pmat-metrics/
+
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+build/
+.pytest_cache/
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+
+# Jupyter notebooks checkpoints
+.ipynb_checkpoints/
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs and temp files
+*.log
+*.tmp
+*.temp
+.env
+.env.local
+
+# Debugging artifacts
+*.gdb
+*.lldb
+
+# Documentation builds
+book/
+target/doc/
+
+# Verification and analysis outputs
+*.metrics.json
+*.verification.json
+depyler_analysis_*
+transpiled_output/
+
+# MCP testing artifacts
+mcp_test_results/
+*.mcp.log
+
+# Context files
+deep_context.md
+
+# Node modules
+playground/node_modules/
+
+# Rust build artifacts
+*.rlib
+*.rmeta
+
+# Oracle ML models (reproducible from training data)
+*.apr
+examples/marco_polo_cli/target/
+models/
+.depyler-improve/
+proptest-regressions/
+training_corpus/
+# Rustc long type hash files (garbage)
+*.long-type-*.txt
+
+# Temporary session/analysis files
+OVERNIGHT_*.md
+OVERNIGHT_*.txt
+SESSION-*.md
+*.lint-report.txt
+*.purified
+*.backup
+
+# Python coverage
+.coverage
+
+# Orphan outputs
+None
+
+# PMAT
+.pmat/backup/
+.pmat/context.idx/
+.pmat/dead-code-cache.json
+.pmat-qa/
+
+# Nix
+result
+result-*
+.direnv/
+
+# Stray compiled executables in root (DO NOT COMMIT)
+# These are Rust/C binaries accidentally compiled to repo root
+/test_*
+/*_tool
+/*_example
+/*_demo
+/*_test
+/*_basic
+/*_simple
+/test
+/annotated_example
+/basic_*
+/binary_search*
+/calculate_*
+/classify_*
+/contracts_*
+/converge_*
+/dict_*
+/example_*
+/factorial*
+/fibonacci*
+/find_*
+/format_*
+/get_*
+/greet*
+/hello*
+/is_*
+/linear_*
+/list_*
+/marco_*
+/method_*
+/multi_*
+/nested_*
+/no_return*
+/optional_*
+/path_*
+/pipeline*
+/point_*
+/power_*
+/print_*
+/process_*
+/quicksort*
+/range_*
+/recursive_*
+/set_*
+/simple_*
+/split_*
+/stdlib_*
+/string_*
+/sum_*
+/swap_*
+/type_*
+/unified_*
+/v1_*
+
+# Temporary convergence/analysis files
+convergence_*.txt
+corpus_manifest.json
+oip_depyler_training_data.json
+performance_results.csv
+validation_report.md
+
+# Local cargo config (machine-specific)
+.cargo/config.toml
+
+# Large binaries and artifacts (DO NOT COMMIT)
+benchmarks/rust/*_bin
+benchmarks/rust/*.exe
+**/lib*.rlib
+*.bak
+
+# Compilation test artifacts
+.compile_test_tmp/
+
+# PMAT
+.pmat/workspace.idx/
+.pmat/deps-cache.json
+.pmat/context.db
+.pmat/context.db-wal
+.pmat/context.db-shm
+.pmat/context.db.tmp-wal
+.pmat/context.db.tmp-shm
+.pmat/coverage-cache.json
+.pmat-work.toml
+.pmat-work/

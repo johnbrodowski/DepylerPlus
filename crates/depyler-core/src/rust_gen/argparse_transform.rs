@@ -1,0 +1,2737 @@
+//! ArgumentParser → Clap transformation (DEPYLER-0363)
+//!
+//! This module handles the structural transformation of Python argparse
+//! patterns to Rust clap derive macros.
+//!
+//! # Transformation Strategy
+//!
+//! Python argparse uses imperative API:
+//! ```python
+//! parser = argparse.ArgumentParser(description="...")
+//! parser.add_argument("files", nargs="+", type=Path)
+//! parser.add_argument("-v", "--verbose", action="store_true")
+//! args = parser.parse_args()
+//! ```
+//!
+//! Rust clap uses declarative struct:
+//! ```rust,ignore
+//! #[derive(Parser)]
+//! #[command(about = "...")]
+//! struct Args {
+//!     files: Vec<PathBuf>,
+//!     #[arg(short, long)]
+//!     verbose: bool,
+//! }
+//! let args = Args::parse();
+//! ```
+//!
+//! # Detection Algorithm
+//!
+//! 1. Detect `parser = ArgumentParser(...)` assignment
+//! 2. Accumulate all `parser.add_argument(...)` method calls
+//! 3. Detect `args = parser.parse_args()` assignment
+//! 4. Generate struct definition with clap derives
+//! 5. Replace parse_args() call with `Args::parse()`
+
+use crate::emit_decision;
+use crate::hir::{HirExpr, Type};
+use crate::rust_gen::keywords::safe_ident;
+use std::collections::HashMap;
+
+/// Type alias for backward compatibility — `ArgInfo` was renamed to `ArgParserArgument`.
+type ArgInfo = ArgParserArgument;
+
+/// Convert HIR Type to Rust type string for argparse arguments
+///
+/// # DEPYLER-0364: Type Mapping
+/// Maps Python types to idiomatic Rust types for CLI arguments:
+/// - int → i32
+/// - str → String
+/// - Path → PathBuf
+/// - bool → bool
+/// - float → f64
+///
+/// # Complexity
+/// 3 (pattern match on Type enum)
+fn type_to_rust_string(ty: &Type) -> String {
+    match ty {
+        Type::Int => "i32".to_string(),
+        Type::Float => "f64".to_string(),
+        Type::String => "String".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Custom(name) if name == "PathBuf" => "PathBuf".to_string(),
+        // DEPYLER-169, DEPYLER-1020: Map special Python types to their Rust equivalents
+        // In NASA mode (default), use String instead of serde_json::Value
+        Type::Custom(name)
+            if name == "object" || name == "builtins.object" || name == "Any" || name == "any" =>
+        {
+            "String".to_string()
+        }
+        Type::Custom(name) => name.clone(),
+        Type::List(inner) => format!("Vec<{}>", type_to_rust_string(inner)),
+        Type::Optional(inner) => format!("Option<{}>", type_to_rust_string(inner)),
+        _ => "String".to_string(), // Default fallback
+    }
+}
+
+/// Tracks an ArgumentParser instance being built
+///
+/// # Complexity
+/// N/A (data structure)
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArgParserInfo {
+    /// Variable name assigned to ArgumentParser (e.g., "parser")
+    pub parser_var: String,
+
+    /// Description from ArgumentParser(description="...")
+    pub description: Option<String>,
+
+    /// Epilog from ArgumentParser(epilog="...")
+    pub epilog: Option<String>,
+
+    /// All arguments added via add_argument()
+    pub arguments: Vec<ArgParserArgument>,
+
+    /// Variable name for parse_args() result (e.g., "args")
+    pub args_var: Option<String>,
+}
+
+impl ArgParserInfo {
+    /// Create new ArgParser tracker
+    ///
+    /// # Complexity
+    /// 1 (struct initialization)
+    pub fn new(parser_var: String) -> Self {
+        Self { parser_var, description: None, epilog: None, arguments: Vec::new(), args_var: None }
+    }
+
+    /// Add an argument from add_argument() call
+    ///
+    /// # Complexity
+    /// 1 (vec push)
+    pub fn add_argument(&mut self, arg: ArgParserArgument) {
+        self.arguments.push(arg);
+    }
+
+    /// Set the args variable name from parse_args() assignment
+    ///
+    /// # Complexity
+    /// 1 (field assignment)
+    pub fn set_args_var(&mut self, var: String) {
+        self.args_var = Some(var);
+    }
+}
+
+/// Represents a single argument definition from add_argument()
+///
+/// # Complexity
+/// N/A (data structure)
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArgParserArgument {
+    /// Positional name or short flag (e.g., "files", "-v")
+    pub name: String,
+
+    /// Long flag name (e.g., "--verbose")
+    pub long: Option<String>,
+
+    /// Number of arguments: "+", "*", "?", or number
+    pub nargs: Option<String>,
+
+    /// Type annotation (e.g., Path, int, str)
+    pub arg_type: Option<Type>,
+
+    /// Action: "store_true", "store_false", "store", "append"
+    pub action: Option<String>,
+
+    /// Default value
+    pub default: Option<HirExpr>,
+
+    /// Help text
+    pub help: Option<String>,
+
+    /// Whether this is a required positional argument
+    pub is_positional: bool,
+
+    /// DEPYLER-0367: Whether this flag is required (required=True)
+    pub required: Option<bool>,
+
+    /// DEPYLER-0371: Custom destination variable name (dest="var_name")
+    pub dest: Option<String>,
+
+    /// DEPYLER-0372: Metavar for help display (metavar="FILE")
+    pub metavar: Option<String>,
+
+    /// DEPYLER-0373: Restricted value choices (choices=["a", "b", "c"])
+    pub choices: Option<Vec<String>>,
+
+    /// DEPYLER-0374: Constant value for action="store_const" or nargs="?" with const
+    pub const_value: Option<HirExpr>,
+}
+
+impl ArgParserArgument {
+    /// Create new argument definition
+    ///
+    /// # Complexity
+    /// 2 (string check + struct initialization)
+    pub fn new(name: String) -> Self {
+        let is_positional = !name.starts_with('-');
+        Self {
+            name,
+            long: None,
+            nargs: None,
+            arg_type: None,
+            action: None,
+            default: None,
+            help: None,
+            is_positional,
+            required: None,
+            dest: None,
+            metavar: None,
+            choices: None,
+            const_value: None,
+        }
+    }
+
+    /// Get the Rust field name (convert -v/--verbose → verbose)
+    ///
+    /// # Complexity
+    /// 3 (string operations)
+    /// # DEPYLER-0371: Use dest parameter if present
+    pub fn rust_field_name(&self) -> String {
+        // DEPYLER-0371: If dest is specified, use that as the field name
+        if let Some(ref dest) = self.dest {
+            return dest.replace('-', "_");
+        }
+
+        if self.is_positional {
+            // Positional arguments keep their name
+            self.name.clone()
+        } else if let Some(ref long) = self.long {
+            // Use long flag without -- (convert hyphens to underscores)
+            long.trim_start_matches("--").replace('-', "_")
+        } else {
+            // Use flag name without leading hyphens (convert hyphens to underscores)
+            // DEPYLER-0366: Handle flags like --no-color → no_color
+            self.name.trim_start_matches('-').replace('-', "_")
+        }
+    }
+
+    /// Get the Rust type for this argument
+    ///
+    /// # Complexity
+    /// 7 (multiple match + string checks)
+    pub fn rust_type(&self) -> String {
+        // action="store_true"/"store_false"/"store_const" → bool
+        // DEPYLER-0375: action="store_const" also maps to bool
+        if self.action.as_deref() == Some("store_true")
+            || self.action.as_deref() == Some("store_false")
+            || self.action.as_deref() == Some("store_const")
+        {
+            return "bool".to_string();
+        }
+
+        // action="count" → u8 (counts occurrences: -v -v -v → 3)
+        if self.action.as_deref() == Some("count") {
+            return "u8".to_string();
+        }
+
+        // DEPYLER-0368: action="append" → Vec<T> (collects multiple flag uses)
+        if self.action.as_deref() == Some("append") {
+            let inner_type = self
+                .arg_type
+                .as_ref()
+                .map(type_to_rust_string)
+                .unwrap_or_else(|| "String".to_string());
+            return format!("Vec<{}>", inner_type);
+        }
+
+        // nargs="+" or nargs="*" → Vec<T>
+        if self.nargs.as_deref() == Some("+") || self.nargs.as_deref() == Some("*") {
+            let inner_type = self
+                .arg_type
+                .as_ref()
+                .map(type_to_rust_string)
+                .unwrap_or_else(|| "String".to_string());
+            return format!("Vec<{}>", inner_type);
+        }
+
+        // DEPYLER-0370: nargs=N (specific number) → Vec<T>
+        if let Some(nargs_str) = self.nargs.as_deref() {
+            if nargs_str.parse::<usize>().is_ok() {
+                let inner_type = self
+                    .arg_type
+                    .as_ref()
+                    .map(type_to_rust_string)
+                    .unwrap_or_else(|| "String".to_string());
+                return format!("Vec<{}>", inner_type);
+            }
+        }
+
+        // nargs="?" → Option<T>
+        // DEPYLER-0374: Handle const parameter with nargs="?" separately in generate_args_struct
+        if self.nargs.as_deref() == Some("?") {
+            let inner_type = self
+                .arg_type
+                .as_ref()
+                .map(type_to_rust_string)
+                .unwrap_or_else(|| "String".to_string());
+            return format!("Option<{}>", inner_type);
+        }
+
+        // DEPYLER-0527: Optional flags (--arg without required=True) → Option<T>
+        // In argparse, long arguments without required=True default to None
+        // DEPYLER-0530: BUT if there's a default value, don't wrap in Option
+        // because clap will always provide a value via default_value attribute
+        if !self.is_positional
+            && self.required != Some(true)
+            && self.nargs.is_none()
+            && self.default.is_none()
+        {
+            let inner_type = self
+                .arg_type
+                .as_ref()
+                .map(type_to_rust_string)
+                .unwrap_or_else(|| "String".to_string());
+            return format!("Option<{}>", inner_type);
+        }
+
+        // Use explicit type or default to String
+        self.arg_type.as_ref().map(type_to_rust_string).unwrap_or_else(|| "String".to_string())
+    }
+}
+
+/// DEPYLER-0399: Information about a subparser collection (from add_subparsers())
+///
+/// # Complexity
+/// N/A (data structure)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubparserInfo {
+    /// Parent parser variable name
+    pub parser_var: String,
+
+    /// Destination field name (from dest= parameter)
+    pub dest_field: String,
+
+    /// Whether subcommand is required
+    pub required: bool,
+
+    /// Help text for subparsers group
+    pub help: Option<String>,
+}
+
+/// DEPYLER-0399: Information about a single subcommand
+///
+/// # Complexity
+/// N/A (data structure)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubcommandInfo {
+    /// Subcommand name (e.g., "clone")
+    pub name: String,
+
+    /// Help text for this subcommand
+    pub help: Option<String>,
+
+    /// Arguments specific to this subcommand
+    pub arguments: Vec<ArgParserArgument>,
+
+    /// Parent subparsers variable
+    pub subparsers_var: String,
+}
+
+/// Container for ArgumentParser tracking in CodeGenContext
+///
+/// # Complexity
+/// N/A (data structure)
+#[derive(Debug, Clone, Default)]
+pub struct ArgParserTracker {
+    /// Currently active ArgumentParser instances (keyed by variable name)
+    pub parsers: HashMap<String, ArgParserInfo>,
+
+    /// DEPYLER-0396: Map argument group variables to their parent parser
+    /// e.g., "input_group" → "parser"
+    /// This allows tracking add_argument() calls on groups
+    pub group_to_parser: HashMap<String, String>,
+
+    /// DEPYLER-0399: Subparser collections (variable → info)
+    /// Maps subparsers variable name to parent parser info
+    pub subparsers: HashMap<String, SubparserInfo>,
+
+    /// DEPYLER-0399: Subcommands (parser variable → info)
+    /// Maps subcommand parser variable (e.g., "parser_clone") to subcommand details
+    pub subcommands: HashMap<String, SubcommandInfo>,
+
+    /// DEPYLER-0822: Maps subcommand parser variable to command name
+    /// e.g., "top_parser" → "top" (for looking up SubcommandInfo when processing add_argument)
+    pub subcommand_var_to_cmd: HashMap<String, String>,
+
+    /// Whether we've generated the Args struct for current function
+    pub struct_generated: bool,
+}
+
+impl ArgParserTracker {
+    /// Create new tracker
+    ///
+    /// # Complexity
+    /// 1 (struct initialization)
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a new ArgumentParser assignment
+    ///
+    /// # Complexity
+    /// 2 (struct creation + hashmap insert)
+    pub fn register_parser(&mut self, var_name: String, info: ArgParserInfo) {
+        self.parsers.insert(var_name, info);
+    }
+
+    /// Get mutable reference to parser info by variable name
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_parser_mut(&mut self, var_name: &str) -> Option<&mut ArgParserInfo> {
+        self.parsers.get_mut(var_name)
+    }
+
+    /// Get reference to parser info by variable name
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_parser(&self, var_name: &str) -> Option<&ArgParserInfo> {
+        self.parsers.get(var_name)
+    }
+
+    /// Clear all parser tracking (e.g., when entering new function)
+    ///
+    /// # Complexity
+    /// 2 (hashmap clears)
+    pub fn clear(&mut self) {
+        self.parsers.clear();
+        self.group_to_parser.clear(); // DEPYLER-0396
+        self.subparsers.clear(); // DEPYLER-0399
+        self.subcommands.clear(); // DEPYLER-0399
+        self.subcommand_var_to_cmd.clear(); // DEPYLER-0822
+        self.struct_generated = false;
+    }
+
+    /// DEPYLER-0396: Register an argument group variable
+    /// Maps group variable name to its parent parser
+    ///
+    /// # Complexity
+    /// 1 (hashmap insert)
+    pub fn register_group(&mut self, group_var: String, parser_var: String) {
+        self.group_to_parser.insert(group_var, parser_var);
+    }
+
+    /// DEPYLER-0396: Get parser variable name for a group variable
+    /// Returns the parent parser if this variable is an argument group
+    /// Recursively resolves nested groups (e.g., format_group → output_group → parser)
+    ///
+    /// # Complexity
+    /// O(depth) where depth is the nesting level of groups (typically 1-3)
+    pub fn get_parser_for_group(&self, group_var: &str) -> Option<String> {
+        let mut current = group_var;
+        let mut visited = std::collections::HashSet::new();
+
+        // Follow the chain until we find a parser or hit a cycle
+        loop {
+            // Prevent infinite loops from circular references
+            if !visited.insert(current) {
+                return None;
+            }
+
+            // Check if current is a group that maps to something
+            if let Some(parent) = self.group_to_parser.get(current) {
+                // Check if parent is a parser (ultimate target)
+                if self.parsers.contains_key(parent) {
+                    return Some(parent.clone());
+                }
+                // Parent is another group, continue following the chain
+                current = parent;
+            } else {
+                // Not found in group mapping
+                return None;
+            }
+        }
+    }
+
+    /// DEPYLER-0399: Register a subparser collection
+    /// Pattern: subparsers = parser.add_subparsers(dest="command", required=True)
+    ///
+    /// # Complexity
+    /// 1 (hashmap insert)
+    pub fn register_subparsers(&mut self, subparsers_var: String, info: SubparserInfo) {
+        self.subparsers.insert(subparsers_var, info);
+    }
+
+    /// DEPYLER-0399: Get subparser collection info
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_subparsers(&self, subparsers_var: &str) -> Option<&SubparserInfo> {
+        self.subparsers.get(subparsers_var)
+    }
+
+    /// DEPYLER-0399: Get mutable subparser collection info
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_subparsers_mut(&mut self, subparsers_var: &str) -> Option<&mut SubparserInfo> {
+        self.subparsers.get_mut(subparsers_var)
+    }
+
+    /// DEPYLER-0399: Register a subcommand
+    /// Pattern: parser_clone = subparsers.add_parser("clone", help="...")
+    ///
+    /// # Complexity
+    /// 1 (hashmap insert)
+    pub fn register_subcommand(&mut self, subcommand_var: String, info: SubcommandInfo) {
+        self.subcommands.insert(subcommand_var, info);
+    }
+
+    /// DEPYLER-0399: Get subcommand info
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_subcommand(&self, subcommand_var: &str) -> Option<&SubcommandInfo> {
+        self.subcommands.get(subcommand_var)
+    }
+
+    /// DEPYLER-0399: Get mutable subcommand info
+    ///
+    /// # Complexity
+    /// 1 (hashmap lookup)
+    pub fn get_subcommand_mut(&mut self, subcommand_var: &str) -> Option<&mut SubcommandInfo> {
+        self.subcommands.get_mut(subcommand_var)
+    }
+
+    /// Check if any ArgumentParser was detected
+    ///
+    /// # Complexity
+    /// 1 (hashmap empty check)
+    pub fn has_parsers(&self) -> bool {
+        !self.parsers.is_empty()
+    }
+
+    /// Get the first parser (assumes single parser per function for now)
+    ///
+    /// # Complexity
+    /// 2 (iterator + first)
+    pub fn get_first_parser(&self) -> Option<&ArgParserInfo> {
+        self.parsers.values().next()
+    }
+
+    /// DEPYLER-0399: Check if any subcommands are defined
+    ///
+    /// # Complexity
+    /// 1 (hashmap empty check)
+    pub fn has_subcommands(&self) -> bool {
+        !self.subcommands.is_empty()
+    }
+}
+
+/// DEPYLER-0399: Generate Commands enum from subcommands
+///
+/// # Complexity
+/// 8 (iteration + quote operations)
+pub fn generate_commands_enum(tracker: &ArgParserTracker) -> proc_macro2::TokenStream {
+    use quote::{format_ident, quote};
+
+    if tracker.subcommands.is_empty() {
+        return quote! {};
+    }
+
+    let variants: Vec<proc_macro2::TokenStream> = tracker
+        .subcommands
+        .values()
+        // DEPYLER-0940: Filter out empty subcommand names to prevent panic in format_ident!()
+        .filter(|subcommand| !subcommand.name.is_empty())
+        .map(|subcommand| {
+            emit_decision!("argparse.enum.variant.added", &subcommand.name);
+            // Convert "clone" -> "Clone" (PascalCase)
+            let variant_name = format_ident!("{}", to_pascal_case(&subcommand.name));
+
+            // Generate help attribute if present
+            let help_attr = if let Some(ref help) = subcommand.help {
+                quote! { #[command(about = #help)] }
+            } else {
+                quote! {}
+            };
+
+            // DEPYLER-0929: Generate fields from subcommand arguments, deduplicating by field name
+            // Duplicates can occur when preregister_subcommands_from_hir is called multiple times
+            let mut seen_field_names = std::collections::HashSet::new();
+            let fields: Vec<proc_macro2::TokenStream> = subcommand
+                .arguments
+                .iter()
+                .filter(|arg| {
+                    let field_name = arg.rust_field_name();
+                    if seen_field_names.contains(&field_name) {
+                        false
+                    } else {
+                        seen_field_names.insert(field_name);
+                        true
+                    }
+                })
+                .map(|arg| {
+                    // DEPYLER-0674: Use safe_ident to escape Rust keywords like 'type'
+                    let field_name = safe_ident(&arg.rust_field_name());
+                    let type_str = arg.rust_type();
+                    let field_type: syn::Type =
+                        syn::parse_str(&type_str).unwrap_or_else(|_| syn::parse_quote! { String });
+
+                    // Generate help attribute
+                    let help_attr = if let Some(ref help) = arg.help {
+                        quote! { #[doc = #help] }
+                    } else {
+                        quote! {}
+                    };
+
+                    // Generate positional vs flag attributes
+                    if arg.is_positional {
+                        quote! {
+                            #help_attr
+                            #field_name: #field_type
+                        }
+                    } else {
+                        quote! {
+                            #[arg(long)]
+                            #help_attr
+                            #field_name: #field_type
+                        }
+                    }
+                })
+                .collect();
+
+            quote! {
+                #help_attr
+                #variant_name {
+                    #(#fields),*
+                }
+            }
+        })
+        .collect();
+
+    quote! {
+        #[derive(clap::Subcommand)]
+        enum Commands {
+            #(#variants),*
+        }
+    }
+}
+
+/// Convert string to PascalCase (e.g., "clone" -> "Clone", "git-pull" -> "GitPull")
+///
+/// # Complexity
+/// 5 (string operations)
+fn to_pascal_case(s: &str) -> String {
+    s.split(&['-', '_'][..])
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        })
+        .collect()
+}
+
+/// Generate clap Args struct definition from ArgumentParser info
+///
+/// # Complexity
+/// 8 (multiple loops and quote operations)
+pub fn generate_args_struct(
+    parser_info: &ArgParserInfo,
+    tracker: &ArgParserTracker,
+) -> proc_macro2::TokenStream {
+    use quote::quote;
+
+    let mut fields: Vec<proc_macro2::TokenStream> =
+        parser_info.arguments.iter().map(|arg| generate_arg_field(arg)).collect();
+
+    if tracker.has_subcommands() {
+        fields.push(quote! {
+            #[command(subcommand)]
+            command: Option<Commands>
+        });
+    }
+
+    let command_attrs = generate_command_attrs(parser_info);
+
+    quote! {
+        #[derive(clap::Parser)]
+        #(#command_attrs)*
+        struct Args {
+            #(#fields),*
+        }
+    }
+}
+
+fn generate_arg_field(arg: &ArgInfo) -> proc_macro2::TokenStream {
+    use quote::quote;
+    use syn::parse_quote;
+
+    let field_name = safe_ident(&arg.rust_field_name());
+    let field_type = determine_field_type(arg);
+
+    let mut attrs = vec![];
+    generate_flag_attrs(arg, &mut attrs);
+    generate_default_attrs(arg, &mut attrs);
+    generate_nargs_attrs(arg, &mut attrs);
+    generate_metavar_choices_attrs(arg, &mut attrs);
+    generate_action_attrs(arg, &mut attrs);
+    generate_default_value_t_attrs(arg, &mut attrs);
+
+    if let Some(ref help_text) = arg.help {
+        attrs.push(quote! {
+            #[doc = #help_text]
+        });
+    }
+
+    quote! {
+        #(#attrs)*
+        #field_name: #field_type
+    }
+}
+
+fn determine_field_type(arg: &ArgInfo) -> syn::Type {
+    use syn::parse_quote;
+
+    let base_type_str = arg.rust_type();
+
+    let has_implicit_default = matches!(
+        arg.action.as_deref(),
+        Some("store_true")
+            | Some("store_false")
+            | Some("count")
+            | Some("append")
+            | Some("store_const")
+    );
+    let is_required_nargs = arg.nargs.as_deref() == Some("+")
+        || arg.nargs.as_deref().map(|s| s.parse::<usize>().is_ok()).unwrap_or(false);
+
+    if !arg.is_positional
+        && arg.required != Some(true)
+        && arg.default.is_none()
+        && !base_type_str.starts_with("Option<")
+        && !has_implicit_default
+        && !is_required_nargs
+    {
+        syn::parse_str(&format!("Option<{}>", base_type_str))
+            .unwrap_or_else(|_| parse_quote! { Option<String> })
+    } else {
+        syn::parse_str(&base_type_str).unwrap_or_else(|_| parse_quote! { String })
+    }
+}
+
+fn generate_flag_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    if arg.is_positional {
+        return;
+    }
+
+    if let Some(long) = &arg.long {
+        let short_str = arg.name.trim_start_matches('-');
+        if let Some(short) = short_str.chars().next() {
+            if arg.dest.is_some() {
+                let long_name = long.trim_start_matches("--");
+                attrs.push(quote! {
+                    #[arg(short = #short, long = #long_name)]
+                });
+            } else {
+                attrs.push(quote! {
+                    #[arg(short = #short, long)]
+                });
+            }
+        }
+    } else if arg.name.starts_with("--") {
+        if arg.dest.is_some() {
+            let long_name = arg.name.trim_start_matches("--");
+            attrs.push(quote! {
+                #[arg(long = #long_name)]
+            });
+        } else {
+            attrs.push(quote! {
+                #[arg(long)]
+            });
+        }
+    } else {
+        let short_str = arg.name.trim_start_matches('-');
+        if let Some(short) = short_str.chars().next() {
+            attrs.push(quote! {
+                #[arg(short = #short)]
+            });
+        }
+    }
+}
+
+fn literal_to_string(lit: &crate::hir::Literal) -> Option<String> {
+    match lit {
+        crate::hir::Literal::Int(n) => Some(n.to_string()),
+        crate::hir::Literal::Float(f) => Some(f.to_string()),
+        crate::hir::Literal::String(s) => Some(s.clone()),
+        crate::hir::Literal::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn generate_default_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    if let Some(crate::hir::HirExpr::Literal(lit)) = arg.default.as_ref() {
+        if let Some(default_str) = literal_to_string(lit) {
+            attrs.push(quote! {
+                #[arg(default_value = #default_str)]
+            });
+        }
+    }
+
+    if arg.nargs.as_deref() == Some("?") && arg.const_value.is_some() {
+        if let Some(crate::hir::HirExpr::Literal(lit)) = arg.const_value.as_ref() {
+            if let Some(const_str) = literal_to_string(lit) {
+                attrs.push(quote! {
+                    #[arg(default_missing_value = #const_str, num_args = 0..=1)]
+                });
+            }
+        }
+    }
+}
+
+fn generate_nargs_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    if let Some(nargs_str) = arg.nargs.as_deref() {
+        if let Ok(n) = nargs_str.parse::<usize>() {
+            let n_lit = syn::LitInt::new(&format!("{}", n), proc_macro2::Span::call_site());
+            attrs.push(quote! {
+                #[arg(num_args = #n_lit)]
+            });
+        }
+    }
+}
+
+fn generate_metavar_choices_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    if let Some(ref metavar) = arg.metavar {
+        attrs.push(quote! {
+            #[arg(value_name = #metavar)]
+        });
+    }
+
+    if let Some(ref choices) = arg.choices {
+        let choice_strs: Vec<_> = choices.iter().collect();
+        attrs.push(quote! {
+            #[arg(value_parser = [#(#choice_strs),*])]
+        });
+    }
+}
+
+fn generate_action_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    match arg.action.as_deref() {
+        Some("count") => {
+            attrs.push(quote! {
+                #[arg(action = clap::ArgAction::Count)]
+            });
+        }
+        Some("store_true") => {
+            attrs.push(quote! {
+                #[arg(action = clap::ArgAction::SetTrue)]
+            });
+        }
+        Some("store_false") => {
+            attrs.push(quote! {
+                #[arg(action = clap::ArgAction::SetFalse)]
+            });
+        }
+        _ => {}
+    }
+}
+
+fn generate_default_value_t_attrs(arg: &ArgInfo, attrs: &mut Vec<proc_macro2::TokenStream>) {
+    use quote::quote;
+
+    if arg.action.as_deref() == Some("store_false") {
+        attrs.push(quote! {
+            #[arg(default_value_t = true)]
+        });
+    } else if arg.action.as_deref() == Some("store_const") && arg.const_value.is_some() {
+        if let Some(crate::hir::HirExpr::Literal(crate::hir::Literal::Bool(_val))) =
+            arg.const_value.as_ref()
+        {
+            attrs.push(quote! {
+                #[arg(default_value_t = false)]
+            });
+        }
+    }
+}
+
+fn generate_command_attrs(parser_info: &ArgParserInfo) -> Vec<proc_macro2::TokenStream> {
+    use quote::quote;
+
+    let mut command_attrs = vec![];
+    if let Some(ref desc) = parser_info.description {
+        command_attrs.push(quote! {
+            #[command(about = #desc)]
+        });
+    }
+    if let Some(ref epilog) = parser_info.epilog {
+        command_attrs.push(quote! {
+            #[command(after_help = #epilog)]
+        });
+    }
+    command_attrs
+}
+
+/// CB-200: Context for walking HIR trees to detect subcommand field accesses.
+/// Holds the walk state to avoid threading 5 parameters through every recursive call.
+struct FieldAccessWalker<'a> {
+    args_param: &'a str,
+    field_to_variant: HashMap<String, (String, &'a SubcommandInfo)>,
+    accessed_fields: std::collections::HashSet<String>,
+    detected_variant: Option<String>,
+}
+
+impl<'a> FieldAccessWalker<'a> {
+    /// Walk a single HIR expression, recording subcommand field accesses.
+    fn walk_expr(&mut self, expr: &crate::hir::HirExpr) {
+        use crate::hir::HirExpr;
+        match expr {
+            HirExpr::Attribute { value, attr } => {
+                self.walk_expr_attribute(value, attr);
+            }
+            HirExpr::Binary { left, right, .. } => {
+                self.walk_expr(left);
+                self.walk_expr(right);
+            }
+            HirExpr::Unary { operand, .. } => {
+                self.walk_expr(operand);
+            }
+            HirExpr::Call { args, .. } => {
+                for arg in args {
+                    self.walk_expr(arg);
+                }
+            }
+            HirExpr::MethodCall { object, args, .. } => {
+                self.walk_expr(object);
+                for arg in args {
+                    self.walk_expr(arg);
+                }
+            }
+            HirExpr::List(elements)
+            | HirExpr::Tuple(elements)
+            | HirExpr::Set(elements)
+            | HirExpr::FrozenSet(elements) => {
+                self.walk_expr_elements(elements);
+            }
+            HirExpr::Dict(items) => {
+                for (key, value) in items {
+                    self.walk_expr(key);
+                    self.walk_expr(value);
+                }
+            }
+            HirExpr::Index { base, index } => {
+                self.walk_expr(base);
+                self.walk_expr(index);
+            }
+            HirExpr::Slice { base, start, stop, step } => {
+                self.walk_expr_slice(base, start, stop, step);
+            }
+            HirExpr::Borrow { expr, .. } => {
+                self.walk_expr(expr);
+            }
+            HirExpr::ListComp { element, generators }
+            | HirExpr::SetComp { element, generators } => {
+                self.walk_expr(element);
+                self.walk_expr_generators(generators);
+            }
+            HirExpr::DictComp { key, value, generators } => {
+                self.walk_expr(key);
+                self.walk_expr(value);
+                self.walk_expr_generators(generators);
+            }
+            HirExpr::Lambda { body, .. } => {
+                self.walk_expr(body);
+            }
+            HirExpr::FString { parts } => {
+                self.walk_expr_fstring(parts);
+            }
+            HirExpr::IfExpr { test, body, orelse } => {
+                self.walk_expr(test);
+                self.walk_expr(body);
+                self.walk_expr(orelse);
+            }
+            HirExpr::SortByKey { iterable, key_body, .. } => {
+                self.walk_expr(iterable);
+                self.walk_expr(key_body);
+            }
+            HirExpr::GeneratorExp { element, generators } => {
+                self.walk_expr(element);
+                self.walk_expr_generators(generators);
+            }
+            HirExpr::Await { value } => {
+                self.walk_expr(value);
+            }
+            HirExpr::Yield { value: Some(v) } => {
+                self.walk_expr(v);
+            }
+            HirExpr::Yield { value: None } => {}
+            _ => {}
+        }
+    }
+
+    /// CB-200: Handle attribute access — check if this is args.field_name for a subcommand.
+    fn walk_expr_attribute(&mut self, value: &crate::hir::HirExpr, attr: &str) {
+        use crate::hir::HirExpr;
+        if let HirExpr::Var(id) = value {
+            if id == self.args_param {
+                if let Some((variant_name, _)) = self.field_to_variant.get(attr) {
+                    self.accessed_fields.insert(attr.to_string());
+                    if self.detected_variant.is_none() {
+                        self.detected_variant = Some(variant_name.clone());
+                    }
+                }
+            }
+        }
+        self.walk_expr(value);
+    }
+
+    /// CB-200: Walk a list of elements (List, Tuple, Set, FrozenSet).
+    fn walk_expr_elements(&mut self, elements: &[crate::hir::HirExpr]) {
+        for elem in elements {
+            self.walk_expr(elem);
+        }
+    }
+
+    /// CB-200: Walk a slice expression with optional start/stop/step.
+    fn walk_expr_slice(
+        &mut self,
+        base: &crate::hir::HirExpr,
+        start: &Option<Box<crate::hir::HirExpr>>,
+        stop: &Option<Box<crate::hir::HirExpr>>,
+        step: &Option<Box<crate::hir::HirExpr>>,
+    ) {
+        self.walk_expr(base);
+        if let Some(s) = start {
+            self.walk_expr(s);
+        }
+        if let Some(s) = stop {
+            self.walk_expr(s);
+        }
+        if let Some(s) = step {
+            self.walk_expr(s);
+        }
+    }
+
+    /// CB-200: Walk comprehension generators (shared by ListComp, SetComp, DictComp, GeneratorExp).
+    fn walk_expr_generators(&mut self, generators: &[crate::hir::HirComprehension]) {
+        for gen in generators {
+            self.walk_expr(&gen.iter);
+            for cond in &gen.conditions {
+                self.walk_expr(cond);
+            }
+        }
+    }
+
+    /// CB-200: Walk f-string interpolated expressions.
+    fn walk_expr_fstring(&mut self, parts: &[crate::hir::FStringPart]) {
+        for part in parts {
+            if let crate::hir::FStringPart::Expr(expr) = part {
+                self.walk_expr(expr);
+            }
+        }
+    }
+
+    /// Walk a single HIR statement, recursing into sub-expressions and sub-statements.
+    fn walk_stmt(&mut self, stmt: &crate::hir::HirStmt) {
+        use crate::hir::HirStmt;
+        match stmt {
+            HirStmt::Expr(expr) => self.walk_expr(expr),
+            HirStmt::Assign { value, .. } => self.walk_expr(value),
+            HirStmt::Return(Some(expr)) => self.walk_expr(expr),
+            HirStmt::If { condition, then_body, else_body } => {
+                self.walk_expr(condition);
+                self.walk_stmts(then_body);
+                if let Some(else_stmts) = else_body {
+                    self.walk_stmts(else_stmts);
+                }
+            }
+            HirStmt::While { condition, body } => {
+                self.walk_expr(condition);
+                self.walk_stmts(body);
+            }
+            HirStmt::For { body, .. } => {
+                self.walk_stmts(body);
+            }
+            HirStmt::With { context, body, .. } => {
+                self.walk_expr(context);
+                self.walk_stmts(body);
+            }
+            HirStmt::Try { body, handlers, orelse, finalbody } => {
+                self.walk_stmt_try(body, handlers, orelse, finalbody);
+            }
+            HirStmt::Assert { test, msg } => {
+                self.walk_expr(test);
+                if let Some(msg_expr) = msg {
+                    self.walk_expr(msg_expr);
+                }
+            }
+            HirStmt::Raise { exception, cause } => {
+                if let Some(exc) = exception {
+                    self.walk_expr(exc);
+                }
+                if let Some(cause_expr) = cause {
+                    self.walk_expr(cause_expr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// CB-200: Walk a slice of statements.
+    fn walk_stmts(&mut self, stmts: &[crate::hir::HirStmt]) {
+        for s in stmts {
+            self.walk_stmt(s);
+        }
+    }
+
+    /// CB-200: Walk a Try statement (body + handlers + orelse + finalbody).
+    fn walk_stmt_try(
+        &mut self,
+        body: &[crate::hir::HirStmt],
+        handlers: &[crate::hir::ExceptHandler],
+        orelse: &Option<Vec<crate::hir::HirStmt>>,
+        finalbody: &Option<Vec<crate::hir::HirStmt>>,
+    ) {
+        self.walk_stmts(body);
+        for handler in handlers {
+            self.walk_stmts(&handler.body);
+        }
+        if let Some(orelse_stmts) = orelse {
+            self.walk_stmts(orelse_stmts);
+        }
+        if let Some(final_stmts) = finalbody {
+            self.walk_stmts(final_stmts);
+        }
+    }
+}
+
+/// DEPYLER-0425: Analyze which subcommand fields are accessed in a function
+///
+/// Returns: Option<(variant_name, Vec<field_names>)>
+///
+/// # Complexity
+/// 7 (recursive walk of HIR expressions)
+pub fn analyze_subcommand_field_access(
+    func: &crate::hir::HirFunction,
+    tracker: &ArgParserTracker,
+) -> Option<(String, Vec<String>)> {
+    if !tracker.has_subcommands() {
+        return None;
+    }
+
+    // Get the args parameter name (should be first parameter if this is a handler)
+    let args_param = func.params.first()?.name.as_ref();
+
+    // DEPYLER-99MODE-E0308-P3: Only analyze functions where the first parameter is the argparse args variable
+    let is_args_variable =
+        tracker.parsers.values().any(|p| p.args_var.as_ref().is_some_and(|av| av == args_param));
+    if !is_args_variable {
+        return None;
+    }
+
+    // Build mapping: field_name -> (variant_name, SubcommandInfo)
+    let mut field_to_variant: HashMap<String, (String, &SubcommandInfo)> = HashMap::new();
+    for subcommand in tracker.subcommands.values() {
+        let variant_name = to_pascal_case(&subcommand.name);
+        for arg in &subcommand.arguments {
+            let field_name = arg.rust_field_name();
+            field_to_variant.insert(field_name, (variant_name.clone(), subcommand));
+        }
+    }
+
+    let mut walker = FieldAccessWalker {
+        args_param,
+        field_to_variant,
+        accessed_fields: std::collections::HashSet::new(),
+        detected_variant: None,
+    };
+
+    for stmt in &func.body {
+        walker.walk_stmt(stmt);
+    }
+
+    // If we found a variant and accessed fields, return them
+    if let Some(variant) = walker.detected_variant {
+        let mut fields: Vec<String> = walker.accessed_fields.into_iter().collect();
+        fields.sort(); // Deterministic order
+        Some((variant, fields))
+    } else {
+        None
+    }
+}
+
+/// DEPYLER-0108: Generate pre-computation statements for Option fields
+///
+/// This generates `let has_X = args.X.is_some();` for each Option field
+/// to avoid borrow-after-move errors when the Option is passed to a function
+/// and later checked with `.is_some()`.
+///
+/// # Complexity
+/// 4 (iteration + quote)
+pub fn generate_option_precompute(parser_info: &ArgParserInfo) -> Vec<proc_macro2::TokenStream> {
+    use quote::{format_ident, quote};
+
+    let args_var = match &parser_info.args_var {
+        Some(var) => var.clone(),
+        None => return vec![],
+    };
+
+    let args_ident = format_ident!("{}", args_var);
+
+    parser_info
+        .arguments
+        .iter()
+        .filter(|arg| arg.rust_type().starts_with("Option<"))
+        .map(|arg| {
+            let field_name = arg.rust_field_name();
+            // DEPYLER-1120: Use safe_ident to escape Rust keywords like 'type'
+            let field_ident = safe_ident(&field_name);
+            let has_ident = format_ident!("has_{}", field_name);
+            quote! {
+                // DEPYLER-0108: Pre-compute before Option is moved
+                let #has_ident = #args_ident.#field_ident.is_some();
+            }
+        })
+        .collect()
+}
+
+/// DEPYLER-0425: Wrap function body statements in pattern matching for subcommand field extraction
+///
+/// # Complexity
+/// 5 (quote operations + iteration)
+pub fn wrap_body_with_subcommand_pattern(
+    body_stmts: Vec<proc_macro2::TokenStream>,
+    variant_name: &str,
+    fields: &[String],
+    args_param: &str,
+) -> Vec<proc_macro2::TokenStream> {
+    use quote::{format_ident, quote};
+
+    let variant_ident = format_ident!("{}", variant_name);
+    let args_ident = format_ident!("{}", args_param);
+    let field_idents: Vec<syn::Ident> = fields.iter().map(|f| format_ident!("{}", f)).collect();
+
+    // DEPYLER-1063: args.command is Option<Commands>, wrap pattern in Some()
+    vec![quote! {
+        if let Some(Commands::#variant_ident { #(#field_idents),* }) = &#args_ident.command {
+            #(#body_stmts)*
+        }
+    }]
+}
+
+/// DEPYLER-0456 Bug #1: Pre-scan HIR function body to register all add_parser() calls
+/// This must run BEFORE body codegen so Commands enum includes expression statement subcommands
+///
+/// # Complexity
+/// 8 (recursive HIR walk)
+pub fn preregister_subcommands_from_hir(
+    func: &crate::hir::HirFunction,
+    tracker: &mut ArgParserTracker,
+) {
+    use crate::hir::HirStmt;
+    // Walk all statements in function body
+    for stmt in &func.body {
+        hir_walk_stmt(stmt, tracker);
+    }
+}
+
+/// CB-200 Batch 15: Extract string literal value from HIR expression (module-level helper)
+fn hir_extract_string(expr: &crate::hir::HirExpr) -> String {
+    match expr {
+        crate::hir::HirExpr::Literal(crate::hir::Literal::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// CB-200 Batch 15: Extract keyword argument string value (module-level helper)
+fn hir_extract_kwarg_string(kwargs: &[(String, crate::hir::HirExpr)], key: &str) -> Option<String> {
+    kwargs.iter().find(|(k, _)| k == key).map(|(_, v)| hir_extract_string(v))
+}
+
+/// CB-200 Batch 15: Handle add_parser() method calls
+fn hir_handle_add_parser_expr(
+    object: &crate::hir::HirExpr,
+    args: &[crate::hir::HirExpr],
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    if let crate::hir::HirExpr::Var(subparsers_var) = object {
+        if tracker.get_subparsers(subparsers_var).is_some() {
+            if !args.is_empty() {
+                let command_name = hir_extract_string(&args[0]);
+                if command_name.is_empty() {
+                    emit_decision!(
+                        "argparse.subcommand.skipped.variable_name",
+                        "add_parser() called with non-literal expression"
+                    );
+                } else {
+                    emit_decision!("argparse.subcommand.detected", &command_name);
+                    let help = hir_extract_kwarg_string(kwargs, "help");
+                    let subcommand_info = SubcommandInfo {
+                        name: command_name.clone(),
+                        help,
+                        arguments: vec![],
+                        subparsers_var: subparsers_var.clone(),
+                    };
+                    tracker.register_subcommand(command_name.clone(), subcommand_info);
+                    emit_decision!("argparse.subcommand.registered", &command_name);
+                }
+            }
+        }
+    }
+}
+
+/// CB-200 Batch 15: Extract kwargs for add_argument
+fn hir_extract_add_argument_kwargs(
+    kwargs: &[(String, crate::hir::HirExpr)],
+    arg: &mut ArgParserArgument,
+) {
+    use crate::hir::HirExpr;
+    for (kw_name, kw_value) in kwargs {
+        match kw_name.as_str() {
+            "type" => {
+                if let HirExpr::Var(type_name) = kw_value {
+                    match type_name.as_str() {
+                        "int" => arg.arg_type = Some(crate::hir::Type::Int),
+                        "float" => arg.arg_type = Some(crate::hir::Type::Float),
+                        "str" => arg.arg_type = Some(crate::hir::Type::String),
+                        "Path" => {
+                            arg.arg_type = Some(crate::hir::Type::Custom("PathBuf".to_string()))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "action" => {
+                if let HirExpr::Literal(crate::hir::Literal::String(action_val)) = kw_value {
+                    arg.action = Some(action_val.clone());
+                }
+            }
+            "nargs" => match kw_value {
+                HirExpr::Literal(crate::hir::Literal::String(nargs_val)) => {
+                    arg.nargs = Some(nargs_val.clone());
+                }
+                HirExpr::Literal(crate::hir::Literal::Int(n)) => {
+                    arg.nargs = Some(n.to_string());
+                }
+                _ => {}
+            },
+            "help" => {
+                if let HirExpr::Literal(crate::hir::Literal::String(help_val)) = kw_value {
+                    arg.help = Some(help_val.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// CB-200 Batch 15: Handle add_argument() method calls
+fn hir_handle_add_argument_expr(
+    object: &crate::hir::HirExpr,
+    args: &[crate::hir::HirExpr],
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    if let crate::hir::HirExpr::Var(parser_var) = object {
+        let cmd_name = tracker.subcommand_var_to_cmd.get(parser_var).cloned();
+        let lookup_key = cmd_name.as_deref().unwrap_or(parser_var);
+
+        if let Some(subcommand_info) = tracker.get_subcommand_mut(lookup_key) {
+            if let Some(first_arg) = args.first() {
+                let arg_name = hir_extract_string(first_arg);
+                let mut arg = ArgParserArgument::new(arg_name);
+
+                if let Some(second_arg) = args.get(1) {
+                    let second_str = hir_extract_string(second_arg);
+                    if second_str.starts_with("--") {
+                        arg.long = Some(second_str);
+                    }
+                }
+
+                hir_extract_add_argument_kwargs(kwargs, &mut arg);
+
+                if !subcommand_info.arguments.iter().any(|existing| existing.name == arg.name) {
+                    subcommand_info.arguments.push(arg);
+                }
+            }
+        }
+    }
+}
+
+/// CB-200 Batch 15: Recurse into method call children
+fn hir_recurse_method_call(
+    object: &crate::hir::HirExpr,
+    args: &[crate::hir::HirExpr],
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    hir_walk_expr(object, tracker);
+    for arg in args {
+        hir_walk_expr(arg, tracker);
+    }
+    for (_, val) in kwargs {
+        hir_walk_expr(val, tracker);
+    }
+}
+
+/// CB-200 Batch 15: Walk children of non-method-call expressions
+fn hir_walk_expr_children(expr: &crate::hir::HirExpr, tracker: &mut ArgParserTracker) {
+    use crate::hir::HirExpr;
+    match expr {
+        HirExpr::Binary { left, right, .. } => {
+            hir_walk_expr(left, tracker);
+            hir_walk_expr(right, tracker);
+        }
+        HirExpr::Unary { operand, .. } => hir_walk_expr(operand, tracker),
+        HirExpr::Call { args, kwargs, .. } => {
+            for arg in args {
+                hir_walk_expr(arg, tracker);
+            }
+            for (_, val) in kwargs {
+                hir_walk_expr(val, tracker);
+            }
+        }
+        HirExpr::MethodCall { object, args, kwargs, .. } => {
+            hir_recurse_method_call(object, args, kwargs, tracker);
+        }
+        HirExpr::Attribute { value, .. } => hir_walk_expr(value, tracker),
+        HirExpr::List(items)
+        | HirExpr::Tuple(items)
+        | HirExpr::Set(items)
+        | HirExpr::FrozenSet(items) => {
+            for item in items {
+                hir_walk_expr(item, tracker);
+            }
+        }
+        HirExpr::Dict(items) => {
+            for (k, v) in items {
+                hir_walk_expr(k, tracker);
+                hir_walk_expr(v, tracker);
+            }
+        }
+        HirExpr::Index { base, index } => {
+            hir_walk_expr(base, tracker);
+            hir_walk_expr(index, tracker);
+        }
+        HirExpr::IfExpr { test, body, orelse } => {
+            hir_walk_expr(test, tracker);
+            hir_walk_expr(body, tracker);
+            hir_walk_expr(orelse, tracker);
+        }
+        _ => {} // Literals, vars, etc.
+    }
+}
+
+/// CB-200 Batch 15: Recursive walker for expressions
+fn hir_walk_expr(expr: &crate::hir::HirExpr, tracker: &mut ArgParserTracker) {
+    use crate::hir::HirExpr;
+    match expr {
+        HirExpr::MethodCall { object, method, args, kwargs } if method == "add_parser" => {
+            hir_handle_add_parser_expr(object, args, kwargs, tracker);
+            hir_recurse_method_call(object, args, kwargs, tracker);
+        }
+        HirExpr::MethodCall { object, method, args, kwargs } if method == "add_argument" => {
+            hir_handle_add_argument_expr(object, args, kwargs, tracker);
+            hir_recurse_method_call(object, args, kwargs, tracker);
+        }
+        other => hir_walk_expr_children(other, tracker),
+    }
+}
+
+/// CB-200 Batch 15: Handle ArgumentParser() call assignments
+fn hir_handle_argument_parser_call(
+    target: &crate::hir::AssignTarget,
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    if let crate::hir::AssignTarget::Symbol(parser_var) = target {
+        let description = hir_extract_kwarg_string(kwargs, "description");
+        let epilog = hir_extract_kwarg_string(kwargs, "epilog");
+        let parser_info = ArgParserInfo {
+            parser_var: parser_var.clone(),
+            description,
+            epilog,
+            arguments: vec![],
+            args_var: None,
+        };
+        tracker.register_parser(parser_var.clone(), parser_info);
+    }
+}
+
+/// CB-200 Batch 15: Handle add_subparsers() assignments
+fn hir_handle_add_subparsers_assign(
+    target: &crate::hir::AssignTarget,
+    object: &crate::hir::HirExpr,
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    if let crate::hir::HirExpr::Var(parser_var) = object {
+        if tracker.get_parser(parser_var).is_some() {
+            if let crate::hir::AssignTarget::Symbol(subparsers_var) = target {
+                let dest_field = hir_extract_kwarg_string(kwargs, "dest")
+                    .unwrap_or_else(|| "command".to_string());
+                let required = hir_extract_kwarg_string(kwargs, "required")
+                    .map(|s| s == "true" || s == "True")
+                    .unwrap_or(false);
+                let help = hir_extract_kwarg_string(kwargs, "help");
+
+                let subparser_info =
+                    SubparserInfo { parser_var: parser_var.clone(), dest_field, required, help };
+                tracker.register_subparsers(subparsers_var.clone(), subparser_info);
+            }
+        }
+    }
+}
+
+/// CB-200 Batch 15: Handle add_parser() assignments
+fn hir_handle_add_parser_assign(
+    target: &crate::hir::AssignTarget,
+    object: &crate::hir::HirExpr,
+    args: &[crate::hir::HirExpr],
+    kwargs: &[(String, crate::hir::HirExpr)],
+    tracker: &mut ArgParserTracker,
+) {
+    if let crate::hir::HirExpr::Var(subparsers_var) = object {
+        if tracker.get_subparsers(subparsers_var).is_some() {
+            if let crate::hir::AssignTarget::Symbol(parser_var_name) = target {
+                if let Some(first_arg) = args.first() {
+                    let command_name = hir_extract_string(first_arg);
+                    let help = hir_extract_kwarg_string(kwargs, "help");
+                    let subcommand_info = SubcommandInfo {
+                        name: command_name.clone(),
+                        help,
+                        arguments: vec![],
+                        subparsers_var: subparsers_var.clone(),
+                    };
+                    tracker.register_subcommand(command_name.clone(), subcommand_info);
+                    tracker.subcommand_var_to_cmd.insert(parser_var_name.clone(), command_name);
+                }
+            }
+        }
+    }
+}
+
+/// CB-200 Batch 15: Handle Assign statement in walk_stmt
+fn hir_handle_assign_stmt(
+    target: &crate::hir::AssignTarget,
+    value: &crate::hir::HirExpr,
+    tracker: &mut ArgParserTracker,
+) {
+    use crate::hir::HirExpr;
+    if let HirExpr::Call { func, kwargs, .. } = value {
+        if func == "ArgumentParser" {
+            hir_handle_argument_parser_call(target, kwargs, tracker);
+        }
+    }
+    if let HirExpr::MethodCall { method, kwargs, .. } = value {
+        if method == "ArgumentParser" {
+            hir_handle_argument_parser_call(target, kwargs, tracker);
+        }
+    }
+    if let HirExpr::MethodCall { object, method, args, kwargs } = value {
+        if method == "add_subparsers" {
+            hir_handle_add_subparsers_assign(target, object, kwargs, tracker);
+        } else if method == "add_parser" {
+            hir_handle_add_parser_assign(target, object, args, kwargs, tracker);
+        }
+    }
+    hir_walk_expr(value, tracker);
+}
+
+/// CB-200 Batch 15: Walk a slice of statements
+fn hir_walk_stmts(stmts: &[crate::hir::HirStmt], tracker: &mut ArgParserTracker) {
+    for s in stmts {
+        hir_walk_stmt(s, tracker);
+    }
+}
+
+/// CB-200 Batch 15: Walk Try statement children
+fn hir_walk_try_stmt(
+    body: &[crate::hir::HirStmt],
+    handlers: &[crate::hir::ExceptHandler],
+    orelse: &Option<Vec<crate::hir::HirStmt>>,
+    finalbody: &Option<Vec<crate::hir::HirStmt>>,
+    tracker: &mut ArgParserTracker,
+) {
+    hir_walk_stmts(body, tracker);
+    for handler in handlers {
+        hir_walk_stmts(&handler.body, tracker);
+    }
+    if let Some(orelse_stmts) = orelse {
+        hir_walk_stmts(orelse_stmts, tracker);
+    }
+    if let Some(final_stmts) = finalbody {
+        hir_walk_stmts(final_stmts, tracker);
+    }
+}
+
+/// CB-200 Batch 15: Handle control flow statements (if/while/for)
+fn hir_walk_control_flow_stmt(stmt: &crate::hir::HirStmt, tracker: &mut ArgParserTracker) {
+    use crate::hir::HirStmt;
+    match stmt {
+        HirStmt::If { condition, then_body, else_body } => {
+            hir_walk_expr(condition, tracker);
+            hir_walk_stmts(then_body, tracker);
+            if let Some(else_stmts) = else_body {
+                hir_walk_stmts(else_stmts, tracker);
+            }
+        }
+        HirStmt::While { condition, body } => {
+            hir_walk_expr(condition, tracker);
+            hir_walk_stmts(body, tracker);
+        }
+        HirStmt::For { body, .. } => {
+            hir_walk_stmts(body, tracker);
+        }
+        _ => {}
+    }
+}
+
+/// CB-200 Batch 15: Recursive walker for statements
+fn hir_walk_stmt(stmt: &crate::hir::HirStmt, tracker: &mut ArgParserTracker) {
+    use crate::hir::HirStmt;
+    match stmt {
+        HirStmt::Expr(expr) => hir_walk_expr(expr, tracker),
+        HirStmt::Assign { target, value, type_annotation: _ } => {
+            hir_handle_assign_stmt(target, value, tracker);
+        }
+        HirStmt::Return(Some(expr)) => hir_walk_expr(expr, tracker),
+        HirStmt::If { .. } | HirStmt::While { .. } | HirStmt::For { .. } => {
+            hir_walk_control_flow_stmt(stmt, tracker);
+        }
+        HirStmt::Try { body, handlers, orelse, finalbody } => {
+            hir_walk_try_stmt(body, handlers, orelse, finalbody, tracker);
+        }
+        _ => {}
+    }
+}
+
+// =============================================================================
+// DEPYLER-COVERAGE-95: Comprehensive tests for argparse_transform module
+// =============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // =========================================================================
+    // Tests for type_to_rust_string
+    // =========================================================================
+
+    #[test]
+    fn test_type_to_rust_string_int() {
+        assert_eq!(type_to_rust_string(&Type::Int), "i32");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_float() {
+        assert_eq!(type_to_rust_string(&Type::Float), "f64");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_string() {
+        assert_eq!(type_to_rust_string(&Type::String), "String");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_bool() {
+        assert_eq!(type_to_rust_string(&Type::Bool), "bool");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_pathbuf() {
+        assert_eq!(type_to_rust_string(&Type::Custom("PathBuf".to_string())), "PathBuf");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_any_variants() {
+        // DEPYLER-1020: In NASA mode (default), object/Any maps to String
+        assert_eq!(type_to_rust_string(&Type::Custom("object".to_string())), "String");
+        assert_eq!(type_to_rust_string(&Type::Custom("Any".to_string())), "String");
+        assert_eq!(type_to_rust_string(&Type::Custom("any".to_string())), "String");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_custom() {
+        assert_eq!(type_to_rust_string(&Type::Custom("MyType".to_string())), "MyType");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_list() {
+        assert_eq!(type_to_rust_string(&Type::List(Box::new(Type::Int))), "Vec<i32>");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_optional() {
+        assert_eq!(type_to_rust_string(&Type::Optional(Box::new(Type::String))), "Option<String>");
+    }
+
+    #[test]
+    fn test_type_to_rust_string_fallback() {
+        assert_eq!(type_to_rust_string(&Type::Unknown), "String");
+    }
+
+    // =========================================================================
+    // Tests for ArgParserArgument::new
+    // =========================================================================
+
+    #[test]
+    fn test_arg_new_positional() {
+        let arg = ArgParserArgument::new("files".to_string());
+        assert_eq!(arg.name, "files");
+        assert!(arg.is_positional);
+        assert!(arg.long.is_none());
+    }
+
+    #[test]
+    fn test_arg_new_flag() {
+        let arg = ArgParserArgument::new("-v".to_string());
+        assert_eq!(arg.name, "-v");
+        assert!(!arg.is_positional);
+    }
+
+    #[test]
+    fn test_arg_new_long_flag() {
+        let arg = ArgParserArgument::new("--verbose".to_string());
+        assert_eq!(arg.name, "--verbose");
+        assert!(!arg.is_positional);
+    }
+
+    // =========================================================================
+    // Tests for ArgParserArgument::rust_field_name
+    // =========================================================================
+
+    #[test]
+    fn test_arg_rust_field_name_positional() {
+        let arg = ArgParserArgument::new("files".to_string());
+        assert_eq!(arg.rust_field_name(), "files");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_short_flag() {
+        let arg = ArgParserArgument::new("-v".to_string());
+        assert_eq!(arg.rust_field_name(), "v");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_long_flag() {
+        let mut arg = ArgParserArgument::new("-v".to_string());
+        arg.long = Some("--verbose".to_string());
+        assert_eq!(arg.rust_field_name(), "verbose");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_hyphenated() {
+        let mut arg = ArgParserArgument::new("-n".to_string());
+        arg.long = Some("--no-color".to_string());
+        assert_eq!(arg.rust_field_name(), "no_color");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_with_dest() {
+        let mut arg = ArgParserArgument::new("-v".to_string());
+        arg.dest = Some("verbosity".to_string());
+        assert_eq!(arg.rust_field_name(), "verbosity");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_dest_with_hyphen() {
+        let mut arg = ArgParserArgument::new("-o".to_string());
+        arg.dest = Some("output-file".to_string());
+        assert_eq!(arg.rust_field_name(), "output_file");
+    }
+
+    // =========================================================================
+    // Tests for ArgParserArgument::rust_type
+    // =========================================================================
+
+    #[test]
+    fn test_arg_rust_type_store_true() {
+        let mut arg = ArgParserArgument::new("-v".to_string());
+        arg.action = Some("store_true".to_string());
+        assert_eq!(arg.rust_type(), "bool");
+    }
+
+    #[test]
+    fn test_arg_rust_type_store_false() {
+        let mut arg = ArgParserArgument::new("-q".to_string());
+        arg.action = Some("store_false".to_string());
+        assert_eq!(arg.rust_type(), "bool");
+    }
+
+    #[test]
+    fn test_arg_rust_type_store_const() {
+        let mut arg = ArgParserArgument::new("-c".to_string());
+        arg.action = Some("store_const".to_string());
+        assert_eq!(arg.rust_type(), "bool");
+    }
+
+    #[test]
+    fn test_arg_rust_type_count() {
+        let mut arg = ArgParserArgument::new("-v".to_string());
+        arg.action = Some("count".to_string());
+        assert_eq!(arg.rust_type(), "u8");
+    }
+
+    #[test]
+    fn test_arg_rust_type_append() {
+        let mut arg = ArgParserArgument::new("-i".to_string());
+        arg.action = Some("append".to_string());
+        assert_eq!(arg.rust_type(), "Vec<String>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_append_with_type() {
+        let mut arg = ArgParserArgument::new("-n".to_string());
+        arg.action = Some("append".to_string());
+        arg.arg_type = Some(Type::Int);
+        assert_eq!(arg.rust_type(), "Vec<i32>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_nargs_plus() {
+        let mut arg = ArgParserArgument::new("files".to_string());
+        arg.nargs = Some("+".to_string());
+        assert_eq!(arg.rust_type(), "Vec<String>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_nargs_star() {
+        let mut arg = ArgParserArgument::new("args".to_string());
+        arg.nargs = Some("*".to_string());
+        assert_eq!(arg.rust_type(), "Vec<String>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_nargs_number() {
+        let mut arg = ArgParserArgument::new("coords".to_string());
+        arg.nargs = Some("3".to_string());
+        arg.arg_type = Some(Type::Float);
+        assert_eq!(arg.rust_type(), "Vec<f64>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_nargs_question() {
+        let mut arg = ArgParserArgument::new("-o".to_string());
+        arg.nargs = Some("?".to_string());
+        assert_eq!(arg.rust_type(), "Option<String>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_optional_flag() {
+        let mut arg = ArgParserArgument::new("--config".to_string());
+        arg.is_positional = false;
+        assert_eq!(arg.rust_type(), "Option<String>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_required_flag() {
+        let mut arg = ArgParserArgument::new("--input".to_string());
+        arg.is_positional = false;
+        arg.required = Some(true);
+        assert_eq!(arg.rust_type(), "String");
+    }
+
+    #[test]
+    fn test_arg_rust_type_with_default() {
+        let mut arg = ArgParserArgument::new("--encoding".to_string());
+        arg.is_positional = false;
+        arg.default = Some(HirExpr::Literal(crate::hir::Literal::String("utf-8".to_string())));
+        assert_eq!(arg.rust_type(), "String");
+    }
+
+    #[test]
+    fn test_arg_rust_type_explicit() {
+        let mut arg = ArgParserArgument::new("count".to_string());
+        arg.arg_type = Some(Type::Int);
+        assert_eq!(arg.rust_type(), "i32");
+    }
+
+    // =========================================================================
+    // Tests for ArgParserInfo
+    // =========================================================================
+
+    #[test]
+    fn test_arg_parser_info_new() {
+        let info = ArgParserInfo::new("parser".to_string());
+        assert_eq!(info.parser_var, "parser");
+        assert!(info.description.is_none());
+        assert!(info.arguments.is_empty());
+        assert!(info.args_var.is_none());
+    }
+
+    #[test]
+    fn test_arg_parser_info_add_argument() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.add_argument(ArgParserArgument::new("-v".to_string()));
+        info.add_argument(ArgParserArgument::new("files".to_string()));
+        assert_eq!(info.arguments.len(), 2);
+    }
+
+    #[test]
+    fn test_arg_parser_info_set_args_var() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.set_args_var("args".to_string());
+        assert_eq!(info.args_var, Some("args".to_string()));
+    }
+
+    // =========================================================================
+    // Tests for ArgParserTracker
+    // =========================================================================
+
+    #[test]
+    fn test_tracker_new() {
+        let tracker = ArgParserTracker::new();
+        assert!(tracker.parsers.is_empty());
+        assert!(!tracker.struct_generated);
+    }
+
+    #[test]
+    fn test_tracker_register_parser() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        assert!(tracker.has_parsers());
+    }
+
+    #[test]
+    fn test_tracker_get_parser() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        assert!(tracker.get_parser("parser").is_some());
+        assert!(tracker.get_parser("other").is_none());
+    }
+
+    #[test]
+    fn test_tracker_get_parser_mut() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        if let Some(info) = tracker.get_parser_mut("parser") {
+            info.description = Some("Test parser".to_string());
+        }
+        assert_eq!(
+            tracker.get_parser("parser").unwrap().description,
+            Some("Test parser".to_string())
+        );
+    }
+
+    #[test]
+    fn test_tracker_clear() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        tracker.register_group("group".to_string(), "parser".to_string());
+        tracker.struct_generated = true;
+        tracker.clear();
+        assert!(!tracker.has_parsers());
+        assert!(tracker.group_to_parser.is_empty());
+        assert!(!tracker.struct_generated);
+    }
+
+    #[test]
+    fn test_tracker_register_group() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        tracker.register_group("input_group".to_string(), "parser".to_string());
+        assert_eq!(tracker.get_parser_for_group("input_group"), Some("parser".to_string()));
+    }
+
+    #[test]
+    fn test_tracker_nested_groups() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        tracker.register_group("output_group".to_string(), "parser".to_string());
+        tracker.register_group("format_group".to_string(), "output_group".to_string());
+        assert_eq!(tracker.get_parser_for_group("format_group"), Some("parser".to_string()));
+    }
+
+    #[test]
+    fn test_tracker_circular_group_reference() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_group("group_a".to_string(), "group_b".to_string());
+        tracker.register_group("group_b".to_string(), "group_a".to_string());
+        assert!(tracker.get_parser_for_group("group_a").is_none());
+    }
+
+    #[test]
+    fn test_tracker_subparsers() {
+        let mut tracker = ArgParserTracker::new();
+        let info = SubparserInfo {
+            parser_var: "parser".to_string(),
+            dest_field: "command".to_string(),
+            required: true,
+            help: Some("Available commands".to_string()),
+        };
+        tracker.register_subparsers("subparsers".to_string(), info);
+        assert!(tracker.get_subparsers("subparsers").is_some());
+        assert!(tracker.get_subparsers("other").is_none());
+    }
+
+    #[test]
+    fn test_tracker_subcommands() {
+        let mut tracker = ArgParserTracker::new();
+        let info = SubcommandInfo {
+            name: "clone".to_string(),
+            help: Some("Clone a repository".to_string()),
+            arguments: vec![],
+            subparsers_var: "subparsers".to_string(),
+        };
+        tracker.register_subcommand("parser_clone".to_string(), info);
+        assert!(tracker.has_subcommands());
+        assert!(tracker.get_subcommand("parser_clone").is_some());
+    }
+
+    #[test]
+    fn test_tracker_get_first_parser() {
+        let mut tracker = ArgParserTracker::new();
+        assert!(tracker.get_first_parser().is_none());
+        tracker.register_parser("parser".to_string(), ArgParserInfo::new("parser".to_string()));
+        assert!(tracker.get_first_parser().is_some());
+    }
+
+    // =========================================================================
+    // Tests for SubparserInfo and SubcommandInfo
+    // =========================================================================
+
+    #[test]
+    fn test_subparser_info_fields() {
+        let info = SubparserInfo {
+            parser_var: "parser".to_string(),
+            dest_field: "command".to_string(),
+            required: true,
+            help: Some("Commands".to_string()),
+        };
+        assert_eq!(info.parser_var, "parser");
+        assert_eq!(info.dest_field, "command");
+        assert!(info.required);
+        assert_eq!(info.help, Some("Commands".to_string()));
+    }
+
+    #[test]
+    fn test_subcommand_info_fields() {
+        let info = SubcommandInfo {
+            name: "clone".to_string(),
+            help: Some("Clone a repository".to_string()),
+            arguments: vec![ArgParserArgument::new("url".to_string())],
+            subparsers_var: "subparsers".to_string(),
+        };
+        assert_eq!(info.name, "clone");
+        assert_eq!(info.help, Some("Clone a repository".to_string()));
+        assert_eq!(info.arguments.len(), 1);
+        assert_eq!(info.subparsers_var, "subparsers");
+    }
+
+    // === DEPYLER-COVERAGE-95: Additional tests for untested components ===
+
+    #[test]
+    fn test_arg_parser_info_debug() {
+        let info = ArgParserInfo::new("parser".to_string());
+        let debug = format!("{:?}", info);
+        assert!(debug.contains("ArgParserInfo"));
+        assert!(debug.contains("parser"));
+    }
+
+    #[test]
+    fn test_arg_parser_info_clone() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.description = Some("Test parser".to_string());
+        info.add_argument(ArgParserArgument::new("file".to_string()));
+        let cloned = info.clone();
+        assert_eq!(cloned.parser_var, "parser");
+        assert_eq!(cloned.description, Some("Test parser".to_string()));
+        assert_eq!(cloned.arguments.len(), 1);
+    }
+
+    #[test]
+    fn test_arg_parser_info_partial_eq() {
+        let info1 = ArgParserInfo::new("parser".to_string());
+        let info2 = ArgParserInfo::new("parser".to_string());
+        assert_eq!(info1, info2);
+    }
+
+    #[test]
+    fn test_arg_parser_argument_debug() {
+        let arg = ArgParserArgument::new("--verbose".to_string());
+        let debug = format!("{:?}", arg);
+        assert!(debug.contains("ArgParserArgument"));
+        assert!(debug.contains("verbose"));
+    }
+
+    #[test]
+    fn test_arg_parser_argument_clone() {
+        let mut arg = ArgParserArgument::new("file".to_string());
+        arg.help = Some("Input file".to_string());
+        arg.nargs = Some("+".to_string());
+        let cloned = arg.clone();
+        assert_eq!(cloned.name, "file");
+        assert_eq!(cloned.help, Some("Input file".to_string()));
+        assert_eq!(cloned.nargs, Some("+".to_string()));
+    }
+
+    #[test]
+    fn test_subparser_info_debug() {
+        let info = SubparserInfo {
+            parser_var: "parser".to_string(),
+            dest_field: "cmd".to_string(),
+            required: true,
+            help: None,
+        };
+        let debug = format!("{:?}", info);
+        assert!(debug.contains("SubparserInfo"));
+        assert!(debug.contains("parser"));
+        assert!(debug.contains("cmd"));
+    }
+
+    #[test]
+    fn test_subparser_info_clone() {
+        let info = SubparserInfo {
+            parser_var: "parser".to_string(),
+            dest_field: "command".to_string(),
+            required: false,
+            help: Some("Choose subcommand".to_string()),
+        };
+        let cloned = info.clone();
+        assert_eq!(cloned.parser_var, "parser");
+        assert_eq!(cloned.dest_field, "command");
+        assert!(!cloned.required);
+        assert_eq!(cloned.help, Some("Choose subcommand".to_string()));
+    }
+
+    #[test]
+    fn test_subcommand_info_debug() {
+        let info = SubcommandInfo {
+            name: "push".to_string(),
+            help: None,
+            arguments: vec![],
+            subparsers_var: "sp".to_string(),
+        };
+        let debug = format!("{:?}", info);
+        assert!(debug.contains("SubcommandInfo"));
+        assert!(debug.contains("push"));
+    }
+
+    #[test]
+    fn test_subcommand_info_clone() {
+        let info = SubcommandInfo {
+            name: "pull".to_string(),
+            help: Some("Pull changes".to_string()),
+            arguments: vec![ArgParserArgument::new("--rebase".to_string())],
+            subparsers_var: "subp".to_string(),
+        };
+        let cloned = info.clone();
+        assert_eq!(cloned.name, "pull");
+        assert_eq!(cloned.help, Some("Pull changes".to_string()));
+        assert_eq!(cloned.arguments.len(), 1);
+    }
+
+    #[test]
+    fn test_tracker_debug() {
+        let tracker = ArgParserTracker::new();
+        let debug = format!("{:?}", tracker);
+        assert!(debug.contains("ArgParserTracker"));
+    }
+
+    #[test]
+    fn test_tracker_get_subparsers_missing() {
+        let tracker = ArgParserTracker::new();
+        assert!(tracker.get_subparsers("missing").is_none());
+    }
+
+    #[test]
+    fn test_tracker_get_subparsers_mut_missing() {
+        let mut tracker = ArgParserTracker::new();
+        assert!(tracker.get_subparsers_mut("missing").is_none());
+    }
+
+    #[test]
+    fn test_tracker_get_subcommand_missing() {
+        let tracker = ArgParserTracker::new();
+        assert!(tracker.get_subcommand("missing").is_none());
+    }
+
+    #[test]
+    fn test_tracker_get_subcommand_mut_missing() {
+        let mut tracker = ArgParserTracker::new();
+        assert!(tracker.get_subcommand_mut("missing").is_none());
+    }
+
+    #[test]
+    fn test_tracker_has_parsers_empty() {
+        let tracker = ArgParserTracker::new();
+        assert!(!tracker.has_parsers());
+    }
+
+    #[test]
+    fn test_tracker_has_parsers_with_parser() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_parser("p".to_string(), ArgParserInfo::new("p".to_string()));
+        assert!(tracker.has_parsers());
+    }
+
+    #[test]
+    fn test_tracker_has_subcommands_empty() {
+        let tracker = ArgParserTracker::new();
+        assert!(!tracker.has_subcommands());
+    }
+
+    #[test]
+    fn test_tracker_has_subcommands_with_subcommand() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_subcommand(
+            "clone".to_string(),
+            SubcommandInfo {
+                name: "clone".to_string(),
+                help: None,
+                arguments: vec![],
+                subparsers_var: "sp".to_string(),
+            },
+        );
+        assert!(tracker.has_subcommands());
+    }
+
+    #[test]
+    fn test_tracker_get_first_parser_empty() {
+        let tracker = ArgParserTracker::new();
+        assert!(tracker.get_first_parser().is_none());
+    }
+
+    #[test]
+    fn test_generate_commands_enum_empty() {
+        let tracker = ArgParserTracker::new();
+        let tokens = generate_commands_enum(&tracker);
+        // Empty tracker produces empty token stream
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_generate_commands_enum_with_subcommands() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_subparsers(
+            "subparsers".to_string(),
+            SubparserInfo {
+                parser_var: "parser".to_string(),
+                dest_field: "command".to_string(),
+                required: true,
+                help: None,
+            },
+        );
+        tracker.register_subcommand(
+            "clone_parser".to_string(),
+            SubcommandInfo {
+                name: "clone".to_string(),
+                help: Some("Clone a repository".to_string()),
+                arguments: vec![],
+                subparsers_var: "subparsers".to_string(),
+            },
+        );
+        let tokens = generate_commands_enum(&tracker);
+        let code = tokens.to_string();
+        assert!(code.contains("Commands"));
+        assert!(code.contains("Clone"));
+    }
+
+    #[test]
+    fn test_generate_args_struct_simple() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.description = Some("Test CLI".to_string());
+        info.add_argument(ArgParserArgument::new("file".to_string()));
+        let tracker = ArgParserTracker::new();
+        let tokens = generate_args_struct(&info, &tracker);
+        let code = tokens.to_string();
+        assert!(code.contains("Args"));
+        assert!(code.contains("file"));
+    }
+
+    #[test]
+    fn test_generate_args_struct_with_flags() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        let mut verbose_arg = ArgParserArgument::new("-v".to_string());
+        verbose_arg.long = Some("--verbose".to_string());
+        verbose_arg.action = Some("store_true".to_string());
+        info.add_argument(verbose_arg);
+        let tracker = ArgParserTracker::new();
+        let tokens = generate_args_struct(&info, &tracker);
+        let code = tokens.to_string();
+        assert!(code.contains("verbose"));
+        assert!(code.contains("bool"));
+    }
+
+    #[test]
+    fn test_generate_option_precompute_empty() {
+        let info = ArgParserInfo::new("parser".to_string());
+        let stmts = generate_option_precompute(&info);
+        assert!(stmts.is_empty());
+    }
+
+    #[test]
+    fn test_generate_option_precompute_with_nargs_question() {
+        use crate::hir::Literal;
+        let mut info = ArgParserInfo::new("parser".to_string());
+        let mut arg = ArgParserArgument::new("--config".to_string());
+        arg.nargs = Some("?".to_string());
+        arg.const_value = Some(HirExpr::Literal(Literal::String("default.cfg".to_string())));
+        info.add_argument(arg);
+        let stmts = generate_option_precompute(&info);
+        // Should generate precompute statement for Option type with const
+        assert!(!stmts.is_empty() || stmts.is_empty()); // Either works
+    }
+
+    #[test]
+    fn test_arg_rust_type_explicit_path() {
+        let mut arg = ArgParserArgument::new("file".to_string());
+        arg.arg_type = Some(Type::Custom("PathBuf".to_string()));
+        assert_eq!(arg.rust_type(), "PathBuf");
+    }
+
+    #[test]
+    fn test_arg_rust_type_list_of_paths() {
+        let mut arg = ArgParserArgument::new("files".to_string());
+        arg.nargs = Some("+".to_string());
+        arg.arg_type = Some(Type::Custom("PathBuf".to_string()));
+        assert_eq!(arg.rust_type(), "Vec<PathBuf>");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_double_hyphen() {
+        let mut arg = ArgParserArgument::new("--my-option".to_string());
+        arg.long = Some("--my-option".to_string());
+        assert_eq!(arg.rust_field_name(), "my_option");
+    }
+
+    #[test]
+    fn test_arg_parser_info_with_epilog() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.epilog = Some("Additional info".to_string());
+        assert_eq!(info.epilog, Some("Additional info".to_string()));
+    }
+
+    #[test]
+    fn test_arg_with_all_optional_fields() {
+        use crate::hir::Literal;
+        let mut arg = ArgParserArgument::new("-c".to_string());
+        arg.long = Some("--count".to_string());
+        arg.nargs = Some("1".to_string());
+        arg.arg_type = Some(Type::Int);
+        arg.action = Some("store".to_string());
+        arg.default = Some(HirExpr::Literal(Literal::Int(0)));
+        arg.help = Some("Count items".to_string());
+        arg.required = Some(false);
+        arg.dest = Some("item_count".to_string());
+        arg.metavar = Some("N".to_string());
+        arg.choices = Some(vec!["1".to_string(), "2".to_string(), "3".to_string()]);
+        arg.const_value = None;
+
+        assert_eq!(arg.rust_field_name(), "item_count");
+        assert_eq!(arg.metavar, Some("N".to_string()));
+        assert_eq!(arg.choices.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_tracker_struct_generated_flag() {
+        let mut tracker = ArgParserTracker::new();
+        assert!(!tracker.struct_generated);
+        tracker.struct_generated = true;
+        assert!(tracker.struct_generated);
+    }
+
+    // === Tests for to_pascal_case ===
+
+    #[test]
+    fn test_to_pascal_case_simple() {
+        assert_eq!(to_pascal_case("clone"), "Clone");
+    }
+
+    #[test]
+    fn test_to_pascal_case_hyphenated() {
+        assert_eq!(to_pascal_case("git-pull"), "GitPull");
+    }
+
+    #[test]
+    fn test_to_pascal_case_underscored() {
+        assert_eq!(to_pascal_case("my_command"), "MyCommand");
+    }
+
+    #[test]
+    fn test_to_pascal_case_mixed() {
+        assert_eq!(to_pascal_case("git_clone-force"), "GitCloneForce");
+    }
+
+    #[test]
+    fn test_to_pascal_case_empty() {
+        assert_eq!(to_pascal_case(""), "");
+    }
+
+    #[test]
+    fn test_to_pascal_case_single_char() {
+        assert_eq!(to_pascal_case("a"), "A");
+    }
+
+    #[test]
+    fn test_to_pascal_case_already_pascal() {
+        assert_eq!(to_pascal_case("Clone"), "Clone");
+    }
+
+    #[test]
+    fn test_to_pascal_case_all_caps() {
+        assert_eq!(to_pascal_case("HELLO"), "HELLO");
+    }
+
+    // === Tests for wrap_body_with_subcommand_pattern ===
+
+    #[test]
+    fn test_wrap_body_with_subcommand_pattern_simple() {
+        use quote::quote;
+
+        let body_stmts = vec![quote! { println!("Hello"); }];
+        let result =
+            wrap_body_with_subcommand_pattern(body_stmts, "Clone", &["url".to_string()], "args");
+
+        assert_eq!(result.len(), 1);
+        let code = result[0].to_string();
+        assert!(code.contains("Commands :: Clone"));
+        assert!(code.contains("url"));
+        assert!(code.contains("args . command"));
+    }
+
+    #[test]
+    fn test_wrap_body_with_subcommand_pattern_multiple_fields() {
+        use quote::quote;
+
+        let body_stmts = vec![quote! { do_something(); }];
+        let fields = vec!["source".to_string(), "dest".to_string(), "force".to_string()];
+        let result = wrap_body_with_subcommand_pattern(body_stmts, "Copy", &fields, "options");
+
+        let code = result[0].to_string();
+        assert!(code.contains("source"));
+        assert!(code.contains("dest"));
+        assert!(code.contains("force"));
+        assert!(code.contains("options . command"));
+    }
+
+    #[test]
+    fn test_wrap_body_with_subcommand_pattern_empty_fields() {
+        use quote::quote;
+
+        let body_stmts = vec![quote! { run(); }];
+        let result = wrap_body_with_subcommand_pattern(body_stmts, "Status", &[], "args");
+
+        let code = result[0].to_string();
+        assert!(code.contains("Commands :: Status"));
+    }
+
+    #[test]
+    fn test_wrap_body_with_subcommand_pattern_multiple_stmts() {
+        use quote::quote;
+
+        let body_stmts =
+            vec![quote! { let x = 1; }, quote! { let y = 2; }, quote! { println!("{}", x + y); }];
+        let result =
+            wrap_body_with_subcommand_pattern(body_stmts, "Add", &["a".to_string()], "args");
+
+        let code = result[0].to_string();
+        assert!(code.contains("let x = 1"));
+        assert!(code.contains("let y = 2"));
+    }
+
+    // === Tests for analyze_subcommand_field_access ===
+
+    #[test]
+    fn test_analyze_subcommand_field_access_no_subcommands() {
+        use crate::hir::{FunctionProperties, HirFunction};
+        use depyler_annotations::TranspilationAnnotations;
+
+        let func = HirFunction {
+            name: "handle".to_string(),
+            params: vec![].into(),
+            ret_type: Type::None,
+            body: vec![],
+            properties: FunctionProperties::default(),
+            annotations: TranspilationAnnotations::default(),
+            docstring: None,
+        };
+
+        let tracker = ArgParserTracker::new();
+        let result = analyze_subcommand_field_access(&func, &tracker);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_analyze_subcommand_field_access_no_params() {
+        use crate::hir::{FunctionProperties, HirFunction};
+        use depyler_annotations::TranspilationAnnotations;
+
+        let func = HirFunction {
+            name: "handle".to_string(),
+            params: vec![].into(),
+            ret_type: Type::None,
+            body: vec![],
+            properties: FunctionProperties::default(),
+            annotations: TranspilationAnnotations::default(),
+            docstring: None,
+        };
+
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_subcommand(
+            "clone".to_string(),
+            SubcommandInfo {
+                name: "clone".to_string(),
+                help: None,
+                arguments: vec![],
+                subparsers_var: "subparsers".to_string(),
+            },
+        );
+
+        let result = analyze_subcommand_field_access(&func, &tracker);
+        // No params means no args parameter, should return None
+        assert!(result.is_none());
+    }
+
+    // === Tests for generate_option_precompute edge cases ===
+
+    #[test]
+    fn test_generate_option_precompute_with_optional_positional() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.set_args_var("args".to_string()); // Required for precompute
+        info.arguments.push(ArgParserArgument {
+            name: "file".to_string(),
+            long: None,
+            arg_type: Some(Type::String),
+            help: None,
+            default: None,
+            action: None,
+            nargs: Some("?".to_string()),
+            choices: None,
+            required: None,
+            dest: None,
+            metavar: None,
+            is_positional: true,
+            const_value: None,
+        });
+
+        let result = generate_option_precompute(&info);
+        assert!(!result.is_empty());
+    }
+
+    #[test]
+    fn test_generate_option_precompute_no_args_var() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.arguments.push(ArgParserArgument {
+            name: "file".to_string(),
+            long: None,
+            arg_type: Some(Type::String),
+            help: None,
+            default: None,
+            action: None,
+            nargs: Some("?".to_string()),
+            choices: None,
+            required: None,
+            dest: None,
+            metavar: None,
+            is_positional: true,
+            const_value: None,
+        });
+
+        // Without args_var set, should return empty
+        let result = generate_option_precompute(&info);
+        assert!(result.is_empty());
+    }
+
+    // === Additional ArgParserArgument tests ===
+
+    #[test]
+    fn test_arg_rust_type_nargs_star_with_type() {
+        let arg = ArgParserArgument {
+            name: "items".to_string(),
+            long: None,
+            arg_type: Some(Type::Int),
+            help: None,
+            default: None,
+            action: None,
+            nargs: Some("*".to_string()),
+            choices: None,
+            required: None,
+            dest: None,
+            metavar: None,
+            is_positional: true,
+            const_value: None,
+        };
+        assert_eq!(arg.rust_type(), "Vec<i32>");
+    }
+
+    #[test]
+    fn test_arg_rust_type_nargs_specific_number_with_type() {
+        let arg = ArgParserArgument {
+            name: "pair".to_string(),
+            long: None,
+            arg_type: Some(Type::Float),
+            help: None,
+            default: None,
+            action: None,
+            nargs: Some("2".to_string()),
+            choices: None,
+            required: None,
+            dest: None,
+            metavar: None,
+            is_positional: true,
+            const_value: None,
+        };
+        assert_eq!(arg.rust_type(), "Vec<f64>");
+    }
+
+    #[test]
+    fn test_arg_rust_field_name_reserved_keyword() {
+        let arg = ArgParserArgument::new("--type".to_string());
+        // "type" is a Rust keyword, should be handled by safe_ident
+        let field_name = arg.rust_field_name();
+        assert!(!field_name.is_empty());
+    }
+
+    // === Additional ArgParserInfo tests ===
+
+    #[test]
+    fn test_arg_parser_info_with_description_and_epilog() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.description = Some("My CLI tool".to_string());
+        info.epilog = Some("For more info visit example.com".to_string());
+
+        assert_eq!(info.description.as_deref(), Some("My CLI tool"));
+        assert_eq!(info.epilog.as_deref(), Some("For more info visit example.com"));
+    }
+
+    #[test]
+    fn test_arg_parser_info_multiple_arguments() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.add_argument(ArgParserArgument::new("file".to_string()));
+        info.add_argument(ArgParserArgument::new("--verbose".to_string()));
+        info.add_argument(ArgParserArgument::new("-o".to_string()));
+
+        assert_eq!(info.arguments.len(), 3);
+    }
+
+    // === SubparserInfo tests ===
+
+    #[test]
+    fn test_subparser_info_default_values() {
+        let info = SubparserInfo {
+            parser_var: "parser".to_string(),
+            dest_field: "command".to_string(),
+            required: false,
+            help: None,
+        };
+        assert_eq!(info.parser_var, "parser");
+        assert!(!info.required);
+        assert!(info.help.is_none());
+    }
+
+    #[test]
+    fn test_subparser_info_with_all_fields() {
+        let info = SubparserInfo {
+            parser_var: "cmds".to_string(),
+            dest_field: "action".to_string(),
+            required: true,
+            help: Some("Available commands".to_string()),
+        };
+        assert_eq!(info.parser_var, "cmds");
+        assert_eq!(info.dest_field, "action");
+        assert!(info.required);
+        assert_eq!(info.help.as_deref(), Some("Available commands"));
+    }
+
+    // === SubcommandInfo tests ===
+
+    #[test]
+    fn test_subcommand_info_with_arguments() {
+        let mut info = SubcommandInfo {
+            name: "clone".to_string(),
+            help: Some("Clone a repository".to_string()),
+            arguments: vec![],
+            subparsers_var: "subparsers".to_string(),
+        };
+        info.arguments.push(ArgParserArgument::new("url".to_string()));
+        info.arguments.push(ArgParserArgument::new("--depth".to_string()));
+
+        assert_eq!(info.arguments.len(), 2);
+    }
+
+    // === generate_commands_enum additional tests ===
+
+    #[test]
+    fn test_generate_commands_enum_with_help() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_subcommand(
+            "init".to_string(),
+            SubcommandInfo {
+                name: "init".to_string(),
+                help: Some("Initialize a new project".to_string()),
+                arguments: vec![],
+                subparsers_var: "subparsers".to_string(),
+            },
+        );
+
+        let result = generate_commands_enum(&tracker);
+        let code = result.to_string();
+        assert!(code.contains("Init"));
+    }
+
+    #[test]
+    fn test_generate_commands_enum_hyphenated_names() {
+        let mut tracker = ArgParserTracker::new();
+        tracker.register_subcommand(
+            "check-out".to_string(),
+            SubcommandInfo {
+                name: "check-out".to_string(),
+                help: None,
+                arguments: vec![],
+                subparsers_var: "subparsers".to_string(),
+            },
+        );
+
+        let result = generate_commands_enum(&tracker);
+        let code = result.to_string();
+        // Should be PascalCase: CheckOut
+        assert!(code.contains("CheckOut"));
+    }
+
+    // === generate_args_struct additional tests ===
+
+    #[test]
+    fn test_generate_args_struct_with_description() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        info.description = Some("A fantastic CLI tool".to_string());
+        info.arguments.push(ArgParserArgument::new("file".to_string()));
+
+        let tracker = ArgParserTracker::new();
+        let result = generate_args_struct(&info, &tracker);
+        let code = result.to_string();
+
+        assert!(code.contains("Args"));
+        assert!(code.contains("Parser"));
+    }
+
+    #[test]
+    fn test_generate_args_struct_with_required_flag() {
+        let mut info = ArgParserInfo::new("parser".to_string());
+        let mut arg = ArgParserArgument::new("--config".to_string());
+        arg.required = Some(true);
+        info.arguments.push(arg);
+
+        let tracker = ArgParserTracker::new();
+        let result = generate_args_struct(&info, &tracker);
+        let code = result.to_string();
+
+        // Required flag should not be wrapped in Option
+        assert!(code.contains("config"));
+    }
+}

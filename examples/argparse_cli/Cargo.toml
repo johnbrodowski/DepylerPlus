@@ -1,0 +1,10 @@
+[package]
+name = "test_type_inference"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "test_type_inference.rs"
+
+[dev-dependencies]
+quickcheck = "1"
