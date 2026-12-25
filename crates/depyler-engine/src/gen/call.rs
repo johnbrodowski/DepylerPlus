@@ -441,7 +441,21 @@ impl Gen {
                 self.call_attribute(E::atom(some, *inner), name, args, whole, want)
             }
             Ty::Class(c) => {
+                if self.class(c).is_testcase && self.method(c, name).is_none() {
+                    if let Some(made) = self.testcase_method(name, &args, offset)? {
+                        return Ok(made);
+                    }
+                }
                 if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
+                    if let Some(base) = self.class(c).builtin_base.clone() {
+                        let (inner_code, inner_ty) = match base.as_str() {
+                            "str" => (format!("{}.__inner().get()", obj.head()), Ty::Str),
+                            "int" => (format!("{}.__inner().get()", obj.head()), Ty::Int),
+                            "dict" => (format!("{}.__inner().clone()", obj.head()), dict(Ty::Any, Ty::Any)),
+                            _ => (format!("{}.__inner().clone()", obj.head()), list(Ty::Any)),
+                        };
+                        return self.library_method(E::atom(inner_code, inner_ty.clone()), inner_ty, name, args, whole, want);
+                    }
                     self.stub_method(c, name);
                 }
                 if let Some(id) = self.method(c, name).filter(|i| self.m.funcs[*i].kind != FnKind::Property) {
@@ -466,6 +480,56 @@ impl Gen {
             Ty::Ext(path) => self.layer_method(obj, &path, name, args, offset),
             ty => self.library_method(obj, ty, name, args, whole, want),
         }
+    }
+
+    fn testcase_method(&mut self, name: &str, args: &[Arg], offset: u32) -> R<Option<E>> {
+        let g = builtins::Given::new(
+            args.iter()
+                .map(|a| Arg {
+                    value: match &a.value {
+                        ArgValue::Written(e) => ArgValue::Written(e),
+                        ArgValue::Done(e) => ArgValue::Done(e.clone()),
+                    },
+                    star: a.star,
+                    name: a.name.clone(),
+                    spread: a.spread,
+                })
+                .collect(),
+            offset,
+        );
+        let fail = |gen: &mut Gen, msg: &str| gen.throw(&format!("py::Exc::new(\"AssertionError\", &{msg})"));
+        let code = match name {
+            "assertEqual" | "assertNotEqual" => {
+                let a = self.arg_as(g.need(0)?, &Ty::Any)?.own();
+                let b = self.arg_as(g.need(1)?, &Ty::Any)?.own();
+                let cond = if name == "assertEqual" { format!("!py::eq(&__a, &__b)") } else { format!("py::eq(&__a, &__b)") };
+                let op = if name == "assertEqual" { "!=" } else { "==" };
+                let err = fail(self, &format!("format!(\"{{}} {op} {{}}\", py::repr(&__a), py::repr(&__b))"));
+                format!("{{ let (__a, __b) = ({a}, {b}); if {cond} {{ {err}; }} }}")
+            }
+            "assertTrue" | "assertFalse" => {
+                let a = self.arg_as(g.need(0)?, &Ty::Any)?.own();
+                let cond = if name == "assertTrue" { "!py::truthy(&__a)" } else { "py::truthy(&__a)" };
+                let err = fail(self, &format!("format!(\"{name} failed: {{}}\", py::repr(&__a))"));
+                format!("{{ let __a = {a}; if {cond} {{ {err}; }} }}")
+            }
+            "assertIsNone" | "assertIsNotNone" => {
+                let a = self.arg_as(g.need(0)?, &Ty::Any)?.own();
+                let cond = if name == "assertIsNone" { "!matches!(__a, py::Value::None)" } else { "matches!(__a, py::Value::None)" };
+                let err = fail(self, &format!("format!(\"{name} failed: {{}}\", py::repr(&__a))"));
+                format!("{{ let __a = {a}; if {cond} {{ {err}; }} }}")
+            }
+            "assertIn" | "assertNotIn" => {
+                let a = self.arg_as(g.need(0)?, &Ty::Any)?.own();
+                let b = self.arg_as(g.need(1)?, &Ty::Any)?.own();
+                let has = self.up("py::contains(&__b, &__a)");
+                let cond = if name == "assertIn" { format!("!({has})") } else { has };
+                let err = fail(self, &format!("format!(\"{name} failed\")"));
+                format!("{{ let (__a, __b) = ({a}, {b}); if {cond} {{ {err}; }} }}")
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(E::atom(code, Ty::None)))
     }
 
     fn call_on_class(&mut self, c: usize, name: &str, mut args: Vec<Arg>, offset: u32) -> R<E> {
@@ -583,6 +647,25 @@ impl Gen {
         if self.class(class).exc_base.is_some() {
             let values = args.iter().map(|a| Ok(self.arg_as(a, &Ty::Any)?.own())).collect::<R<Vec<String>>>()?;
             return Ok(E::atom(self.up(&format!("{name}(vec![{}])", values.join(", "))), ty));
+        }
+        if let Some(base) = self.class(class).builtin_base.clone() {
+            return match base.as_str() {
+                "str" => {
+                    let v = match args.first() {
+                        Some(a) => self.arg_as(a, &Ty::Str)?.own(),
+                        None => "py::s(\"\")".to_string(),
+                    };
+                    Ok(E::atom(self.up(&format!("{name}({v})")), ty))
+                }
+                "int" => {
+                    let v = match args.first() {
+                        Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                        None => "0i64".to_string(),
+                    };
+                    Ok(E::atom(self.up(&format!("{name}({v})")), ty))
+                }
+                _ => Ok(E::atom(self.up(&format!("{name}()")), ty)),
+            };
         }
         if !args.is_empty() {
             return self.no(offset, "arguments for a class without __init__");

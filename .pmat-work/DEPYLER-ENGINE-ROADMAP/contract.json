@@ -1,0 +1,21 @@
+{
+  "ticket": "DEPYLER-ENGINE-ROADMAP",
+  "title": "Quick wins (tempfile, field widening, unittest.TestCase), multi-file local imports, and built-in subclassing in depyler-engine",
+  "requires": [
+    "Python programs using tempfile.gettempdir, polymorphic field updates, unittest.TestCase, multi-file local module imports, or subclassing built-in types (str, dict, list)"
+  ],
+  "ensures": [
+    "tempfile.gettempdir() returns the system temp directory matching Python's stdlib behavior",
+    "Fields assigned None on initial paths and non-None values on later paths widen cleanly without spurious TypeError: expected None",
+    "unittest.TestCase subclasses and assert methods (assertEqual, assertTrue, assertFalse, assertRaises, etc.) convert and execute",
+    "Multi-file Python projects importing sibling local .py modules resolve and compile end-to-end",
+    "Classes subclassing built-in str/dict/list embed the underlying value, forward methods/operators, and satisfy isinstance checks",
+    "All 25 existing depyler-engine tests continue to pass with zero regressions"
+  ],
+  "invariants": [
+    "Existing fix/transpile-experiment and depyler-plus branches remain untouched",
+    "Unsupported features still report exact line numbers rather than silently miscompiling",
+    "64-bit integer overflow checks remain enforced"
+  ],
+  "verification": "cargo test --offline -p depyler-engine + mini_excel.py + tiny.py + multi-file project + lispy.py"
+}

@@ -20,9 +20,8 @@ fn main() -> ExitCode {
     };
     let output = output.unwrap_or_else(|| input.strip_suffix(".py").unwrap_or(&input).to_string() + ".rs");
     let libraries = std::env::var_os("DEPYLER_LAYERS").map(PathBuf::from);
-    let done = std::fs::read_to_string(&input)
+    let done = depyler_engine::convert_file(Path::new(&input), libraries.as_deref())
         .map_err(|e| e.to_string())
-        .and_then(|source| depyler_engine::convert(&source, libraries.as_deref()).map_err(|e| e.to_string()))
         .and_then(|made| made.write(Path::new(&input), Path::new(&output)).map_err(|e| e.to_string()));
     match done {
         Ok(()) => ExitCode::SUCCESS,

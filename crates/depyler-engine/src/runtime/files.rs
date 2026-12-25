@@ -318,6 +318,12 @@ pub fn os_dirname(name: &Str) -> Str {
 pub fn os_basename(name: &Str) -> Str {
     Str::from(&name[os_cut(name)..])
 }
+pub fn tempfile_gettempdir() -> Str {
+    let p = std::env::temp_dir();
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    Str::from(if trimmed.is_empty() || trimmed.ends_with(':') { s.as_ref() } else { trimmed })
+}
 pub fn os_splitext(name: &Str) -> (Str, Str) {
     let base = os_cut(name);
     let start = base + name[base..].len() - name[base..].trim_start_matches('.').len();

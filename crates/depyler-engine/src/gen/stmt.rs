@@ -409,6 +409,22 @@ impl Gen {
                 let made = self.call_method(obj, c, "__setitem__", id, vec![Arg::done(key), Arg::done(value)], offset)?;
                 Ok(format!("{};", made.code))
             }
+            Ty::Class(c) if self.class(c).builtin_base.is_some() => {
+                let base = self.class(c).builtin_base.clone().unwrap_or_default();
+                match base.as_str() {
+                    "dict" => {
+                        let k = self.as_type(slice, &Ty::Any)?;
+                        let v = self.coerce(value, &Ty::Any)?;
+                        Ok(format!("{}.__inner().put({}, {});", obj.head(), k.own(), v.own()))
+                    }
+                    "list" => {
+                        let i = self.as_type(slice, &Ty::Int)?;
+                        let v = self.coerce(value, &Ty::Any)?;
+                        Ok(format!("{};", self.up(&format!("{}.__inner().set({}, {})", obj.head(), i.own(), v.own()))))
+                    }
+                    _ => self.no(offset, format!("assigning into {}", self.class(c).name)),
+                }
+            }
             other => self.no(offset, format!("assigning into {}", self.show(&other))),
         }
     }
@@ -1078,6 +1094,25 @@ impl Gen {
         Ok(format!("{{\n{}}}", made?))
     }
     fn with_parts(&mut self, x: &'static ast::StmtWith) -> R<String> {
+        if x.items.len() == 1 {
+            if let Expr::Call(call) = &x.items[0].context_expr {
+                if let Expr::Attribute(attr) = &*call.func {
+                    if attr.attr.as_str() == "assertRaises" {
+                        let exc_name = call.args.first().and_then(name_of).unwrap_or("Exception").to_string();
+                        let label = self.temp("try");
+                        let exc = self.temp("exc");
+                        self.cx.frames.push(Frame { kind: FrameKind::Try, label: label.clone(), used: [false; 3], flag: None });
+                        let body = self.block(&x.body)?;
+                        self.cx.frames.pop();
+                        let miss = self.throw(&format!("py::Exc::new(\"AssertionError\", \"{exc_name} not raised\")"));
+                        let rethrow = self.throw(&exc);
+                        return Ok(format!(
+                            "match '{label}: {{\n{body}Ok::<(), py::Exc>(())\n}} {{\nOk(()) => {{ {miss}; }}\nErr({exc}) if {exc}.is({exc_name:?}) => {{}}\nErr({exc}) => {{ {rethrow}; }}\n}}"
+                        ));
+                    }
+                }
+            }
+        }
         let mut out = String::new();
         for item in &x.items {
             let made = self.value(&item.context_expr)?;

@@ -88,6 +88,15 @@ impl Gen {
                 let made = self.call_method(e, c, "__iter__", id, Vec::new(), offset)?;
                 return self.iter_of(made, offset);
             }
+            Ty::Class(c) if self.class(c).builtin_base.is_some() => {
+                let base = self.class(c).builtin_base.clone().unwrap_or_default();
+                match base.as_str() {
+                    "str" => (format!("{}.__inner().get().iter()", e.head()), Ty::Str),
+                    "dict" => (format!("{}.__inner().iter()", e.head()), Ty::Any),
+                    "list" => (format!("{}.__inner().iter()", e.head()), Ty::Any),
+                    _ => return self.no(offset, format!("looping over {}", self.class(c).name)),
+                }
+            }
             Ty::Ext(path) => return self.layer_iter(e, &path, offset),
             other => return self.no(offset, format!("looping over {}", self.show(&other))),
         })
@@ -608,7 +617,11 @@ impl Gen {
                     Ty::Any => E::atom(self.up(&format!("{}.length()", e.head())), Ty::Int),
                     Ty::Class(c) => match self.method(c, "__len__") {
                         Some(id) => self.call_method(e, c, "__len__", id, Vec::new(), g.offset)?,
-                        None => return self.no(g.offset, "len() of this object"),
+                        None => match self.class(c).builtin_base.as_deref() {
+                            Some("str") => E::atom(format!("{}.__inner().get().length()", e.head()), Ty::Int),
+                            Some("dict" | "list") => E::atom(format!("{}.__inner().length()", e.head()), Ty::Int),
+                            _ => return self.no(g.offset, "len() of this object"),
+                        },
                     },
                     Ty::Type(c) => E::atom(format!("({}::all().len() as i64)", self.rust(&Ty::Class(c))), Ty::Int),
                     _ => E::atom(format!("{}.length()", e.head()), Ty::Int),
@@ -763,6 +776,10 @@ impl Gen {
             "callable" => {
                 let e = first(self)?;
                 E::atom(matches!(self.t.see(&e.ty), Ty::Func(..) | Ty::Type(_)).to_string(), Ty::Bool)
+            }
+            "type" => {
+                let e = first(self)?;
+                E::atom(format!("py::Str::from(format!(\"<class '{{}}'>\", py::type_name({})))", typed_ref(&e)), Ty::Str)
             }
             "format" => {
                 let e = first(self)?;

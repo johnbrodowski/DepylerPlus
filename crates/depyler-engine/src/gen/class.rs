@@ -247,6 +247,13 @@ impl Gen {
             let body = make + &store("args".to_string());
             return format!("pub fn {new}(args: Vec<py::Value>) -> py::Res<{name}> {{\n{body}Ok(__obj)\n}}\n");
         }
+        if let Some(base) = self.class(class).builtin_base.clone() {
+            return match base.as_str() {
+                "str" => format!("pub fn {new}(v: py::Str) -> py::Res<{name}> {{\n{make}__obj.__inner().set(v);\nOk(__obj)\n}}\n"),
+                "int" => format!("pub fn {new}(v: i64) -> py::Res<{name}> {{\n{make}__obj.__inner().set(v);\nOk(__obj)\n}}\n"),
+                _ => format!("pub fn {new}() -> py::Res<{name}> {{\n{make}Ok(__obj)\n}}\n"),
+            };
+        }
         format!("pub fn {new}() -> py::Res<{name}> {{\n{make}Ok(__obj)\n}}\n")
     }
 
@@ -288,6 +295,12 @@ impl Gen {
         if self.class(class).exc_base.is_some() {
             return "{\nlet args: Vec<String> = self.exc_args().get().iter().map(|v| py::Py::repr(&v)).collect();\nformat!(\"{}({})\", py::Object::class_name(self), args.join(\", \"))\n}".to_string();
         }
+        if let Some(base) = &self.class(class).builtin_base {
+            return match base.as_str() {
+                "str" | "int" => "py::Py::repr(&self.__inner().get())".to_string(),
+                _ => "py::Py::repr(self.__inner())".to_string(),
+            };
+        }
         if self.is_data(class) {
             let parts: Vec<String> = self
                 .field_names(class)
@@ -303,6 +316,14 @@ impl Gen {
         if let Some(call) = self.ask(class, "__str__") {
             return format!("py::Py::py_str(&{call})");
         }
+        if let Some(base) = &self.class(class).builtin_base {
+            if self.method(class, "__repr__").is_none() {
+                return match base.as_str() {
+                    "str" | "int" => "py::Py::py_str(&self.__inner().get())".to_string(),
+                    _ => "py::Py::py_str(self.__inner())".to_string(),
+                };
+            }
+        }
         match &self.class(class).exc_base {
             Some(base) if self.method(class, "__repr__").is_none() => format!("py::exc_text({base:?}, &self.exc_args().get().0)"),
             _ => "py::Object::obj_repr(self)".to_string(),
@@ -312,6 +333,14 @@ impl Gen {
     fn truth_of(&self, class: usize) -> String {
         if let Some(call) = self.ask(class, "__bool__") {
             return format!("py::Py::truthy(&{call})");
+        }
+        if let Some(base) = &self.class(class).builtin_base {
+            if self.method(class, "__len__").is_none() {
+                return match base.as_str() {
+                    "str" | "int" => "py::Py::truthy(&self.__inner().get())".to_string(),
+                    _ => "py::Py::truthy(self.__inner())".to_string(),
+                };
+            }
         }
         match self.ask(class, "__len__") {
             Some(call) => format!("py::Py::truthy(&{call})"),
@@ -343,6 +372,12 @@ impl Gen {
             }
             return all.join(" && ");
         }
+        if let Some(base) = &self.class(class).builtin_base {
+            return match base.as_str() {
+                "str" | "int" => "py::eq(&self.__inner().get(), &other.__inner().get())".to_string(),
+                _ => "py::eq(self.__inner(), other.__inner())".to_string(),
+            };
+        }
         "py::Object::address(self) == py::Object::address(other)".to_string()
     }
 
@@ -357,6 +392,11 @@ impl Gen {
                 .map(|(owner, name)| format!("h = h.wrapping_mul(1000003) ^ py::Py::py_hash(&self.{}().get());\n", self.field_fn(owner, &name)))
                 .collect();
             return format!("{{\nlet mut h: u64 = 0;\n{parts}h\n}}");
+        }
+        if let Some(base) = &self.class(class).builtin_base {
+            if matches!(base.as_str(), "str" | "int") {
+                return "py::Py::py_hash(&self.__inner().get())".to_string();
+            }
         }
         "py::Object::address(self) as u64".to_string()
     }
@@ -421,6 +461,9 @@ impl Gen {
         let classes = by_class(family, |c| {
             let mut names: Vec<String> = self.lineage(c).into_iter().map(|b| format!("{:?}", self.class(b).name)).collect();
             if let Some(base) = &self.class(c).exc_base {
+                names.push(format!("{base:?}"));
+            }
+            if let Some(base) = &self.class(c).builtin_base {
                 names.push(format!("{base:?}"));
             }
             format!("&[{}]", names.join(", "))
@@ -500,6 +543,17 @@ impl Gen {
             slots.push_str("__exc: py::Field<py::Tup<py::Value>>,\n");
             defaults.push_str("__exc: Default::default(),\n");
             inherent.push_str("pub fn exc_args(&self) -> &py::Field<py::Tup<py::Value>> {\n&self.0.__exc\n}\n");
+        }
+        if let Some(base) = self.class(root).builtin_base.clone() {
+            let (fty, def) = match base.as_str() {
+                "str" => ("py::Field<py::Str>", "Default::default()"),
+                "int" => ("py::Field<i64>", "Default::default()"),
+                "dict" => ("py::Dict<py::Value, py::Value>", "py::Dict::new(vec![])"),
+                _ => ("py::List<py::Value>", "py::List::new(vec![])"),
+            };
+            slots.push_str(&format!("__inner: {fty},\n"));
+            defaults.push_str(&format!("__inner: {def},\n"));
+            inherent.push_str(&format!("pub fn __inner(&self) -> &{fty} {{\n&self.0.__inner\n}}\n"));
         }
         for class in &family {
             inherent.push_str(&self.constructor(*class));

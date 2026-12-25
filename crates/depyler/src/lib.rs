@@ -460,7 +460,7 @@ pub fn transpile_command(
     // DEPYLER-ENGINE: the typed engine goes first; anything it does not support
     // is converted by the previous one
     let libraries = std::env::var_os("DEPYLER_LAYERS").map(PathBuf::from);
-    match depyler_engine::convert(&python_source, libraries.as_deref()) {
+    match depyler_engine::convert_file(&input, libraries.as_deref()) {
         Ok(made) => {
             let output_path = output.unwrap_or_else(|| input.with_extension("rs"));
             made.write(&input, &output_path)?;
