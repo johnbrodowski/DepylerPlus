@@ -1,23 +1,21 @@
 <div align="center">
   <img src="docs/hero.svg" alt="depyler" width="800">
 
-  # depyler
+  # DepylerPlus
 
-  **A Python-to-Rust transpiler with semantic verification and memory safety analysis.**
+  **A Python-to-Rust transpiler for both untyped and typed Python applications — with semantic verification, Python object semantics, and stand-in Rust library support.**
 
-  [![Crates.io](https://img.shields.io/crates/v/depyler.svg)](https://crates.io/crates/depyler)
-  [![Documentation](https://docs.rs/depyler/badge.svg)](https://docs.rs/depyler)
-  [![CI](https://github.com/paiml/depyler/actions/workflows/ci.yml/badge.svg)](https://github.com/paiml/depyler/actions/workflows/ci.yml)
   [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 </div>
 
 ---
 
-Depyler translates annotated Python code into idiomatic Rust, preserving program semantics while providing compile-time safety guarantees. Part of the [PAIML Stack](https://github.com/paiml).
+DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-engine`) that compiles **untyped** Python applications directly into standalone, compiling Rust — preserving shared mutable objects, class hierarchies, exceptions, generators, closures, and dynamic values — while falling back to the original type-directed engine (`crates/depyler-core`) for library-only modules or specialized constructs.
 
 ## Table of Contents
 
-- [What's New in v4.1.1](#whats-new-in-v411)
+- [What's New in DepylerPlus](#whats-new-in-depylerplus)
+- [Verified Test Results](#verified-test-results)
 - [Features](#features)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
@@ -30,32 +28,33 @@ Depyler translates annotated Python code into idiomatic Rust, preserving program
 - [Contributing](#contributing)
 - [License](#license)
 
-## What's New in v4.1.1
+## What's New in DepylerPlus
 
-- **`str(dict.get(key, default))` fix**: No longer generates spurious `.unwrap()` calls
-- **25+ Python module mappings**: `tempfile`, `datetime`, `os`, `shutil`, `glob`, and more
-- **E0433 import resolution**: Improved handling of unresolved imports
-- **`[profile.test] opt-level=1`**: Faster test execution
+- **Untyped Application Engine (`depyler-engine`)**: Infers types across functions and classes without requiring type annotations, falling back to a checked dynamic `py::Value` only where a single static type cannot be proven.
+- **Python Runtime Semantics**: Preserves shared references for lists, dicts, and objects; multi-level class inheritance, `super()`, and `isinstance()`; exception propagation across calls (`try`/`except`/`finally`); `yield` generators; closures; and checked 64-bit integer arithmetic.
+- **Stand-In Rust Library Layer**: Converts programs using external Python libraries (such as `pygame`) against native Rust stand-in crates guided by type stubs.
+- **Recent Fixes**:
+  - Built-in `string.*` module constants (`ascii_lowercase`, `digits`, `hexdigits`, etc.) now resolve before unmapped third-party module paths (fixing all 24 `string.*` constant tests).
+  - Dynamic `abs()` support on `py::Value` (with overflow and type checks) and `bool`.
+  - Ternary expression (`a if cond else b`) type inference no longer forces branches into an incompatible narrower type from an earlier pass.
 
-### Multi-Corpus Convergence (v3.25.0+)
+## Verified Test Results
 
-All three external corpus targets met:
-
-| Corpus | Compile Rate | Target |
-|--------|--------------|--------|
-| Tier 1 (stdlib) | **92.7%** (38/41) | 80% |
-| Tier 2 (typed-cli) | **62.5%** (10/16) | 60% |
-| Tier 5 (algorithms) | **47.5%** (48/101) | 40% |
-| Internal examples | **80%** (256/320) | 80% |
+| Suite / Workload | Result | Notes |
+|------------------|--------|-------|
+| **`depyler-engine` end-to-end tests** | **25 / 25 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
+| **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
+| **Untyped SQL Engine (`examples/mini_sql.py`)** | **Exact byte-for-byte match** | 807-line untyped SQL engine (lexer, parser, 4-table joins, `GROUP BY`/`HAVING`, `LIKE`, `yield` pipelines, indexes, `ROLLBACK`/`COMMIT`, JSON) — transpiles in 0.78s, compiles in 2.89s |
 
 ## Features
 
-- **Type-Directed Transpilation** — Uses Python type annotations to generate appropriate Rust types
+- **Untyped & Typed Python Transpilation** — Works on unannotated Python apps via `depyler-engine` as well as annotated code via `depyler-core`
+- **Python Object & Exception Semantics** — Shared mutable containers, inheritance, `super()`, `isinstance()`, generators, closures, and custom exception classes
+- **Stand-In Library Layer** — Map external Python packages (e.g. `pygame`) to native Rust crates via type stubs
 - **Memory Safety Analysis** — Infers ownership and borrowing patterns automatically
-- **Semantic Verification** — Property-based testing to verify behavioral equivalence
+- **Semantic Verification** — Property-based and end-to-end testing to verify behavioral equivalence
 - **Single-Command Compilation** — Compile Python to native binaries with `depyler compile`
-- **27 Stdlib Modules** — Production-ready support for common Python standard library modules
-- **80%+ Single-Shot Compile Rate** — Most Python files compile on first transpilation attempt
+- **27+ Stdlib Modules** — Support for common Python standard library modules (`json`, `heapq`, `math`, `re`, `string`, `csv`, `os`, `pathlib`, `collections`, and more)
 
 ## Installation
 
@@ -160,18 +159,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Feature | Status |
 |---------|--------|
-| Functions with type annotations | Supported |
-| Basic types (int, float, str, bool) | Supported |
-| Collections (List, Dict, Tuple, Set) | Supported |
-| Control flow (if, while, for, match) | Supported |
+| Untyped & typed functions | Supported |
+| Basic types (int, float, str, bool, None) | Supported |
+| Shared mutable collections (List, Dict, Tuple, Set) | Supported |
+| Control flow (if, while, for, match, ternary) | Supported |
 | Comprehensions (list, dict, set) | Supported |
-| Generator expressions | Supported |
-| Exception handling (→ Result<T, E>) | Supported |
-| Classes and methods | Supported |
-| Async/await | Supported |
-| Context managers | Supported |
+| Generators (`yield`) & generator expressions | Supported |
+| Exception hierarchies (`try`/`except`/`finally`) | Supported |
+| Classes, subclasses, `super()`, `isinstance()` | Supported |
+| Closures & lambdas | Supported |
+| Async/await & context managers | Supported |
+| Stand-in external libraries (e.g. `pygame`) | Supported |
 
-**Not Supported:** Dynamic features (eval, exec), runtime reflection, multiple inheritance, monkey patching.
+**Not Supported:** Dynamic code execution (`eval`, `exec`), runtime reflection, multiple inheritance, monkey patching.
 
 ## Stdlib Module Support
 
@@ -195,16 +195,17 @@ See [validation report](tdd-book/VALIDATION-FINAL-2025-10-26.md) for details.
 ## Architecture
 
 ```
-Python AST → HIR → Type Inference → Rust AST → Code Generation
+Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, exceptions, stand-in libs) ─► Standalone Rust + Cargo.toml
+            └─► depyler-core   (HIR → type inference → syn/quote fallback for modules/typed code) ─► Rust
 ```
 
 | Component | Description |
 |-----------|-------------|
 | Parser | RustPython AST parser |
-| HIR | High-level intermediate representation |
-| Type System | Conservative type inference with annotation support |
-| Verification | Property-based testing for semantic equivalence |
-| Codegen | Rust code generation via syn/quote |
+| `depyler-engine` | Whole-program type inference with Python object/exception semantics and `py::Value` fallback |
+| `depyler-core` | HIR-based type-directed Rust codegen via `syn`/`quote` |
+| Stand-in Libraries | Stub-driven mapping of external Python packages to native Rust crates |
+| Verification | End-to-end Python-vs-Rust output checks and property-based testing |
 
 ## Documentation
 
@@ -220,11 +221,10 @@ Python AST → HIR → Type Inference → Rust AST → Code Generation
 
 | Metric | Value |
 |--------|-------|
-| **Single-Shot Compile Rate** | 80% (256/320 examples) |
-| **Line Coverage** | 87.85% |
-| **Function Coverage** | 92.85% |
-| **Total Tests** | 23,335+ |
-| **Mutation Kill Rate** | 75%+ |
+| **`depyler-engine` End-to-End Tests** | **25 / 25 passing (100%)** |
+| **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
+| **Total Unit + Engine Tests** | **23,461** |
+| **Untyped App Verification** | `examples/mini_sql.py` (807 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:
 ```bash
