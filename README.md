@@ -104,8 +104,40 @@ All benchmarks were freshly transpiled with `depyler-engine` and compiled with `
 
 ## Installation
 
+### One-Click Setup (Easiest)
+
+Clone the repository and run the one-click launcher — it builds the standalone `depyler-engine` binary on first run and opens an interactive prompt that asks for your Python file or project folder (drag-and-drop supported), auto-detects entry points, transpiles to Rust, and compiles a standalone native binary:
+
+- **Windows (double-click):** Double-click **[`Launch-DepylerPlus.bat`](Launch-DepylerPlus.bat)** (or run `.\setup.ps1` in PowerShell)
+- **macOS / Linux:** Run `./setup.sh`
+
+Once built, double-clicking `depyler-engine.exe` (or running `./depyler-engine` with no arguments) opens the interactive prompt directly:
+
+```text
+============================================================
+  DepylerPlus — Python to Standalone Rust Transpiler
+============================================================
+  Rust compiler : ready (rustc)
+
+  Tip: Paste or drag-and-drop a Python file or project folder.
+       Type 'q' to quit.
+
+Python file or project folder> examples/mini_git
+  Found 6 Python files in examples/mini_git:
+     1. main.py [entry point]
+     ...
+  Select entry file [1]:
+  Output folder [examples/mini_git/depyler_out]:
+  [1/2] Transpiling examples/mini_git/main.py ...
+  Done in 0.07s -> examples/mini_git/depyler_out/main.rs (6350 lines of Rust + Cargo.toml)
+  [2/2] Compile to standalone native binary? [Y/n]:
+  Compiled in 7.93s -> examples/mini_git/depyler_out/main.exe (800 KB)
+```
+
+### Cargo Install (CLI)
+
 ```bash
-cargo install depyler
+cargo build --release -p depyler-engine
 ```
 
 ### Requirements
