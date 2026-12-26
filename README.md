@@ -3,14 +3,26 @@
 
   # DepylerPlus
 
-  **A Python-to-Rust transpiler for both untyped and typed Python applications — with semantic verification, Python object semantics, and stand-in Rust library support.**
+  **Built on a brand-new, ground-up Python-to-Rust conversion engine (`depyler-engine`) — compiling real, untyped, multi-file Python applications into standalone native Rust binaries with zero Python runtime and zero AI.**
 
   [![License](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 </div>
 
 ---
 
-DepylerPlus extends Depyler with a second conversion engine (`crates/depyler-engine`) that compiles **untyped** Python applications directly into standalone, compiling Rust — preserving shared mutable objects, class hierarchies, exceptions, generators, closures, and dynamic values — while falling back to the original type-directed engine (`crates/depyler-core`) for library-only modules or specialized constructs.
+> [!IMPORTANT]
+> **Not a minor fork of Depyler — a completely new engine.**
+> DepylerPlus replaces the core compilation strategy with a **ground-up new conversion engine (`crates/depyler-engine`)** that works fundamentally differently from upstream Depyler (`depyler-core`). Every application benchmark below runs **100% through the new `depyler-engine`** with zero fallback to the legacy engine. The original `depyler-core` is retained only as an optional fallback for standalone, non-executable library modules.
+
+### How the Rebuilt Engine Differs from Upstream Depyler
+
+| Area | Upstream Depyler (`depyler-core`) | DepylerPlus New Engine (`depyler-engine`) |
+|------|-----------------------------------|-------------------------------------------|
+| **Type annotations** | Type-directed; expects annotated functions and small typed scripts | **Whole-program type inference on 100% untyped Python**, falling back to checked `py::Value` only where a single static type cannot be proven |
+| **Program scope** | Primarily single-file functions / typed scripts | **Full multi-file applications** with local import bundling, diamond deduplication, classes, and `unittest` suites |
+| **Python runtime semantics** | Value-oriented translation; limited dynamic object/exception fidelity | **True Python semantics in safe Rust**: shared mutable lists/dicts/objects, multi-level inheritance, `super()`, `isinstance()`, built-in subclassing (`str`/`dict`/`list`/`int`), `try`/`except`/`finally` unwinding, `yield` generators, closures, decorators, and `**kwargs` |
+| **Third-party libraries** | Hardcoded mappings inside the compiler source | **Drop-in `DEPYLER_LAYERS` plugin crates** — self-describing Rust wrappers parsed automatically with `syn`, zero compiler rebuilds |
+| **Real-world verification** | Unit/snippet tests | **Standalone `rustc -O` native binaries** verified byte-for-byte against Python on real GitHub apps (chess engine, bytecode VM, games, SQL engine, spreadsheet, 6-file VCS) |
 
 ## Table of Contents
 
