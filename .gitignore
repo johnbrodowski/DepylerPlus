@@ -5,6 +5,9 @@ deep_context.md
 /Cargo.lock
 **/*.rs.bk
 *.pdb
+/depyler-engine
+/depyler-engine.exe
+**/depyler_out/
 
 # Build outputs
 debug/
