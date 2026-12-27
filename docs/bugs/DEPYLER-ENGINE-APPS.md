@@ -26,9 +26,37 @@ only known while running. Fixed in `runtime/core.rs` (`call_kw`), with `update()
 given nothing. With that, the self-test prints what Python prints. Reading a
 document from a file, and the summary line after it, were not run.
 
+## Program 2: a profiling-log summary (`sys` and `collections` only)
+
+Test: `crates/depyler-engine/tests/programs/p55_report_tables.py`. It was
+refused at one place after another; each was fixed in turn.
+
+| Refused or wrong | Fix |
+|---|---|
+| `open(path, errors="replace")` | `replace` and `ignore` for reading text (`builtins.rs`, `files.rs`) |
+| `dict(w.split("=", 1) for w in words)` | Items that are lists must hold two each (`builtins.rs`, `entries`) |
+| `collections.defaultdict` was not supported | A dictionary now carries what to make for a missing key (`core.rs`, `Dict::at`), so it stays a defaultdict wherever it is passed |
+| `print(a, a.pop())` showed `a` before the `pop` | Arguments are worked out first when a later one could change an earlier one (`builtins.rs`, `print`). Older fault, found by the test |
+| `__doc__` as a value | The text at the top of the program (`expr.rs`) |
+
+A review with small programs then found faults in these, all fixed and in the
+same test: `isinstance(d, defaultdict)` was false, `type(d).__name__` said
+`dict`, `dict | defaultdict` lost the factory, `defaultdict()` and
+`defaultdict(deque)` printed wrongly, `__doc__` in a class body gave the
+module's text (now refused), and `dict()` refused a list of two-item lists or
+failed on one read from JSON. Three were older: `print` still showed stale
+values from inside lists and f-strings, and `dict | dict` and
+`dict(x, k=d[...])` lost data when a variable was named `d`.
+
+Text encoding: a converted program always reads text as UTF-8. Python 3.12 on
+Windows assumes the system's code page when `open()` names no encoding, so the
+two differ there on text that is not ASCII, unless Python runs in UTF-8 mode.
+
 ## Not fixed
 
 - A function inside a function whose default names a module variable is as it
   was: it can fail to build.
 - `update(name=value)` on a dictionary with a known type is refused.
+- `defaultdict` with entries to start from, as in `defaultdict(int, d)`, is refused.
+- `errors=` on `Path.read_text` is refused.
 - A tuple of more than twelve values, other than as a `%` argument, does not build.

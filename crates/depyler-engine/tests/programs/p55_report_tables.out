@@ -1,0 +1,42 @@
+defaultdict(<class 'int'>, {'b': 3, 'a': 1, 'c': 1}) 3 5
+False None 5 3
+0 4 True
+{'b': 3, 'a': 1} defaultdict(<class 'int'>, {'b': 3, 'a': 1})
+defaultdict(<class 'list'>, {'a': ['aa', 'ab'], 'b': ['bb']})
+[] defaultdict(<class 'list'>, {'a': ['aa', 'ab'], 'b': ['bb'], 'q': []})
+x 6 2 0
+y 3 1 0
+[0, 10]
+5 0
+{'a'} set()
+defaultdict(<class 'str'>, {'n': 'ab', 'other': ''}) True
+[0, 7] [0, 0]
+defaultdict(<class 'float'>, {'t': 1.5}) {"t": 1.5} True
+0.0 2 1
+0.0 defaultdict(<class 'float'>, {'after': 0.0})
+missing 'k'
+3 0 2
+[1, 2] 3 [1, 2]
+{'a': '1', 'b': 'x=y', 'c': ''} 1 0
+dictionary update sequence element #1 has length 1; 2 is required
+strict refused
+['good\n', 'bad ��� bytes � cut �\n', 'last é\n']
+['good', 'bad  bytes  cut ', 'last é', '']
+'A report over a log file.\n\n    report.py FILE...\n'
+0 defaultdict(<class 'int'>, {'q': 1, 'a': 1, 'nothing': 0})
+defaultdict(<class 'int'>, {'a': 1, 'z': 2}) {'a': 0, 'b': 2}
+{'q': 1, 'a': 1} {'x': 0, 'y': 1}
+('defaultdict', False, True, True)
+('dict', True, True, False)
+True False True defaultdict
+True defaultdict
+defaultdict(None, {}) defaultdict(None, {}) {'a': 1}
+defaultdict(<class 'collections.deque'>, {'a': deque([1])})
+[1] [2]
+[1] 2
+[[1]] 2
+[1] 2
+[1] (2,)
+{'a': '1', 'b': '2'}
+{'c': '3', 'd': '4'} {'e': 5}
+{'f': 1, 'g': 2} {'h': 3}

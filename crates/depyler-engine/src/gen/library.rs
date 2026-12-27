@@ -705,6 +705,51 @@ impl Gen {
         Ok(Some(self.library_method(compiled, REGEX, name, rest, whole, &Ty::Unknown)?))
     }
 
+    /// `defaultdict(factory)`: a dictionary that fills in what it is asked for
+    fn defaultdict(&mut self, g: &Given, site: usize) -> R<E> {
+        let k = self.t.site(site, 0);
+        let v = self.t.site(site, 1);
+        let ty = dict(k.clone(), v.clone());
+        if g.at.len() > 1 || !g.named.is_empty() {
+            return self.no(g.offset, "defaultdict with entries to start from");
+        }
+        let types = format!("py::Dict::<{}, {}>", self.rust(&k), self.rust(&v));
+        let nothing = atom(format!("{types}::defaulting_nothing()"), ty.clone());
+        let Some(first) = g.at.first() else { return Ok(nothing) };
+        let Some(factory) = first.written().filter(|_| !first.star) else {
+            return self.no(g.offset, "this factory for defaultdict");
+        };
+        if is_none(factory) {
+            return Ok(nothing);
+        }
+        let name = match factory {
+            Expr::Name(n) => Some(n.id.as_str()),
+            _ => None,
+        };
+        let defined = |g: &Gen, n: &str| g.is_variable(n) || g.m.top_funcs.contains_key(n) || g.m.class_ids.contains_key(n) || g.m.funcs[0].names.contains_key(n);
+        if let Some(kind @ ("int" | "float" | "str" | "bool" | "list" | "dict" | "set" | "tuple")) = name.filter(|n| !defined(self, n)) {
+            let Some(made) = self.builtin(kind, Vec::new(), factory, &v)? else {
+                return self.no(g.offset, "this factory for defaultdict");
+            };
+            let made = self.put_made(made, &v)?;
+            let shown = format!("<class '{kind}'>");
+            return Ok(atom(format!("{types}::defaulting({shown:?}, || Ok({}))", typed(&made)), ty));
+        }
+        let deque = self.path(factory).as_deref() == Some("collections.deque");
+        let shown = match name {
+            _ if deque => "<class 'collections.deque'>".to_string(),
+            Some(n) if self.m.class_ids.contains_key(n) => format!("<class '__main__.{n}'>"),
+            Some(n) if self.m.top_funcs.contains_key(n) => format!("<function {n} at 0x000000000000>"),
+            _ => "<function <lambda> at 0x000000000000>".to_string(),
+        };
+        let f = self.expr(factory, &Ty::Func(Vec::new(), Box::new(v.clone())))?;
+        let local = self.temp("make");
+        let made = self.call_value(E::atom(local.clone(), f.ty.clone()), Vec::new(), g.offset)?;
+        let made = self.put_made(made, &v)?;
+        let code = format!("{{ let {local} = {}; {types}::defaulting({shown:?}, move || Ok({})) }}", f.own(), typed(&made));
+        Ok(atom(code, ty))
+    }
+
     fn other_module(&mut self, path: &str, g: &Given, whole: X) -> R<Option<E>> {
         let site = whole as *const Expr as usize;
         Ok(Some(match path {
@@ -721,6 +766,7 @@ impl Gen {
                 }
                 atom(format!("{{ {} {out} }}", steps.join(" ")), dty)
             }
+            "collections.defaultdict" => self.defaultdict(g, site)?,
             "collections.deque" => {
                 let part = self.t.site(site, 0);
                 let items = match g.get(0, "iterable") {
@@ -1452,7 +1498,7 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("path"), "mkdir") => ("Path", 0, &["parents", "exist_ok"]),
         (Ty::Native("path"), "unlink") => ("Path", 0, &["missing_ok"]),
         (Ty::Native("path"), "with_suffix" | "with_name") => ("Path", 1, &[]),
-        (Ty::Native("path"), "open") => ("Path", 1, &["mode", "newline", "encoding"]),
+        (Ty::Native("path"), "open") => ("Path", 1, &["mode", "newline", "encoding", "errors"]),
         (Ty::Native("match"), "groups" | "groupdict") => ("Match", 0, &[]),
         (Ty::Native("match"), "start" | "end") => ("Match", 1, &[]),
         (Ty::Native("regex"), "match" | "fullmatch" | "search" | "finditer" | "findall") => ("Pattern", 1, &[]),

@@ -1590,6 +1590,10 @@ impl Gen {
         if !self.class(class).is_enum {
             let attrs: Vec<(String, X)> = self.class(class).attrs.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
             for (name, value) in attrs {
+                // there it means the class's own text, which is not kept
+                if crate::model::names_in(value).iter().any(|n| n == "__doc__") {
+                    return self.no(at(value), "__doc__ in a class body");
+                }
                 while inner.first().is_some_and(|s| u32::from(rustpython_parser::ast::Ranged::start(*s)) < at(value)) {
                     out.push_str(&self.class_stmt(inner.remove(0))?);
                 }

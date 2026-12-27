@@ -58,6 +58,11 @@ pub fn stderr() -> File {
 }
 
 pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res<File> {
+    open_decoding(name, mode, newline, "strict")
+}
+
+/// `open(..., errors=...)`: "replace" or "ignore" for bytes that are not utf-8
+pub fn open_decoding(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>, errors: &str) -> Res<File> {
     let path = name.as_ref();
     let shown = path.to_string_lossy().to_string();
     let fail = |e: std::io::Error| os_error(&e, &shown);
@@ -70,8 +75,12 @@ pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res
             }
             let mut data = std::fs::read(path).map_err(fail)?;
             if !binary {
-                let text = String::from_utf8(data)
-                    .map_err(|_| Exc::new("UnicodeDecodeError", "'utf-8' codec can't decode the file"))?;
+                let text = match errors {
+                    "replace" => String::from_utf8_lossy(&data).into_owned(),
+                    "ignore" => data.utf8_chunks().map(|chunk| chunk.valid()).collect(),
+                    _ => String::from_utf8(data)
+                        .map_err(|_| Exc::new("UnicodeDecodeError", "'utf-8' codec can't decode the file"))?,
+                };
                 data = if newline.is_none() { text.replace("\r\n", "\n").replace('\r', "\n") } else { text }.into_bytes();
             }
             Mode::Read { data, at: 0 }

@@ -282,6 +282,14 @@ impl Gen {
         match name {
             "__name__" => Ok(E::text("__main__")),
             "__file__" => Ok(E::atom("py::files::program_file()", Ty::Str)),
+            // only the program's own file can ask (`link.rs` refuses others)
+            "__doc__" => Ok(match self.m.funcs[0].body.first() {
+                Some(Stmt::Expr(first)) => match &*first.value {
+                    Expr::Constant(c) if matches!(c.value, Constant::Str(_)) => return self.expr(&first.value, want),
+                    _ => E::atom("()", Ty::None),
+                },
+                _ => E::atom("()", Ty::None),
+            }),
             _ => match self.path(e) {
                 Some(path) if self.library_value(&path).is_some() => self.library_value(&path).unwrap_or_else(|| self.no(at(e), path)),
                 _ => self.func_value(e, want),
@@ -371,7 +379,7 @@ impl Gen {
             }
             (Ty::Dict(..), Ty::Dict(..)) if op == "|" => {
                 let ty = self.t.join(&l.ty, &r.ty);
-                Ok(E::atom(format!("{{ let d = {}.copy(); d.update({}.items()); d }}", l.head(), r.head()), self.t.fresh(&ty)))
+                Ok(E::atom(format!("{}.merged(&{})", l.head(), r.head()), self.t.fresh(&ty)))
             }
             (Ty::Native("path"), Ty::Str | Ty::Native("path")) if op == "/" => {
                 Ok(E::atom(format!("{}.join({})", l.head(), r.by_ref()), lt))
@@ -668,7 +676,7 @@ impl Gen {
         if self.m.classes.iter().any(|c| c.name != name && crate::link::restore_name(&c.name) == written) {
             return self.no(at(right), format!("type(x) with {written}, a name two classes have"));
         }
-        Ok(Some(format!("py::type_name({}) == {name:?}", typed_ref(&e))))
+        Ok(Some(format!("py::class_name({}) == {name:?}", typed_ref(&e))))
     }
 
     pub fn compare(&mut self, l: E, op: CmpOp, r: E, offset: u32) -> R<String> {
@@ -1031,7 +1039,7 @@ impl Gen {
             _ => return Ok(None),
         };
         let made = self.value(inner)?;
-        Ok(Some(E::atom(format!("py::type_name({})", typed_ref(&made)), Ty::Str)))
+        Ok(Some(E::atom(format!("py::class_name({})", typed_ref(&made)), Ty::Str)))
     }
 
     pub fn attribute_of(&mut self, obj: E, name: &str, e: X, want: &Ty) -> R<E> {

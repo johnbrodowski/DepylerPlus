@@ -258,6 +258,7 @@ impl Gen {
                     format!("matches!({}.class_id(), {})", e.head(), ids.join(" | "))
                 }
             }
+            (Ty::Dict(..), _) if short == "defaultdict" => format!("{}.is_defaulting()", e.head()),
             (known, _) => {
                 let same = match (known, short.as_str()) {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,
