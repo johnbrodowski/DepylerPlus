@@ -47,6 +47,8 @@ impl Gen {
         let target = self.full(&to);
         match (&from, &target) {
             (_, Ty::None) if matches!(from, Ty::Opt(_) | Ty::Any) => Ok(E::atom("()", Ty::None)),
+            // "none or anything" is written as anything: no `Option` to open
+            (Ty::Opt(inner), _) if self.full(inner) == Ty::Any => Ok(E { ty: Ty::Any, ..base }),
             (Ty::Opt(inner), t) if !matches!(t, Ty::Opt(_)) => {
                 let some = E::atom(self.up(&format!("py::some({})", base.own())), (**inner).clone());
                 Ok(match (self.t.see(inner), t) {

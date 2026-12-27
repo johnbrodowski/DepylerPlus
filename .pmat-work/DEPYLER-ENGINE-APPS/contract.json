@@ -1,0 +1,12 @@
+{
+  "ticket": "DEPYLER-ENGINE-APPS",
+  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors.",
+  "claims": [
+    "A parameter default that names a module-level value works when the default is used from another function, and the value is shared with the module, as in Python.",
+    "A name assigned from a dictionary lookup on one path and None on the other keeps the dictionary's value type.",
+    "%-formatting works with any number of values.",
+    "dict(mapping, name=value) works when the mapping's keys have no single static type.",
+    "Each form above either builds and prints what Python prints, or is refused with a clear message."
+  ],
+  "tests": "crates/depyler-engine/tests/programs/p54_*.py with the output Python 3.12 gives"
+}

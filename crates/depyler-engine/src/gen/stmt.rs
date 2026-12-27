@@ -1570,7 +1570,7 @@ impl Gen {
         let mut out = String::new();
         let params: Vec<(String, X)> = self.m.funcs[id].params.iter().filter_map(|p| Some((p.name.clone(), p.default?))).collect();
         for (name, default) in params {
-            if Gen::plain_default(default) {
+            if self.plain_default(id, default) {
                 continue;
             }
             let key = local(id, &name);

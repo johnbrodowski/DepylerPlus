@@ -204,7 +204,7 @@ impl Gen {
         }
         for id in 1..self.m.funcs.len() {
             for p in &self.m.funcs[id].params {
-                if p.default.is_some_and(|d| !Gen::plain_default(d)) {
+                if p.default.is_some_and(|d| !self.plain_default(id, d)) {
                     slots.push((Gen::default_static(id, &p.name), self.fact(&local(id, &p.name))));
                 }
             }

@@ -651,7 +651,8 @@ impl Gen {
                 let Some(name) = &a.name else { return self.no(g.offset, "** in dict()") };
                 self.t.flow(&Ty::Str, &k);
                 let made = self.arg(a, &self.t.see(&v))?;
-                puts.push_str(&format!("d.put(py::s({name:?}), {}); ", typed(&self.put_made(made, &v)?)));
+                let key = self.coerce(E::text(name), &k)?;
+                puts.push_str(&format!("d.put({}, {}); ", key.own(), typed(&self.put_made(made, &v)?)));
             }
             code = format!("{{ let d = {code}; {puts}d }}");
         }

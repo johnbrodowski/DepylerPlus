@@ -1048,6 +1048,10 @@ tuple_py!(5; A 0, B 1, C 2, D 3, E 4);
 tuple_py!(6; A 0, B 1, C 2, D 3, E 4, F 5);
 tuple_py!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple_py!(8; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+tuple_py!(9; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8);
+tuple_py!(10; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
+tuple_py!(11; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10);
+tuple_py!(12; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 
 macro_rules! func_py {
     ($($a:ident),*) => {
@@ -3620,6 +3624,7 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::Dict(v), "pop") if args.len() < 2 => v.pop(&arg(0)?)?,
         (Value::Dict(v), "pop") => v.pop_or(&arg(0)?, arg(1)?),
         (Value::Dict(v), "setdefault") => v.setdefault(arg(0)?, arg(1).unwrap_or(Value::None)),
+        (Value::Dict(_), "update") if args.is_empty() => Value::None,
         (Value::Dict(v), "update") => match arg(0)? {
             Value::Dict(other) => v.update(other.items()).to_value(),
             other => return wrong_type("dict", &other),
@@ -3660,6 +3665,17 @@ pub fn call_kw(value: &Value, name: &str, args: Vec<Value>, kwargs: Vec<(&str, V
                 }
             }
             Ok(v.sort(reverse)?.to_value())
+        }
+        // the mapping given by position goes in first, then the named entries
+        Value::Dict(v) if name == "update" => {
+            takes_at_most(name, &args, 1)?;
+            if !args.is_empty() {
+                call(value, name, args)?;
+            }
+            for (key, given) in kwargs {
+                v.put(Value::Str(Str::from(key)), given);
+            }
+            Ok(Value::None)
         }
         _ => cannot(&format!("keyword arguments for {name}() on a value of unknown type")),
     }
