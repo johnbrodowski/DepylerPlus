@@ -228,7 +228,7 @@ impl Gen {
     /// something, and Python keeps that open until the function ends, not just
     /// to the end of the block that last used it
     fn keeps_open(&self, name: &str) -> bool {
-        let sockets = self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket."));
+        let sockets = self.threaded() || self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket."));
         sockets && !self.fact(&local(self.cx.func, name)).is_copy()
     }
 
@@ -338,6 +338,11 @@ impl Gen {
     pub fn assign_to(&mut self, target: X, value: E) -> R<String> {
         match target {
             Expr::Name(n) => self.assign_name(n.id.as_str(), value, at(target), false),
+            // the default for servers made from now on
+            Expr::Attribute(_) if self.server_default(target) => {
+                let value = self.coerce(value, &Ty::Bool)?;
+                Ok(format!("py::server::set_reuse_default({});", value.own()))
+            }
             Expr::Attribute(a) => {
                 let obj = self.value(&a.value)?;
                 if let Some(path) = dotted(target) {
@@ -378,6 +383,16 @@ impl Gen {
                 if self.class(c).is_enum {
                     return self.no(offset, "changing an enum member");
                 }
+                match (self.class(c).library, name) {
+                    (Some("thread"), "name" | "daemon") => {
+                        let me = format!("{}.__library()", obj.head());
+                        return self.set_threading(&me, "thread", name, value, offset);
+                    }
+                    (Some("handler" | "stream"), "request" | "client_address" | "server" | "rfile" | "wfile") => {
+                        return self.no(offset, format!("changing a request handler's {name}"));
+                    }
+                    _ => {}
+                }
                 let owner = self.declare_field(c, name);
                 let key = (Slot::Field, owner, name.to_string());
                 let made = self.store(&key, value)?;
@@ -390,6 +405,7 @@ impl Gen {
                 Ok(format!("py::set_global(&{}, {});", self.attr_static(owner, name), made.own()))
             }
             Ty::Ext(path) => self.layer_set(obj, &path, name, value, offset),
+            Ty::Native(kind @ ("thread" | "server")) => self.set_threading(&obj.head(), kind, name, value, offset),
             other => self.no(offset, format!("setting an attribute on {}", self.show(&other))),
         }
     }
@@ -869,7 +885,10 @@ impl Gen {
         self.cx.narrow = saved;
         self.cx.frames.pop();
         let breaks = self.breaks.pop().unwrap_or_default();
-        let body = body?;
+        let mut body = body?;
+        if self.threaded() {
+            body.insert_str(0, "py::thread::tick();\n");
+        }
         let forever = test == "true";
         self.cx.assigned = if forever { breaks.into_iter().fold(None, join_states) } else { before };
         let mut code = if forever {
@@ -941,7 +960,10 @@ impl Gen {
         self.cx.frames.pop();
         self.breaks.pop();
         self.cx.assigned = before;
-        let (pattern, first, body) = made?;
+        let (pattern, first, mut body) = made?;
+        if self.threaded() {
+            body.insert_str(0, "py::thread::tick();\n");
+        }
         let mut code = format!("'{label}: for {pattern} in {items} {{\n{first}{body}}}");
         code.push_str(&self.check_generator());
         if let Some(flag) = flag {
@@ -1237,12 +1259,29 @@ impl Gen {
                         out.push('\n');
                     }
                 }
+                Ty::Native("lock") => {
+                    let lock = self.temp("lock");
+                    let taken = self.up(&format!("{lock}.acquire(true, -1.0)"));
+                    let guard = self.temp("_releaser");
+                    out.push_str(&format!("let {lock} = {};\n{taken};\nlet {guard} = py::thread::Releaser({lock}.clone());\n", made.own()));
+                    if item.optional_vars.is_some() {
+                        return self.no(at(&item.context_expr), "`with lock as name`");
+                    }
+                }
+                Ty::Native("server") => {
+                    let (server, closer) = (self.temp("server"), self.temp("_closer"));
+                    out.push_str(&format!("let {server} = {};\nlet {closer} = py::server::Closer({server}.clone());\n", made.own()));
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::place(server, Ty::Native("server")))?);
+                        out.push('\n');
+                    }
+                }
                 Ty::Unknown => {
                     if let Some(var) = &item.optional_vars {
                         out.push_str(&self.assign_to(var, E::unknown())?);
                     }
                 }
-                _ => return self.no(at(&item.context_expr), "`with` on anything but a file or a socket"),
+                _ => return self.no(at(&item.context_expr), "`with` on anything but a file, socket, lock or server"),
             }
         }
         Ok(out + &self.block(&x.body)?)

@@ -24,8 +24,11 @@ fn support(program: &str) -> String {
     let codecs = inner("codecs", include_str!("../runtime/codecs.rs"));
     let logging = inner("logging", include_str!("../runtime/logging.rs"));
     let tools = inner("tools", include_str!("../runtime/tools.rs"));
-    let net = if program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{net}}}\n")
+    let thread = inner("thread", include_str!("../runtime/thread.rs"));
+    let served = program.contains("py::server::");
+    let server = if served { inner("server", include_str!("../runtime/server.rs")) } else { String::new() };
+    let net = if served || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`
@@ -75,6 +78,7 @@ impl Gen {
             layer,
             breaks: Vec::new(),
             annotated: HashMap::new(),
+            made_up: HashMap::new(),
         }
     }
 
@@ -208,6 +212,14 @@ impl Gen {
         }
         if slots.is_empty() {
             return String::new();
+        }
+        // a program with threads keeps one copy of each for all of them
+        if self.threaded() {
+            return slots
+                .into_iter()
+                .map(|(name, ty)| format!("static {name}: py::thread::Global<{}> = py::thread::Global::empty();\n", self.rust(&ty)))
+                .collect::<String>()
+                + "\n";
         }
         let lines: String = slots
             .into_iter()

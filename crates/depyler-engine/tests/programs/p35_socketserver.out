@@ -1,0 +1,14 @@
+b'echo one\n'
+user0 b'echo user0\ndone\n'
+user1 b'echo user1\ndone\n'
+user2 b'echo user2\ndone\n'
+user3 b'echo user3\ndone\n'
+user4 b'echo user4\ndone\n'
+b'echo two\n'
+b'done\n'
+['127.0.0.1 sent 1', '127.0.0.1 sent 1', '127.0.0.1 sent 1', '127.0.0.1 sent 1', '127.0.0.1 sent 1', '127.0.0.1 sent 2'] False
+b'HELLO'
+b''
+b'stopping'
+closed True
+b'SINGLE'

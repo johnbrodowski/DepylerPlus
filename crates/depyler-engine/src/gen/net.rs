@@ -17,6 +17,8 @@ pub(super) fn exception_name(path: &str) -> Option<&'static str> {
         "socket.timeout" => "TimeoutError",
         "socket.error" | "select.error" => "OSError",
         "socket.gaierror" => "socket.gaierror",
+        "queue.Empty" => "queue.Empty",
+        "queue.Full" => "queue.Full",
         _ => return None,
     })
 }
@@ -49,7 +51,7 @@ pub(super) fn constant(path: &str) -> Option<E> {
 
 impl Gen {
     /// A time limit in seconds, or `None`
-    fn seconds(&mut self, a: Option<&Arg>) -> R<String> {
+    pub(super) fn seconds(&mut self, a: Option<&Arg>) -> R<String> {
         match a {
             Some(a) => Ok(self.arg_as(a, &opt(Ty::Float))?.own()),
             None => Ok("None".to_string()),

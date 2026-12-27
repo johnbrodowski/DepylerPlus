@@ -282,6 +282,10 @@ impl Gen {
             "Match" => Ty::Native("match"),
             "Logger" => Ty::Native("logger"),
             "socket" if full == "socket.socket" => Ty::Native("socket"),
+            _ if full == "threading.Thread" => Ty::Native("thread"),
+            _ if matches!(full.as_str(), "threading.Lock" | "threading.RLock" | "threading.Semaphore" | "threading.BoundedSemaphore") => Ty::Native("lock"),
+            _ if full == "threading.Event" => Ty::Native("event"),
+            _ if full == "queue.Queue" => Ty::Native("queue"),
             _ if super::net::exception_name(&full).is_some() => Ty::Exc,
             "Pattern" => match part(self, 0)? {
                 Ty::Bytes => Ty::Native("bytes regex"),

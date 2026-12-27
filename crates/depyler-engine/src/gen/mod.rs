@@ -14,9 +14,11 @@ mod net;
 mod narrow;
 mod stdlib;
 mod stmt;
+mod threading;
 
 use crate::model::*;
 use crate::types::*;
+use rustpython_parser::ast::Expr;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -173,6 +175,8 @@ pub struct Gen {
     pub breaks: Vec<Vec<Option<HashSet<String>>>>,
     /// The type of each annotation read so far
     pub annotated: HashMap<usize, Ty>,
+    /// Expressions written for a thread's closure, by what they were made from
+    pub made_up: HashMap<(usize, std::mem::Discriminant<Expr>), X>,
 }
 
 impl Gen {

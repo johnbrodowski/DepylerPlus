@@ -1019,6 +1019,9 @@ impl Gen {
                 if !self.attr_holders(c, name).is_empty() {
                     return self.class_value(&obj, c, name);
                 }
+                if let Some(made) = self.inherited_attribute(&obj, c, name) {
+                    return Ok(made);
+                }
                 if name == "args" && self.class(c).exc_base.is_some() {
                     return Ok(E::atom(format!("{}.exc_args().get()", obj.head()), Ty::VTuple(Box::new(Ty::Any))));
                 }

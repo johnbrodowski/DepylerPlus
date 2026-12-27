@@ -6,6 +6,7 @@
 // `sys::wait`, the one place that sleeps. Nothing is borrowed while it does, so
 // threads that take turns can give theirs up there.
 #![allow(unsafe_code)]
+use super::thread;
 use super::*;
 use std::cell::Cell;
 use std::net::{Ipv4Addr, ToSocketAddrs};
@@ -486,6 +487,23 @@ fn in_range(limit: Option<f64>, negative: &str) -> Res<()> {
 }
 
 /// When a wait that starts now has to give up
+/// How long to wait in one go: not so long, while other threads run, that a
+/// socket one of them closes goes unnoticed
+fn slice(limit: Option<Duration>) -> Option<Duration> {
+    if thread::alone() {
+        return limit;
+    }
+    let most = Duration::from_millis(50);
+    Some(limit.map_or(most, |l| l.min(most)))
+}
+
+/// `sys::wait`, letting other threads run meanwhile. It is given only handles
+fn waited(sets: &mut [Vec<sys::Raw>; 3], limit: Option<Duration>) -> Res<()> {
+    // the error number is read before anything else can change it
+    let failed = thread::blocking(|| (!sys::wait(sets, limit)).then(sys::last_error));
+    failed.map_or(Ok(()), |code| Err(failure(code)))
+}
+
 fn deadline(limit: Option<f64>) -> Option<Instant> {
     limit.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds))
 }
@@ -531,15 +549,23 @@ impl Socket {
 
     /// Wait until the socket can be read from, or written to
     fn ready(&self, which: usize, end: Option<Instant>) -> Res<()> {
-        let mut sets = [Vec::new(), Vec::new(), Vec::new()];
-        sets[which].push(self.raw());
-        if !sys::wait(&mut sets, left(end)) {
-            return Err(last());
+        loop {
+            // another thread may have closed it
+            self.open_still()?;
+            let mut sets = [Vec::new(), Vec::new(), Vec::new()];
+            sets[which].push(self.raw());
+            let slice = slice(left(end));
+            if let Err(error) = waited(&mut sets, slice) {
+                self.open_still()?;
+                return Err(error);
+            }
+            if !sets[which].is_empty() {
+                return Ok(());
+            }
+            if slice == left(end) || left(end) == Some(Duration::ZERO) {
+                return Err(timed_out());
+            }
         }
-        if sets[which].is_empty() {
-            return Err(timed_out());
-        }
-        Ok(())
     }
 
     /// Make a call, waiting as the socket's time limit allows until it can finish
@@ -607,12 +633,19 @@ impl Socket {
             return Ok(code);
         }
         // a refused connection is told in the third set on Windows
-        let mut sets = [Vec::new(), vec![raw], vec![raw]];
-        if !sys::wait(&mut sets, left(deadline(limit))) {
-            return Err(last());
-        }
-        if sets.iter().all(Vec::is_empty) {
-            return if strict { Err(timed_out()) } else { Ok(sys::LATE) };
+        // other threads run meanwhile: the one that accepts may be among them
+        let end = deadline(limit);
+        loop {
+            let mut sets = [Vec::new(), vec![raw], vec![raw]];
+            let slice = slice(left(end));
+            waited(&mut sets, slice)?;
+            self.open_still()?;
+            if sets.iter().any(|s| !s.is_empty()) {
+                break;
+            }
+            if slice == left(end) || left(end) == Some(Duration::ZERO) {
+                return if strict { Err(timed_out()) } else { Ok(sys::LATE) };
+            }
         }
         let code = self.getsockopt(SOL_SOCKET, SO_ERROR)? as i32;
         if code != 0 && limit.is_none() && cfg!(any(target_os = "linux", target_os = "android")) {
@@ -927,9 +960,18 @@ pub fn select<R: Selectable, W: Selectable, X: Selectable>(read: Vec<R>, write: 
         return Err(Exc::new("ValueError", refused));
     }
     sys::start();
-    let mut sets = [reading.clone(), writing.clone(), excepting.clone()];
-    if !sys::wait(&mut sets, left(deadline(limit))) {
-        return Err(last());
-    }
+    let end = deadline(limit);
+    let sets = loop {
+        let mut sets = [reading.clone(), writing.clone(), excepting.clone()];
+        let slice = slice(left(end));
+        waited(&mut sets, slice)?;
+        if sets.iter().any(|s| !s.is_empty()) || slice == left(end) || left(end) == Some(Duration::ZERO) {
+            break sets;
+        }
+        // a socket another thread has closed must not be waited for again
+        handles(&read)?;
+        handles(&write)?;
+        handles(&except)?;
+    };
     Ok((chosen(read, &reading, &sets[0]), chosen(write, &writing, &sets[1]), chosen(except, &excepting, &sets[2])))
 }

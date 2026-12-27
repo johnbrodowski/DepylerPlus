@@ -1,5 +1,6 @@
 // `logging`, `warnings` and `%` formatting
 use super::files::File;
+use super::thread::{at_end, Program, ProgramCell};
 use super::*;
 use std::collections::HashSet;
 
@@ -263,12 +264,10 @@ fn level_of(value: &Value) -> Res<i64> {
     found.ok_or_else(|| Exc::new("ValueError", &format!("Unknown level: {}", value.repr())))
 }
 
-thread_local! {
-    /// The root logger's handler: its stream and its format
-    static HANDLER: RefCell<Option<(File, Str)>> = const { RefCell::new(None) };
-    /// The levels that have been set, by logger name
-    static SET_LEVELS: RefCell<HashMap<String, i64>> = RefCell::new(HashMap::new());
-}
+/// The root logger's handler: its stream and its format
+static HANDLER: Program<RefCell<Option<(File, Str)>>> = Program::new(|| ProgramCell::new(RefCell::new(None)));
+/// The levels that have been set, by logger name
+static SET_LEVELS: Program<RefCell<HashMap<String, i64>>> = Program::new(|| ProgramCell::new(RefCell::new(HashMap::new())));
 
 fn set_level_of(name: &str, level: i64) {
     SET_LEVELS.with(|l| l.borrow_mut().insert(name.to_string(), level));
@@ -360,6 +359,8 @@ pub fn basic_config(stream: Option<File>, format: Option<&Str>, level: &Value, f
     let format = format.cloned().unwrap_or_else(|| Str::from("%(levelname)s:%(name)s:%(message)s"));
     let stream = stream.unwrap_or_else(files::stderr);
     HANDLER.with(|h| *h.borrow_mut() = Some((stream, format)));
+    // the stream is written out when the program ends
+    at_end(|| HANDLER.with(|h| drop(h.borrow_mut().take())));
     if !level.is_none() {
         get_logger(None).set_level(level)?;
     }
@@ -404,10 +405,8 @@ fn default_filters() -> Vec<(String, &'static str)> {
     out
 }
 
-thread_local! {
-    static FILTERS: RefCell<Vec<(String, &'static str)>> = RefCell::new(default_filters());
-    static SHOWN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-}
+static FILTERS: Program<RefCell<Vec<(String, &'static str)>>> = Program::new(|| ProgramCell::new(RefCell::new(default_filters())));
+static SHOWN: Program<RefCell<HashSet<String>>> = Program::new(|| ProgramCell::new(RefCell::new(HashSet::new())));
 
 pub fn filter_warnings(action: &str, category: &'static str, append: bool) -> Res<()> {
     if !["error", "ignore", "always", "default", "module", "once"].contains(&action) {

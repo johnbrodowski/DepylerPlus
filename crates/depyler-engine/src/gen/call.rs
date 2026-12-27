@@ -79,7 +79,17 @@ impl Gen {
                 let f = self.read(name, offset)?;
                 return self.call_value(f, args, offset);
             }
+            if let Some(settings) = self.m.server_classes.get(name).copied() {
+                let g = super::builtins::Given::new(args, offset);
+                return self.new_server(&settings, name, &g);
+            }
             if let Some(class) = self.m.class_ids.get(name).copied() {
+                if matches!(self.class(class).library, Some("handler" | "stream")) {
+                    return self.no(offset, "making a request handler other than through a server");
+                }
+                if self.class(class).library.is_some() && self.method(class, "__init__").is_none() && !args.is_empty() {
+                    return self.no(offset, "arguments for a Thread subclass that has no __init__");
+                }
                 return self.construct(class, args, offset);
             }
             if let Some(id) = self.m.top_funcs.get(name).copied() {
@@ -446,6 +456,19 @@ impl Gen {
                         return Ok(made);
                     }
                 }
+                if self.method(c, name).is_none() && self.class(c).library == Some("thread") {
+                    if name == "start" && args.is_empty() {
+                        return self.start_subclass(&obj, c, offset);
+                    }
+                    if matches!(name, "join" | "is_alive") {
+                        let g = super::builtins::Given::new(args, offset);
+                        let base = E::atom(format!("{}.__library()", obj.head()), Ty::Native("thread"));
+                        return match self.threading_method(&base, "thread", name, &g)? {
+                            Some(made) => Ok(made),
+                            None => self.no(offset, format!("the method {name} of a thread")),
+                        };
+                    }
+                }
                 if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
                     if let Some(base) = self.class(c).builtin_base.clone() {
                         let (inner_code, inner_ty) = match base.as_str() {
@@ -587,6 +610,23 @@ impl Gen {
             let head = if assoc { format!("{}::", self.rust(&Ty::Class(class))) } else { format!("{}.", me.head()) };
             let code = format!("{head}{}", self.impl_fn(id));
             return self.call_user(id, &code, args, offset);
+        }
+        if let Some(library) = self.class(class).library {
+            let g = super::builtins::Given::new(args, offset);
+            return match (library, name) {
+                ("thread", "__init__") => self.thread_set_up(&me, &g),
+                ("thread", "start") => self.start_subclass(&me, class, offset),
+                ("thread", "join" | "is_alive") => {
+                    let base = E::atom(format!("{}.__library()", me.head()), Ty::Native("thread"));
+                    match self.threading_method(&base, "thread", name, &g)? {
+                        Some(made) => Ok(made),
+                        None => self.no(offset, format!("super().{name}")),
+                    }
+                }
+                // what the library's own versions do is nothing
+                ("thread", "run") | ("handler" | "stream", "setup" | "handle" | "finish") => Ok(E::atom("()", Ty::None)),
+                _ => self.no(offset, format!("super().{name}")),
+            };
         }
         if name == "__init__" {
             if let Some(b) = base.filter(|b| self.data_fields(*b).is_some()) {
