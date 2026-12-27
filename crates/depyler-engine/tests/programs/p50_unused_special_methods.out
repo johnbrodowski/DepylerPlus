@@ -1,0 +1,14 @@
+True 2 hi 1 False
+3
+6 6
+3
+1
+Can't instantiate abstract class Base without an implementation for abstract methods 'halt', 'run'
+exit True True
+body
+exit True True
+False
+5 -1 2
+catching classes that do not inherit from BaseException is not allowed
+3 7 hello n hello bob 1
+cleanup

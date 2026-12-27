@@ -66,7 +66,9 @@ programs! {
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
     p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
-    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables
+    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
+    p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -277,6 +279,12 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
 /// The same things, when they are only known while the program runs
 #[test]
 fn stops_where_only_the_running_program_shows_what_it_cannot_do() {
+    // a subclass of a dataclass that can change has no hash either
+    let source = "from dataclasses import dataclass\n@dataclass\nclass A:\n    x: int\nclass B(A):\n    pass\nprint({B(1)})\n";
+    let made = depyler_engine::convert(source, None).unwrap_or_else(|e| panic!("{e:?}"));
+    let out = build(&work("unhashable"), &made.code, &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("unhashable type: 'B'"), "{out:?}");
+
     let cases = [
         ("lookbehind", "import re\ndef f(p: str) -> None:\n    print(re.findall(p, \"ab\"))\nf(\"(?<=a)b\")\n"),
         ("verbose", "import re\ndef f(flags: int) -> None:\n    print(re.findall(\"a b\", \"ab\", flags))\nf(64)\n"),
@@ -340,5 +348,89 @@ fn what_cannot_be_kept_across_modules_is_refused() {
         std::fs::write(dir.join("other.py"), other).expect("module written");
         let problem = depyler_engine::convert_file(&dir.join("main.py"), None).err().unwrap_or_else(|| panic!("{name} converted"));
         assert!(problem.what.contains(says), "{name}: {problem}");
+    }
+}
+
+/// The built-in `dateutil` and `typing_extensions`, and a program's own module
+/// of one of those names, which is used instead
+#[test]
+fn stand_in_modules() {
+    for name in ["standin", "own_dateutil"] {
+        let base = tests().join("modules").join(name);
+        let made = depyler_engine::convert_file(&base.join("main.py"), None).expect("converts");
+        assert_eq!(run(&work(&format!("modules_{name}")), &made.code, &[]), read(&base.join("main.out")));
+    }
+}
+
+#[test]
+fn what_a_stand_in_does_not_offer_is_refused() {
+    let dir = work("standin_refused");
+    let main = dir.join("main.py");
+    std::fs::write(&main, "import dateutil.parser\nprint(dateutil.parser.parse('2024-01-01'))\n").expect("main written");
+    let problem = depyler_engine::convert_file(&main, None).err().expect("refused");
+    assert!(problem.what.contains("dateutil.parser has no name parse"), "{problem}");
+    // what only the run shows stops it, past any `except Exception`
+    std::fs::write(&main, "from dateutil import tz\ntry:\n    print(tz.gettz('UTC'))\nexcept Exception:\n    print('caught')\n").expect("main written");
+    let made = depyler_engine::convert_file(&main, None).expect("converts");
+    let out = build(&dir, &made.code, &[]);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty() && errors.contains("repr of a time zone is not supported"), "{errors}");
+    // nor is it an exception that a bare `except` could take
+    std::fs::write(&main, "from dateutil import tz\nprint('start')\ntry:\n    print(tz.gettz('UTC').utcoffset(None))\nexcept:\n    print('caught')\n").expect("main written");
+    let made = depyler_engine::convert_file(&main, None).expect("converts");
+    let out = build(&dir, &made.code, &[]);
+    let errors = String::from_utf8_lossy(&out.stderr);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success() && said.trim() == "start" && errors.contains("utcoffset of a time zone"), "{said}{errors}");
+}
+
+#[test]
+fn what_would_answer_differently_from_python_is_refused() {
+    for (program, says) in [
+        ("from typing import Protocol\ndef mk():\n    print('ran')\nclass P(Protocol):\n    def f(self, a=mk()) -> None: ...\nprint(1)\n", "based on Protocol"),
+    ] {
+        let said = refusal(program);
+        assert!(said.contains(says), "{program}: {said}");
+    }
+}
+
+/// `typing_extensions` comes from a stand-in, so Python's output is written here
+#[test]
+fn the_decorators_of_typing_extensions_change_nothing() {
+    let source = "from typing_extensions import deprecated, override\nclass A:\n    def go(self):\n        return \"a\"\nclass B(A):\n    @override\n    def go(self):\n        return \"b\"\nprint(B().go(), A().go())\n";
+    let made = depyler_engine::convert(source, None).expect("converts");
+    assert_eq!(run(&work("typing_extensions_decorators"), &made.code, &[]), "b a\n");
+}
+
+#[test]
+fn a_protocol_is_only_a_type_label() {
+    let program = "from typing import Protocol\nclass P(Protocol):\n    def f(self) -> int: ...\nprint(isinstance(3, P))\n";
+    assert!(refusal(program).contains("isinstance with the protocol P"));
+}
+
+/// Class layouts Python itself rejects, and class forms that could not be kept
+/// as Python does them
+#[test]
+fn says_which_class_forms_it_does_not_support() {
+    let two = "class A:\n    pass\nclass B(A):\n    pass\n";
+    for (program, says) in [
+        ("class A:\n    def __del__(self):\n        print(1)\nA()\nprint(2)\n".into(), "__del__, which Python would run"),
+        // what `__del__` calls counts, in the class the object really is
+        ("class A:\n    def close(self):\n        self.x = 0\n    def __del__(self):\n        self.close()\nclass B(A):\n    def close(self):\n        print(1)\nB()\n".into(), "__del__, which Python would run"),
+        ("class D:\n    def __get__(self, o, t=None):\n        return 5\nclass C:\n    x = D()\nprint(C().x)\n".into(), "__get__, which Python would run"),
+        ("class F:\n    def __setattr__(self, k, v):\n        print(k)\n    def go(self):\n        self.a = 1\nF().go()\n".into(), "__setattr__, which Python would run"),
+        (format!("{two}class C(A, B):\n    pass\nprint(1)\n"), "cannot order its parents"),
+        (format!("{two}class C(A, A):\n    pass\nprint(1)\n"), "written twice"),
+        ("class C(Exception, ValueError):\n    pass\nprint(1)\n".into(), "cannot order its parents"),
+        ("class C(str, int):\n    pass\nprint(1)\n".into(), "lay-out conflict"),
+        ("class C(OSError, SystemExit):\n    pass\nprint(1)\n".into(), "lay-out conflict"),
+        ("class A:\n    __slots__ = ('a',)\nclass B:\n    __slots__ = ('b',)\nclass C(A, B):\n    pass\nprint(1)\n".into(), "lay-out conflict"),
+        ("def f(n: int):\n    class C:\n        def g(self):\n            return n\n    return C().g()\nprint(f(1))\n".into(), "of the function around it"),
+        ("def f():\n    class C:\n        pass\n    return isinstance(C(), C)\nprint(f())\n".into(), "makes anew"),
+        ("class S:\n    def __enter__(self):\n        return self\n    def __exit__(self, a, b, c):\n        return True\ndef f():\n    with S():\n        return 1\nprint(f())\n".into(), "may stop its exception"),
+        ("class S:\n    def __enter__(self):\n        return self\n    def __exit__(self, a, b, c):\n        print(a)\nwith S():\n    pass\n".into(), "beyond `is None`"),
+    ] {
+        let said = refusal(&program);
+        assert!(said.contains(says), "{program}: {said}");
     }
 }

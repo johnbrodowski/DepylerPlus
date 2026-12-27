@@ -5,6 +5,7 @@ mod gen;
 mod layer;
 mod link;
 mod model;
+mod mro;
 pub mod runtime;
 mod types;
 

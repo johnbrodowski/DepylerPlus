@@ -146,7 +146,8 @@ pub struct Types {
     says: Vec<u8>,
     sites: HashMap<(usize, usize), usize>,
     /// Parent class of each class
-    pub parents: Vec<Option<usize>>,
+    /// Each class's method resolution order, itself first
+    pub parents: Vec<Vec<usize>>,
     pub changed: bool,
     /// Treat anything still unknown as "any"
     pub settled: bool,
@@ -269,7 +270,7 @@ impl Types {
         }
     }
     pub fn is_sub(&self, class: usize, base: usize) -> bool {
-        class == base || self.parents[class].is_some_and(|p| self.is_sub(p, base))
+        class == base || self.parents[class].contains(&base)
     }
     /// Combine two element types; both containers then share the result
     pub fn merge(&mut self, a: &Ty, b: &Ty) -> Ty {
@@ -373,14 +374,7 @@ impl Types {
         }
     }
     fn common(&self, x: usize, y: usize) -> Option<usize> {
-        let mut up = Some(x);
-        while let Some(class) = up {
-            if self.is_sub(y, class) {
-                return Some(class);
-            }
-            up = self.parents[class];
-        }
-        None
+        self.parents[x].iter().copied().find(|class| self.is_sub(y, *class))
     }
     /// A container seen as "any" must hold "any", or changes through one name
     /// would not show through the other

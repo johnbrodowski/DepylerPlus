@@ -53,7 +53,7 @@ impl Gen {
         let layer = layer.map(std::rc::Rc::new);
         let generators = m.funcs.iter().any(|f| f.generator);
         let mut t = Types::default();
-        t.parents = m.classes.iter().map(|c| c.base).collect();
+        t.parents = m.classes.iter().map(|c| c.mro.clone()).collect();
         Gen {
             m,
             t,
@@ -66,6 +66,13 @@ impl Gen {
             calls: HashSet::new(),
             dyn_attrs: HashSet::new(),
             dyn_calls: HashSet::new(),
+            shadows: HashSet::new(),
+            used_copies: Default::default(),
+            constructed: HashSet::new(),
+            untyped: HashSet::new(),
+            managed: HashSet::new(),
+            dynamic_in_place: HashSet::new(),
+            deletes_attributes: false,
             consts: HashSet::new(),
             cx: Ctx::default(),
             temps: 0,
@@ -210,6 +217,13 @@ impl Gen {
                 slots.push((self.attr_static(class, name), self.fact(&(Slot::Attr, class, name.clone()))));
             }
         }
+        let mut shadows: Vec<&(usize, String)> = self.shadows.iter().collect();
+        shadows.sort();
+        for (class, name) in shadows {
+            if let Some(owner) = self.attr_owner(*class, name) {
+                slots.push((self.attr_static(*class, name), self.fact(&(Slot::Attr, owner, name.clone()))));
+            }
+        }
         if slots.is_empty() {
             return String::new();
         }
@@ -240,6 +254,7 @@ impl Gen {
     /// away and a part that cannot be written yet is simply left for later.
     fn pass(&mut self) -> R<String> {
         self.temps = 0;
+        let copies = self.used_copies.borrow().len();
         self.cx = Ctx::default();
         self.breaks.clear();
         self.special_methods();
@@ -274,7 +289,7 @@ impl Gen {
         for class in 0..self.m.classes.len() {
             if self.class(class).is_enum {
                 keep(self.enum_code(class))?;
-            } else if self.class(class).base.is_none() {
+            } else if self.root(class) == class {
                 keep(self.class_code(class))?;
             }
         }
@@ -282,6 +297,13 @@ impl Gen {
             keep(made)?;
         }
         keep(program)?;
+        if strict {
+            self.fields_hiding_methods()?;
+            self.run_unasked()?;
+        }
+        if copies != self.used_copies.borrow().len() {
+            self.t.changed = true;
+        }
         // written last, when every type is known
         let consts: String = constants
             .iter()

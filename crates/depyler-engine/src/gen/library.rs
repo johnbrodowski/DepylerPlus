@@ -238,23 +238,26 @@ impl Gen {
     fn unittest_main(&mut self) -> R<E> {
         let mut steps = Vec::new();
         let mut count = 0usize;
-        for c in 0..self.m.classes.len() {
-            if !self.m.classes[c].is_testcase {
-                continue;
-            }
+        // unittest takes classes and tests in the order of their names
+        let mut classes: Vec<usize> = (0..self.m.classes.len()).filter(|c| self.m.classes[*c].is_testcase).collect();
+        classes.sort_by(|a, b| self.class(*a).name.cmp(&self.class(*b).name));
+        for c in classes {
             let cname = self.rust(&Ty::Class(c));
             let setup = self.method(c, "setUp").map(|id| self.impl_fn(id));
             let teardown = self.method(c, "tearDown").map(|id| self.impl_fn(id));
-            let tests: Vec<String> = self.m.classes[c]
-                .methods
-                .iter()
-                .filter(|(m, _)| m.starts_with("test_"))
-                .map(|(_, id)| self.impl_fn(*id))
+            let names: std::collections::BTreeSet<&String> = self
+                .lineage(c)
+                .into_iter()
+                .flat_map(|b| self.class(b).methods.iter().map(|(n, _)| n))
+                .filter(|n| n.starts_with("test"))
                 .collect();
+            let tests: Vec<String> = names.into_iter().filter_map(|n| self.method(c, n)).map(|id| self.impl_fn(id)).collect();
+            let new = self.new_fn(c);
+            self.constructed.insert(c);
             for t in tests {
                 count += 1;
                 let obj = self.temp("tc");
-                let mut call = format!("let {obj} = {cname}::new()?; ");
+                let mut call = format!("let {obj} = {cname}::{new}()?; ");
                 if let Some(s) = &setup {
                     call.push_str(&format!("{obj}.{s}()?; "));
                 }

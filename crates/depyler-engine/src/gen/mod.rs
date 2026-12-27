@@ -16,6 +16,7 @@ mod stdlib;
 mod stmt;
 mod threading;
 
+use crate::mro::Entry;
 use crate::model::*;
 use crate::types::*;
 use rustpython_parser::ast::Expr;
@@ -139,6 +140,19 @@ pub struct Ctx {
     pub yields: Option<String>,
 }
 
+/// What a name is on an object of one class
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Method(usize),
+    /// A static or class method
+    Unbound(usize),
+    Property(usize),
+    /// A method that the object may hide with an attribute of its own
+    Hidden(usize),
+    Value,
+    None,
+}
+
 pub struct Gen {
     pub m: Model,
     pub t: Types,
@@ -154,6 +168,20 @@ pub struct Gen {
     /// Class that declares each field
     pub fields: HashMap<(usize, String), usize>,
     pub calls: HashSet<(usize, usize)>,
+    /// Class attributes a class sets for itself that it takes from a parent
+    pub shadows: HashSet<(usize, String)>,
+    /// Copies of class methods that something reaches; only these are written
+    pub used_copies: std::cell::RefCell<HashSet<usize>>,
+    /// Classes the program makes objects of
+    pub constructed: HashSet<usize>,
+    /// Classes whose objects are passed where the type is not followed
+    pub untyped: HashSet<usize>,
+    /// `__exit__` methods that a `with` statement calls
+    pub managed: HashSet<usize>,
+    /// Operators used in place on values of unknown type
+    pub dynamic_in_place: HashSet<String>,
+    /// Some attribute is removed with `del`
+    pub deletes_attributes: bool,
     pub dyn_attrs: HashSet<String>,
     pub dyn_calls: HashSet<String>,
     pub consts: HashSet<String>,
@@ -263,32 +291,162 @@ impl Gen {
     pub fn class(&self, id: usize) -> &Class {
         &self.m.classes[id]
     }
-    /// The class and everything it is based on, nearest first
-    pub fn lineage(&self, id: usize) -> Vec<usize> {
-        let mut out = vec![id];
-        while let Some(base) = self.class(out[out.len() - 1]).base {
-            out.push(base);
+    /// The class an expression such as `Outer.Inner` names
+    pub fn written_class(&self, e: &Expr) -> Option<usize> {
+        let written = crate::model::dotted(e)?;
+        let (first, _) = written.split_once('.')?;
+        if self.is_variable(first) {
+            return None;
         }
-        out
+        self.m.class_ids.get(&written).copied()
+    }
+
+    /// The class and everything it is based on, in the order Python looks
+    pub fn lineage(&self, id: usize) -> Vec<usize> {
+        self.class(id).mro.clone()
     }
     /// The class and everything based on it
     pub fn family(&self, id: usize) -> Vec<usize> {
         (0..self.m.classes.len()).filter(|c| self.t.is_sub(*c, id)).collect()
     }
+    /// The first class of those joined to this one by inheritance; together
+    /// they are one Rust type
     pub fn root(&self, id: usize) -> usize {
-        self.lineage(id).pop().unwrap_or(id)
+        self.class(id).group
     }
-    /// The nearest definition of a method
+    /// Every class of that type
+    pub fn component(&self, id: usize) -> Vec<usize> {
+        let group = self.root(id);
+        (0..self.m.classes.len()).filter(|c| self.class(*c).group == group).collect()
+    }
+    /// Whether a class of the group has several parents, so that one order no
+    /// longer serves all of them
+    pub fn tangled(&self, id: usize) -> bool {
+        self.component(id).into_iter().any(|c| self.class(c).bases.len() > 1)
+    }
+    /// Whether the class gets `name` before any class that comes later in its
+    /// order: from a built-in data type, or written by `@dataclass`
+    pub fn supplies(&self, entry: &Entry, name: &str) -> bool {
+        match entry {
+            Entry::Builtin(b) => crate::mro::defines(b, name) || crate::mro::data_type_has(b, name),
+            Entry::User(c) => self.class(*c).data.as_ref().is_some_and(|d| {
+                !self.class(*c).is_namedtuple && (matches!(name, "__init__" | "__repr__") || name == "__eq__" && !d.no_eq)
+            }),
+        }
+    }
+
+    /// The first definition of a method in the class's order. One added for a
+    /// class that only calls the method stands aside for a real one
     pub fn method(&self, class: usize, name: &str) -> Option<usize> {
-        self.lineage(class)
-            .into_iter()
-            .find_map(|c| self.class(c).methods.iter().rev().find(|(n, _)| n == name).map(|(_, f)| *f))
+        let mut stub = None;
+        for entry in &self.class(class).order {
+            match entry {
+                Entry::User(c) => match self.own_method(*c, name) {
+                    Some(f) if self.m.funcs[f].stub => stub = stub.or(Some(f)),
+                    Some(f) => return Some(f),
+                    None if self.supplies(entry, name) => break,
+                    None => {}
+                },
+                // the built-in class has its own, which comes first
+                Entry::Builtin(_) if self.supplies(entry, name) => break,
+                Entry::Builtin(_) => {}
+            }
+        }
+        stub
+    }
+    /// The definition written in this class itself
+    pub fn own_method(&self, class: usize, name: &str) -> Option<usize> {
+        self.class(class).methods.iter().rev().find(|(n, _)| n == name).map(|(_, f)| *f)
     }
     /// The class that declares a field
     pub fn field(&self, class: usize, name: &str) -> Option<usize> {
         self.lineage(class).into_iter().find_map(|c| self.fields.get(&(c, name.to_string())).copied())
     }
     pub fn attr_owner(&self, class: usize, name: &str) -> Option<usize> {
-        self.lineage(class).into_iter().find(|c| self.class(*c).attrs.iter().any(|(n, _, _)| n == name))
+        for entry in &self.class(class).order {
+            match entry {
+                Entry::User(c) if self.class(*c).attrs.iter().any(|(n, _, _)| n == name) => return Some(*c),
+                Entry::Builtin(b) if crate::mro::data_type_has(b, name) => break,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Where reading the class attribute through `class` looks, as an
+    /// expression that gives a `Res`
+    pub fn class_slot(&self, class: usize, name: &str) -> Option<String> {
+        let owner = self.attr_owner(class, name)?;
+        let own: Vec<String> = self
+            .lineage(class)
+            .into_iter()
+            .take_while(|c| *c != owner)
+            .filter(|c| self.shadows.contains(&(*c, name.to_string())))
+            .map(|c| format!("py::peek_global(&{})", self.attr_static(c, name)))
+            .collect();
+        let shared = format!("py::global(&{}, {name:?})", self.attr_static(owner, name));
+        let Some((first, rest)) = own.split_first() else { return Some(shared) };
+        let rest: String = rest.iter().map(|r| format!(".or_else(|| {r})")).collect();
+        Some(format!("(match {first}{rest} {{ Some(v) => Ok(v), None => {shared} }})"))
+    }
+
+    /// What `name` is on an object of `class`
+    pub fn member_shape(&self, class: usize, name: &str) -> Shape {
+        let pos = |c: Option<usize>| c.and_then(|c| self.class(class).mro.iter().position(|d| *d == c)).unwrap_or(usize::MAX);
+        let method = self.method(class, name).filter(|f| !self.m.funcs[*f].stub);
+        let attr = self.attr_owner(class, name);
+        let method = method.filter(|f| pos(self.m.funcs[*f].class) <= pos(attr));
+        if let Some(f) = method.filter(|f| self.m.funcs[*f].kind == FnKind::Property) {
+            return Shape::Property(self.canon(f));
+        }
+        if self.field(class, name).is_some() {
+            return match method {
+                Some(f) => Shape::Hidden(self.canon(f)),
+                None => Shape::Value,
+            };
+        }
+        match method {
+            // which one runs goes by the object's class
+            Some(f) if matches!(self.m.funcs[f].kind, FnKind::Static | FnKind::ClassMethod) => Shape::Unbound(f),
+            Some(f) => Shape::Method(self.canon(f)),
+            None if attr.is_some() => Shape::Value,
+            None => Shape::None,
+        }
+    }
+
+    /// A parent's `name` that a built-in type in front of it hides on some
+    /// object typed `class`: what the built-in one does there is not offered
+    /// through the parent
+    pub fn behind_data_type(&self, class: usize, name: &str) -> Option<String> {
+        if name.starts_with("__") {
+            return None;
+        }
+        self.family(class).into_iter().find_map(|d| {
+            let kind = self.class(d).builtin_base.clone()?;
+            let hidden = crate::mro::data_type_has(&kind, name) && self.member_shape(d, name) == Shape::None;
+            let written = self.class(d).mro.iter().any(|p| self.own_method(*p, name).is_some() || self.class(*p).attrs.iter().any(|(n, _, _)| n == name));
+            // on the class itself the built-in one is simply used
+            (hidden && written && d != class).then_some(kind)
+        })
+    }
+
+    /// The classes of an object typed `class`, grouped by what `name` is on
+    /// them, when that is not one thing for all
+    pub fn shapes(&self, class: usize, name: &str) -> Option<Vec<(Shape, Vec<usize>)>> {
+        if self.member_shape(class, name) == Shape::None {
+            return None;
+        }
+        let mut out: Vec<(Shape, Vec<usize>)> = Vec::new();
+        for c in self.family(class) {
+            let shape = self.member_shape(c, name);
+            if shape == Shape::None {
+                continue;
+            }
+            match out.iter_mut().find(|(s, _)| *s == shape) {
+                Some((_, classes)) => classes.push(c),
+                None => out.push((shape, vec![c])),
+            }
+        }
+        (out.len() > 1).then_some(out)
     }
 }

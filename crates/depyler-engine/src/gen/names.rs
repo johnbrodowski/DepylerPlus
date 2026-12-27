@@ -43,10 +43,28 @@ impl Gen {
         if self.cx.layers.iter().any(|l| l.contains_key(name)) || self.m.funcs[self.cx.func].self_name.as_deref() == Some(name) {
             return true;
         }
+        if self.is_outer_self(name) {
+            return true;
+        }
         match self.owner(name) {
             Some(0) => !self.m.top_funcs.contains_key(name) && !self.m.aliases.contains_key(name) && !self.m.class_ids.contains_key(name),
             other => other.is_some(),
         }
+    }
+
+    /// The `self` of the method this function is written inside
+    fn is_outer_self(&self, name: &str) -> bool {
+        if self.cx.me.is_empty() || self.owner(name).is_some() {
+            return false;
+        }
+        let mut func = self.m.funcs[self.cx.func].parent;
+        while let Some(f) = func.filter(|f| *f != 0) {
+            if self.m.funcs[f].class.is_some() {
+                return self.m.funcs[f].self_name.as_deref() == Some(name);
+            }
+            func = self.m.funcs[f].parent;
+        }
+        false
     }
 
     /// The full dotted name of something imported or built in
@@ -76,7 +94,7 @@ impl Gen {
                 return self.narrowed(name, base);
             }
         }
-        if self.m.funcs[self.cx.func].self_name.as_deref() == Some(name) || (name == "self" && !self.cx.me.is_empty() && self.owner(name).is_none()) {
+        if self.m.funcs[self.cx.func].self_name.as_deref() == Some(name) || self.is_outer_self(name) {
             return self.read_self();
         }
         let Some(func) = self.owner(name) else { return self.no(offset, format!("the name '{name}'")) };

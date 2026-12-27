@@ -1,0 +1,17 @@
+{
+  "ticket": "DEPYLER-ENGINE-CHAT",
+  "title": "Built-in stand-ins for typing_extensions and dateutil, and the general features the irc chat program needs",
+  "requires": [
+    "A program imports typing_extensions or dateutil (absent from its folder, or the real library), or uses a feature a reachable library needs"
+  ],
+  "ensures": [
+    "A stand-in behaves as the real library for what it offers",
+    "A module of the program's own with one of those names is converted as written",
+    "Each feature added gives the output CPython gives"
+  ],
+  "invariants": [
+    "No silent wrong output",
+    "What a stand-in does not offer is refused by name: at conversion time, or by stopping the program with a message where only the run shows it",
+    "No special case for the chat program"
+  ]
+}

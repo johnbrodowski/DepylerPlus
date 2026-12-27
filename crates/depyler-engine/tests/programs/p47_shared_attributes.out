@@ -1,0 +1,5 @@
+read file ['writer: one', 'file: two']
+'Reader' object has no attribute 'name'
+read late
+Record(at='you', who=3, text='hi') Record(at=0, who='me', text='')
+full: hello from Full / extra

@@ -267,6 +267,9 @@ impl Gen {
 
     fn name(&mut self, e: X, name: &str, want: &Ty) -> R<E> {
         if self.is_variable(name) {
+            if self.only_tested(name) {
+                return self.no(at(e), format!("`{name}` in __exit__ beyond `is None` and issubclass()"));
+            }
             return self.read(name, at(e));
         }
         if let Some(class) = self.m.class_ids.get(name) {
@@ -628,9 +631,23 @@ impl Gen {
         if let (true, Some(class)) = (matches!(op, CmpOp::Is | CmpOp::Eq | CmpOp::IsNot | CmpOp::NotEq), self.type_test(left, right)?) {
             return Ok(if matches!(op, CmpOp::Is | CmpOp::Eq) { class } else { negate(&class) });
         }
-        let l = self.value(left)?;
+        let tested = name_of(left).filter(|n| matches!(op, CmpOp::Is | CmpOp::IsNot) && is_none(right) && self.only_tested(n));
+        let l = match tested {
+            Some(name) => self.read(name, at(left))?,
+            None => self.value(left)?,
+        };
         let r = self.expr(right, &l.ty.clone())?;
         self.compare(l, op, r, offset)
+    }
+
+    /// The type and traceback that `with` hands to `__exit__` are kept as the
+    /// exception itself, which answers only whether there is one and its kind
+    pub fn only_tested(&self, name: &str) -> bool {
+        let f = &self.m.funcs[self.cx.func];
+        if f.class.is_none() || f.name != "__exit__" || !self.managed.contains(&self.cx.func) {
+            return false;
+        }
+        f.params.iter().enumerate().any(|(i, p)| p.name == name && (matches!(i, 0 | 2) || p.kind == ParamKind::Rest))
     }
 
     /// `type(x) is C`
@@ -870,11 +887,11 @@ impl Gen {
     // ------------------------------------------------------ attributes ----
 
     pub fn field_fn(&self, owner: usize, name: &str) -> String {
-        let family = self.family(self.root(owner));
+        let family = self.component(owner);
         let clash = family.iter().any(|c| {
             (*c != owner && self.fields.get(&(*c, name.to_string())) == Some(c)) || self.class(*c).methods.iter().any(|(n, _)| n == name)
         });
-        if clash { format!("{}_{name}", self.class(owner).name) } else { ident(name) }
+        if clash { format!("{}__f_{name}", self.class(owner).name) } else { ident(name) }
     }
     /// `object.field`, as the cell that holds it
     pub fn field_cell(&self, obj: &E, owner: usize, name: &str) -> String {
@@ -891,8 +908,19 @@ impl Gen {
         let ty = self.fact(&key);
         let cell = self.field_cell(obj, owner, name);
         if self.late.contains(&(owner, name.to_string())) {
-            let class = self.class(owner).name.clone();
-            return Ok(E::atom(self.up(&format!("{cell}.try_get({class:?}, {name:?})")), ty));
+            // the error names the class of the object, which may be a subclass
+            let held = self.rust(&Ty::Class(owner));
+            let shown = |o: &str| format!("py::Object::class_name(std::borrow::Borrow::<{held}>::borrow(&{o}))");
+            let simple = obj.kind == Kind::Ref || (obj.kind == Kind::Place && !obj.code.contains('('));
+            let read = if simple {
+                self.up(&format!("{cell}.try_get({}, {name:?})", shown(&obj.head())))
+            } else {
+                let o = self.temp("o");
+                let cell = self.field_cell(&E::place(o.clone(), obj.ty.clone()), owner, name);
+                let read = self.up(&format!("{cell}.try_get({}, {name:?})", shown(&o)));
+                format!("{{ let {o} = {}; {read} }}", obj.own())
+            };
+            return Ok(E::atom(read, ty));
         }
         Ok(E::atom(format!("{cell}.get()"), ty))
     }
@@ -925,8 +953,8 @@ impl Gen {
     /// The class attribute as an object sees it: a subclass may have its own
     fn class_value(&mut self, obj: &E, c: usize, name: &str) -> R<E> {
         let offset = 0;
-        let own = self.attr_owner(c, name);
-        let others: Vec<(usize, usize)> = self.family(c).into_iter().filter_map(|d| Some((d, self.attr_owner(d, name)?))).filter(|(_, o)| Some(*o) != own).collect();
+        let own = self.class_slot(c, name);
+        let others: Vec<(usize, String)> = self.family(c).into_iter().filter_map(|d| Some((d, self.class_slot(d, name)?))).filter(|(_, o)| Some(o) != own.as_ref()).collect();
         if others.is_empty() {
             return self.class_attribute(c, name, offset);
         }
@@ -934,23 +962,23 @@ impl Gen {
             let next = self.fact(&(Slot::Attr, h, name.to_string()));
             self.t.join(&ty, &next)
         });
-        let mut arms: Vec<(usize, Vec<usize>)> = Vec::new();
-        for (class, holder) in others {
-            match arms.iter_mut().find(|(h, _)| *h == holder) {
+        let mut arms: Vec<(String, Vec<usize>)> = Vec::new();
+        for (class, slot) in others {
+            match arms.iter_mut().find(|(h, _)| *h == slot) {
                 Some((_, classes)) => classes.push(class),
-                None => arms.push((holder, vec![class])),
+                None => arms.push((slot, vec![class])),
             }
         }
         let mut code = format!("match {}.class_id() {{ ", obj.head());
-        for (holder, classes) in arms {
-            let made = self.class_attribute(holder, name, offset)?;
+        for (_, classes) in arms {
+            let made = self.class_attribute(classes[0], name, offset)?;
             let made = self.coerce(made, &ty)?;
             let ids: Vec<String> = classes.iter().map(usize::to_string).collect();
             code.push_str(&format!("{} => {}, ", ids.join(" | "), typed(&made)));
         }
         let other = match own {
-            Some(own) => {
-                let made = self.class_attribute(own, name, offset)?;
+            Some(_) => {
+                let made = self.class_attribute(c, name, offset)?;
                 typed(&self.coerce(made, &ty)?)
             }
             // only subclasses have it
@@ -964,10 +992,15 @@ impl Gen {
     }
 
     fn attribute(&mut self, e: X, a: &'static ast::ExprAttribute, want: &Ty) -> R<E> {
-        if matches!(&*a.value, Expr::Call(c) if name_of(&c.func) == Some("super")) {
-            return self.super_attribute(a.attr.as_str(), at(e));
+        if let Expr::Call(c) = &*a.value {
+            if name_of(&c.func) == Some("super") {
+                return self.super_attribute(c, a.attr.as_str(), at(e));
+            }
         }
         let name = a.attr.as_str();
+        if let Some(class) = self.written_class(e) {
+            return Ok(E::atom("()", Ty::Type(class)));
+        }
         if let Some(path) = self.path(e) {
             if let Some(what) = super::net::not_offered(&path) {
                 return self.no(at(e), what);
@@ -1010,35 +1043,29 @@ impl Gen {
                 let ty = if name == "name" { Ty::Str } else { self.fact(&(Slot::Attr, c, "value".to_string())) };
                 Ok(E::atom(format!("{}.{name}()", obj.head()), ty))
             }
-            Ty::Class(c) => {
-                // What only a subclass has is still found on the object
-                if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
-                    if self.family(c).into_iter().any(|d| self.fields.contains_key(&(d, name.to_string()))) {
-                        self.declare_field(c, name);
-                    } else if self.attr_holders(c, name).is_empty() {
-                        self.stub_method(c, name);
-                    }
-                }
-                if let Some(id) = self.method(c, name) {
-                    if self.m.funcs[id].kind == FnKind::Property {
-                        return self.call_method(obj, c, name, id, Vec::new(), offset);
-                    }
-                    return self.func_value(e, want);
-                }
-                if let Some(owner) = self.field(c, name) {
-                    return self.read_field(&obj, owner, name);
-                }
-                if !self.attr_holders(c, name).is_empty() {
-                    return self.class_value(&obj, c, name);
-                }
-                if let Some(made) = self.inherited_attribute(&obj, c, name) {
-                    return Ok(made);
-                }
-                if name == "args" && self.class(c).exc_base.is_some() {
-                    return Ok(E::atom(format!("{}.exc_args().get()", obj.head()), Ty::VTuple(Box::new(Ty::Any))));
-                }
-                self.no(offset, format!("the attribute {name} of {}", self.class(c).name))
+            Ty::Class(c) if self.behind_data_type(c, name).is_some() => {
+                let kind = self.behind_data_type(c, name).unwrap_or_default();
+                self.no(offset, format!("{name} through {}, where {kind} has its own", self.class(c).name))
             }
+            Ty::Class(c) => match self.shapes(c, name) {
+                // a method value chooses when it is called, as any call does
+                Some(groups) if !groups.iter().all(|(s, _)| matches!(s, Shape::Method(_) | Shape::Unbound(_))) => {
+                    // a read that would be a method on some and a value on
+                    // others goes on where it is a method, and stops elsewhere
+                    let method = |s: &Shape| matches!(s, Shape::Method(_) | Shape::Unbound(_));
+                    let mixed = groups.iter().any(|(s, _)| method(s));
+                    let others: Vec<usize> = groups.iter().filter(|(s, _)| mixed && !method(s)).flat_map(|(_, classes)| classes.clone()).collect();
+                    let groups = groups.into_iter().map(|(_, classes)| classes).collect();
+                    self.by_class_of(obj, groups, |gen, one, c| {
+                        if others.contains(&c) {
+                            let what = format!("{name} of a {} without a call, where other classes have a method", gen.class(c).name);
+                            return Ok(E::atom(format!("py::unsupported({what:?})"), Ty::Never));
+                        }
+                        gen.member_of(one, c, name, e, want)
+                    })
+                }
+                _ => self.member_of(obj, c, name, e, want),
+            },
             Ty::Exc if name == "args" => Ok(E::atom(format!("{}.args()", obj.head()), Ty::VTuple(Box::new(Ty::Any)))),
             Ty::Exc if name == "__cause__" => Ok(E::atom(format!("{}.cause()", obj.head()), Ty::Opt(Box::new(Ty::Exc)))),
             Ty::Exc if matches!(name, "__context__" | "__traceback__") => self.no(offset, name),
@@ -1053,6 +1080,46 @@ impl Gen {
                 None => self.func_value(e, want),
             },
         }
+    }
+
+    /// `obj.name` on objects of one class
+    pub fn member_of(&mut self, obj: E, c: usize, name: &str, e: X, want: &Ty) -> R<E> {
+                let offset = at(e);
+                let shape = self.member_shape(c, name);
+                // What only a subclass has is still found on the object
+                if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
+                    if self.family(c).into_iter().any(|d| self.fields.contains_key(&(d, name.to_string()))) {
+                        self.declare_field(c, name);
+                    } else if self.attr_holders(c, name).is_empty() {
+                        self.stub_method(c, name);
+                    }
+                }
+                if let Some(id) = self.method(c, name).filter(|_| !matches!(shape, Shape::Value | Shape::Hidden(_))) {
+                    if self.m.funcs[id].kind == FnKind::Property {
+                        return self.call_method(obj, c, name, id, Vec::new(), offset);
+                    }
+                    return self.func_value(e, want);
+                }
+                if let Some(owner) = self.field(c, name) {
+                    // unset, Python would give the method
+                    if matches!(shape, Shape::Hidden(_)) && self.late.contains(&(owner, name.to_string())) {
+                        let ty = self.fact(&(Slot::Field, owner, name.to_string()));
+                        let cell = self.field_cell(&obj, owner, name);
+                        let what = format!("reading {name} before it is set, where Python gives the method");
+                        return Ok(E::atom(format!("match {cell}.peek() {{ Some(v) => v, None => py::unsupported({what:?}) }}"), ty));
+                    }
+                    return self.read_field(&obj, owner, name);
+                }
+                if !self.attr_holders(c, name).is_empty() {
+                    return self.class_value(&obj, c, name);
+                }
+                if let Some(made) = self.inherited_attribute(&obj, c, name) {
+                    return Ok(made);
+                }
+                if name == "args" && self.class(c).exc_base.is_some() {
+                    return Ok(E::atom(format!("{}.exc_args().get()", obj.head()), Ty::VTuple(Box::new(Ty::Any))));
+                }
+                self.no(offset, format!("the attribute {name} of {}", self.class(c).name))
     }
 
     fn class_attribute(&mut self, c: usize, name: &str, offset: u32) -> R<E> {
@@ -1071,7 +1138,8 @@ impl Gen {
             return self.no(offset, format!("the class attribute {name}"));
         };
         let ty = self.fact(&(Slot::Attr, owner, name.to_string()));
-        let code = self.up(&format!("py::global(&{}, {name:?})", self.attr_static(owner, name)));
+        let slot = self.class_slot(c, name).unwrap_or_default();
+        let code = self.up(&slot);
         Ok(E::atom(code, ty))
     }
     pub fn attr_static(&self, owner: usize, name: &str) -> String {
@@ -1559,7 +1627,9 @@ impl Gen {
 
     fn formatted(&mut self, f: &'static ast::ExprFormattedValue) -> R<String> {
         let mut e = self.value(&f.value)?;
-        if matches!(f.conversion, ast::ConversionFlag::Repr | ast::ConversionFlag::Ascii) {
+        if matches!(self.t.see(&e.ty), Ty::Type(_)) {
+            e = self.class_text(e);
+        } else if matches!(f.conversion, ast::ConversionFlag::Repr | ast::ConversionFlag::Ascii) {
             e = E::atom(format!("py::repr({})", typed_ref(&e)), Ty::Str);
         } else if f.conversion == ast::ConversionFlag::Str {
             e = self.to_text(e)?;
@@ -1594,8 +1664,21 @@ impl Gen {
         })
     }
 
+    /// A class is known while converting, so its text is too
+    pub fn class_text(&mut self, e: E) -> E {
+        let Ty::Type(c) = self.t.see(&e.ty) else { return e };
+        let text = E::text(&format!("<class '__main__.{}'>", self.class(c).qual));
+        match e.code.as_str() {
+            "()" => text,
+            _ => E::atom(format!("{{ let _ = {}; {} }}", e.code, text.code), Ty::Str),
+        }
+    }
+
     /// `str(x)`
     pub fn to_text(&mut self, e: E) -> R<E> {
+        if matches!(self.t.see(&e.ty), Ty::Type(_)) {
+            return Ok(self.class_text(e));
+        }
         Ok(match self.full(&e.ty) {
             Ty::Str => e,
             Ty::None if e.code == "()" => E::text("None"),

@@ -19,6 +19,10 @@ pub mod tools;
 pub fn is_exception(name: &str) -> bool {
     name == "BaseException" || EXCEPTIONS.iter().any(|(n, _)| *n == name)
 }
+/// The built-in exception another is directly based on
+pub fn exception_parent(name: &str) -> Option<&'static str> {
+    EXCEPTIONS.iter().find(|(n, _)| *n == name).map(|(_, parent)| *parent)
+}
 /// Whether one built-in exception is a kind of another
 pub fn exception_is(name: &str, wanted: &str) -> bool {
     builtin_exc_is(EXCEPTIONS.iter().find(|(n, _)| *n == name).map_or("BaseException", |(n, _)| *n), wanted)
