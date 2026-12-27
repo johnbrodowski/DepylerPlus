@@ -1,12 +1,17 @@
 {
   "ticket": "DEPYLER-ENGINE-APPS",
-  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors.",
+  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors. Program 2: a profiling-log summary (sys and collections only), refused at five places in turn.",
   "claims": [
     "A parameter default that names a module-level value works when the default is used from another function, and the value is shared with the module, as in Python.",
     "A name assigned from a dictionary lookup on one path and None on the other keeps the dictionary's value type.",
     "%-formatting works with any number of values.",
     "dict(mapping, name=value) works when the mapping's keys have no single static type.",
+    "collections.defaultdict fills in a missing key only on d[key], works nested and inside other values, and prints as Python prints it.",
+    "open(..., errors='replace' or 'ignore') reads text with damaged bytes as Python does in UTF-8 mode.",
+    "dict() accepts items that are two-item lists, and raises Python's error for another length.",
+    "print() works out every argument before writing any of them.",
+    "The program's own __doc__ can be used as a value.",
     "Each form above either builds and prints what Python prints, or is refused with a clear message."
   ],
-  "tests": "crates/depyler-engine/tests/programs/p54_*.py with the output Python 3.12 gives"
+  "tests": "crates/depyler-engine/tests/programs/p54_*.py and p55_*.py with the output Python 3.12 gives in UTF-8 mode"
 }

@@ -750,6 +750,10 @@ fn sole<T>(shared: Rc<T>, what: &str) -> T {
 pub fn type_name<T: Py>(value: &T) -> Str {
     Str::from(value.type_name())
 }
+/// `type(value).__name__`, where a defaultdict is not called a dict
+pub fn class_name<T: Py>(value: &T) -> Str {
+    if value.type_repr() == "collections.defaultdict" { Str::from("defaultdict") } else { type_name(value) }
+}
 pub fn type_repr<T: Py>(value: &T) -> Str {
     Str::from(value.type_repr())
 }
@@ -1876,8 +1880,12 @@ impl std::hash::Hasher for PassHash {
     }
 }
 
+/// What a `defaultdict` makes for a key it lacks, after how that maker prints
+type Maker<V> = (&'static str, Option<Rc<dyn Fn() -> Res<V>>>);
+
 /// Keeps keys in the order they were added
 pub struct Table<K, V> {
+    missing: Option<Maker<V>>,
     spots: HashMap<Key<K>, usize, std::hash::BuildHasherDefault<PassHash>>,
     entries: Vec<Option<(K, V)>>,
     /// Counts the times entries have moved, which a walk over them cannot follow
@@ -1886,7 +1894,7 @@ pub struct Table<K, V> {
 
 impl<K: Py, V: Clone> Table<K, V> {
     fn new() -> Self {
-        Table { spots: HashMap::default(), entries: Vec::new(), moves: 0 }
+        Table { missing: None, spots: HashMap::default(), entries: Vec::new(), moves: 0 }
     }
     fn key(key: &K) -> Key<K> {
         Key(key.clone(), key.py_hash())
@@ -1955,8 +1963,39 @@ impl<K: Py, V: Py> Dict<K, V> {
     pub fn is_empty(&self) -> bool {
         self.0.borrow().len() == 0
     }
+    /// `d[key]`, which a `defaultdict` fills in when it has nothing there
     pub fn at(&self, key: &K) -> Res<V> {
-        self.get(key).ok_or_else(|| Exc::with_args("KeyError", vec![key.to_value()]))
+        if let Some(found) = self.get(key) {
+            return Ok(found);
+        }
+        let Some((_, Some(make))) = self.0.borrow().missing.clone() else {
+            return Err(Exc::with_args("KeyError", vec![key.to_value()]));
+        };
+        let value = make()?;
+        self.put(key.clone(), value.clone());
+        Ok(value)
+    }
+    /// `defaultdict(make)`
+    pub fn defaulting(shown: &'static str, make: impl Fn() -> Res<V> + 'static) -> Self {
+        let dict = Dict::new(Vec::new());
+        dict.0.borrow_mut().missing = Some((shown, Some(Rc::new(make))));
+        dict
+    }
+    /// `defaultdict()`: nothing to make, so a missing key stays missing
+    pub fn defaulting_nothing() -> Self {
+        let dict = Dict::new(Vec::new());
+        dict.0.borrow_mut().missing = Some(("None", None));
+        dict
+    }
+    pub fn is_defaulting(&self) -> bool {
+        self.0.borrow().missing.is_some()
+    }
+    /// `a | b`: a defaultdict when either side is one
+    pub fn merged(&self, other: &Self) -> Self {
+        let dict = Dict::collect(self.items().chain(other.items()));
+        let missing = self.0.borrow().missing.clone().or_else(|| other.0.borrow().missing.clone());
+        dict.0.borrow_mut().missing = missing;
+        dict
     }
     pub fn get(&self, key: &K) -> Option<V> {
         self.0.borrow().get(key).cloned()
@@ -1992,15 +2031,6 @@ impl<K: Py, V: Py> Dict<K, V> {
         self.put(key, value.clone());
         value
     }
-    /// `defaultdict[key]`
-    pub fn at_or_make(&self, key: &K, make: impl FnOnce() -> Res<V>) -> Res<V> {
-        if let Some(found) = self.get(key) {
-            return Ok(found);
-        }
-        let value = make()?;
-        self.put(key.clone(), value.clone());
-        Ok(value)
-    }
     pub fn iter(&self) -> std::vec::IntoIter<K> {
         self.0.borrow().iter().map(|(k, _)| k.clone()).collect::<Vec<K>>().into_iter()
     }
@@ -2016,11 +2046,13 @@ impl<K: Py, V: Py> Dict<K, V> {
     }
     pub fn clear(&self) {
         let mut table = self.0.borrow_mut();
-        let moves = table.moves + 1;
-        *table = Table { moves, ..Table::new() };
+        let (moves, missing) = (table.moves + 1, table.missing.take());
+        *table = Table { moves, missing, ..Table::new() };
     }
     pub fn copy(&self) -> Self {
-        Dict::collect(self.items())
+        let copy = Dict::collect(self.items());
+        copy.0.borrow_mut().missing = self.0.borrow().missing.clone();
+        copy
     }
     pub fn walk(&self) -> Iter<K> {
         self.walking(|k, _| k.clone())
@@ -2063,17 +2095,27 @@ impl<K: Py, V: Py> Dict<K, V> {
         })
     }
     pub fn convert<A: Py, B: Py>(&self, change: impl FnMut((K, V)) -> Res<(A, B)>) -> Res<Dict<A, B>> {
+        if self.0.borrow().missing.is_some() {
+            cannot("using a defaultdict as a dict of another type");
+        }
         Ok(Dict::new(self.items().map(change).collect::<Res<Vec<(A, B)>>>()?))
     }
 }
 
 impl<K: Py, V: Py> Py for Dict<K, V> {
     fn repr(&self) -> String {
-        show_once(&self.0, "{...}", || {
+        let entries = show_once(&self.0, "{...}", || {
             let table = self.0.borrow();
             let parts: Vec<String> = table.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
             format!("{{{}}}", parts.join(", "))
-        })
+        });
+        match &self.0.borrow().missing {
+            Some((shown, _)) => format!("defaultdict({shown}, {entries})"),
+            None => entries,
+        }
+    }
+    fn type_repr(&self) -> String {
+        if self.0.borrow().missing.is_some() { "collections.defaultdict".to_string() } else { self.type_name() }
     }
     fn truthy(&self) -> bool {
         !self.is_empty()
@@ -2093,11 +2135,17 @@ impl<K: Py, V: Py> Py for Dict<K, V> {
         if let Some(dict) = self.unknown() {
             return Value::Dict(dict);
         }
-        let entries = sole(self.0, "dict").into_inner().entries;
-        Value::Dict(Dict::collect(entries.into_iter().flatten().map(|(k, v)| (k.into_value(), v.into_value()))))
+        let table = sole(self.0, "dict").into_inner();
+        let dict = Dict::collect(table.entries.into_iter().flatten().map(|(k, v)| (k.into_value(), v.into_value())));
+        dict.0.borrow_mut().missing = table.missing.map(of_unknown_type);
+        Value::Dict(dict)
     }
     fn look(&self) -> Value {
-        Value::Dict(self.unknown().unwrap_or_else(|| Dict::collect(self.items().map(|(k, v)| (k.look(), v.look())))))
+        Value::Dict(self.unknown().unwrap_or_else(|| {
+            let dict = Dict::collect(self.items().map(|(k, v)| (k.look(), v.look())));
+            dict.0.borrow_mut().missing = self.0.borrow().missing.clone().map(of_unknown_type);
+            dict
+        }))
     }
     fn from_value(value: &Value) -> Res<Self> {
         let Value::Dict(dict) = value else { return wrong_type("dict", value) };
@@ -2109,6 +2157,12 @@ impl<K: Py, V: Py> Py for Dict<K, V> {
     fn type_name(&self) -> String {
         "dict".to_string()
     }
+}
+
+/// The same maker for a dictionary whose values are of unknown type
+fn of_unknown_type<V: Py>((shown, make): Maker<V>) -> Maker<Value> {
+    let make = make.map(|make| Rc::new(move || make().map(Py::into_value)) as Rc<dyn Fn() -> Res<Value>>);
+    (shown, make)
 }
 
 /// A Python set
@@ -3087,6 +3141,7 @@ impl Value {
         match (self, class) {
             (_, "object") => true,
             (Value::Bool(_), "bool" | "int") => true,
+            (Value::Dict(dict), "defaultdict") => dict.is_defaulting(),
             (Value::Obj(obj), _) => obj.classes().contains(&class),
             _ => self.type_name() == class,
         }
@@ -3437,6 +3492,7 @@ impl Py for Value {
     }
     fn type_repr(&self) -> String {
         match self {
+            Value::Dict(v) => v.type_repr(),
             Value::Obj(v) => v.qualified_name().to_string(),
             _ => self.type_name(),
         }
@@ -4356,6 +4412,31 @@ pub fn unpack<T: Py>(items: impl Iterator<Item = T>, count: usize) -> Res<std::v
         return Err(Exc::new("ValueError", &format!("too many values to unpack (expected {count})")));
     }
     Ok(items.into_iter())
+}
+
+/// `dict(value)` for a value of unknown type: a dictionary, or things holding two each
+pub fn dict_from(value: &Value) -> Res<Dict<Value, Value>> {
+    if let Value::Dict(dict) = value {
+        return Ok(Dict::collect(dict.items()));
+    }
+    let mut entries = Vec::new();
+    for (at, item) in value.iter()?.enumerate() {
+        entries.push(pair(item.iter()?, at)?);
+    }
+    Ok(Dict::new(entries))
+}
+
+/// Item `at` of what `dict()` is built from, when it is a list
+pub fn pair<T: Py>(items: impl Iterator<Item = T>, at: usize) -> Res<(T, T)> {
+    let mut items: Vec<T> = items.collect();
+    match (items.pop(), items.pop(), items.len()) {
+        (Some(second), Some(first), 0) => Ok((first, second)),
+        (second, first, rest) => {
+            let length = rest + usize::from(first.is_some()) + usize::from(second.is_some());
+            let text = format!("dictionary update sequence element #{at} has length {length}; 2 is required");
+            Err(Exc::new("ValueError", &text))
+        }
+    }
 }
 
 pub fn print(text: &str) {

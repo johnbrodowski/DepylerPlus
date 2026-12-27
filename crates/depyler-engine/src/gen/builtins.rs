@@ -427,6 +427,12 @@ impl Gen {
         let literal = |code: &str| code.strip_prefix('"').and_then(|c| c.strip_suffix('"')).map(|c| c.replace('{', "{{").replace('}', "}}"));
         let mut args = Vec::new();
         let mut pattern = String::new();
+        // Python works out every value before it writes any of them down, so
+        // one that a later argument changes is shown as changed
+        let live = |a: &Arg| !matches!(a.written(), Some(Expr::Constant(_)));
+        let hold = g.at.iter().all(|a| !a.star)
+            && g.at.iter().enumerate().any(|(i, a)| a.written().is_some_and(may_change) && g.at[..i].iter().any(live));
+        let mut held = String::new();
         for (i, a) in g.at.iter().enumerate() {
             if i > 0 {
                 match literal(&sep) {
@@ -442,6 +448,11 @@ impl Gen {
                 let one = self.to_text(E::place("x", ty))?;
                 let sep = if sep.starts_with('"') { format!("py::s({sep})") } else { sep.clone() };
                 format!("{sep}.join({items}.map(|x| {}))", one.own())
+            } else if hold {
+                let made = self.arg(a, &Ty::Str)?;
+                let name = self.temp("p");
+                held.push_str(&format!("let {name} = {}; ", typed(&made)));
+                self.display(E::place(name, made.ty))?
             } else {
                 text(self, a)?
             };
@@ -473,6 +484,7 @@ impl Gen {
                 None => format!("py::print({whole})"),
             },
         };
+        let code = if held.is_empty() { code } else { format!("{{ {held}{code} }}") };
         Ok(E::atom(code, Ty::None))
     }
 
@@ -635,28 +647,66 @@ impl Gen {
                 };
                 let made = self.arg(a, &hint)?;
                 match self.t.see(&made.ty) {
-                    Ty::Dict(..) | Ty::Any => {
-                        let from = if self.t.see(&made.ty) == Ty::Any { self.coerce(made, &dict(Ty::Any, Ty::Any))? } else { made };
-                        let copy = E::atom(format!("{}.copy()", from.head()), from.ty.clone());
+                    Ty::Any => {
+                        let read = self.up(&format!("py::dict_from(&{})", made.own()));
+                        self.coerce(E::atom(read, dict(Ty::Any, Ty::Any)), &ty)?.code
+                    }
+                    Ty::Dict(..) => {
+                        let from = made;
+                        // a plain dict, also from a defaultdict
+                        let copy = E::atom(format!("py::Dict::collect({}.items())", from.head()), from.ty.clone());
                         self.coerce(copy, &ty)?.code
                     }
                     Ty::Unknown => return Ok(E::unknown()),
-                    _ => format!("py::Dict::collect({})", self.iter_arg_as(a, &Ty::Tuple(vec![k.clone(), v.clone()]))?),
+                    _ => format!("py::Dict::collect({})", self.entries(a, &k, &v, g.offset)?),
                 }
             }
         };
         if !g.named.is_empty() {
+            // a name of its own: the values may use any name the program has
+            let built = self.temp("d");
             let mut puts = String::new();
             for a in &g.named {
                 let Some(name) = &a.name else { return self.no(g.offset, "** in dict()") };
                 self.t.flow(&Ty::Str, &k);
                 let made = self.arg(a, &self.t.see(&v))?;
                 let key = self.coerce(E::text(name), &k)?;
-                puts.push_str(&format!("d.put({}, {}); ", key.own(), typed(&self.put_made(made, &v)?)));
+                puts.push_str(&format!("{built}.put({}, {}); ", key.own(), typed(&self.put_made(made, &v)?)));
             }
-            code = format!("{{ let d = {code}; {puts}d }}");
+            code = format!("{{ let {built} = {code}; {puts}{built} }}");
         }
         Ok(E::atom(code, ty))
+    }
+
+    /// What `dict()` is built from: pairs, or lists that must hold two each
+    fn entries(&mut self, a: &Arg, k: &Ty, v: &Ty, offset: u32) -> R<String> {
+        let slot = Ty::Tuple(vec![k.clone(), v.clone()]);
+        // pairs written out as tuples take their types from the dictionary
+        let tuples = match a.written() {
+            Some(Expr::List(l)) => l.elts.iter().all(|e| matches!(e, Expr::Tuple(_))),
+            Some(Expr::ListComp(c)) => matches!(*c.elt, Expr::Tuple(_)),
+            _ => false,
+        };
+        if tuples {
+            return self.iter_arg_as(a, &slot);
+        }
+        let (code, item) = self.iter_arg(a)?;
+        let part = match self.t.see(&item) {
+            Ty::List(part) | Ty::VTuple(part) => *part,
+            _ => return self.convert_items(code, &item, &slot),
+        };
+        let (row, at, out) = (self.temp("v"), self.temp("i"), self.temp("out"));
+        let (parts, _) = self.iter_of(E::atom(row.clone(), item.clone()), offset)?;
+        let (one, two) = (self.temp("k"), self.temp("v"));
+        let pair = self.up(&format!("py::pair({parts}, {at})"));
+        let key = self.coerce(E::atom(one.clone(), part.clone()), k)?;
+        let value = self.coerce(E::atom(two.clone(), part), v)?;
+        let types = format!("({}, {})", self.rust(k), self.rust(v));
+        Ok(format!(
+            "{{ let mut {out} = Vec::<{types}>::new(); for ({at}, {row}) in {code}.enumerate() {{ let ({one}, {two}) = {pair}; {out}.push(({}, {})); }} {out}.into_iter() }}",
+            key.own(),
+            value.own()
+        ))
     }
 
     /// The field a `getattr`-style call names
@@ -908,7 +958,7 @@ impl Gen {
             return self.no(g.offset, "a file name made of bytes");
         }
         let name = if self.full(&name.ty) == Ty::Any { self.coerce(name, &Ty::Str)? } else { name };
-        self.check_taken(&g, "open", 2, 1, &["mode", "newline", "encoding"])?;
+        self.check_taken(&g, "open", 2, 1, &["mode", "newline", "encoding", "errors"])?;
         self.open_file(&name.by_ref(), &g, 1)
     }
 
@@ -933,9 +983,32 @@ impl Gen {
             Some(e) => format!("Some({:?})", text(e).unwrap_or("")),
             None => "None".to_string(),
         };
+        // what to do about bytes that are not utf-8; nothing written can have any
+        let errors = match given("errors") {
+            Some(e) => match text(e) {
+                Some("strict") => None,
+                Some(known @ ("replace" | "ignore")) if !binary && mode.lit.is_some() => Some(known),
+                _ => return self.no(g.offset, "this errors argument for open()"),
+            },
+            None => None,
+        };
         let open = if mode.lit.is_some() { "open" } else { "open_text" };
         let mode = mode.lit.as_ref().map_or(mode.by_ref(), |m| format!("{m:?}"));
         let ty = Ty::Native(if binary { "binary file" } else { "file" });
-        Ok(E::atom(self.up(&format!("py::files::{open}({name}, {mode}, {newline})")), ty))
+        let call = match errors {
+            Some(errors) => format!("py::files::open_decoding({name}, {mode}, {newline}, {errors:?})"),
+            None => format!("py::files::{open}({name}, {mode}, {newline})"),
+        };
+        Ok(E::atom(self.up(&call), ty))
+    }
+}
+
+
+/// Whether working this out may change something that already exists
+fn may_change(e: &Expr) -> bool {
+    match e {
+        Expr::Constant(_) | Expr::Name(_) => false,
+        Expr::Attribute(a) => may_change(&a.value),
+        _ => true,
     }
 }
