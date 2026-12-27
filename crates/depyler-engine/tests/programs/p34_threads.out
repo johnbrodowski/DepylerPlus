@@ -1,0 +1,16 @@
+2300 ['kw', 't0', 't1', 't2', 't3'] [False, False, False, False, False]
+3000
+[(0, 0), (1, 1), (2, 4), (3, 9), (4, 16)]
+server-1 True False
+alive True False False
+['served by server-1']
+threads can only be started once
+flags [True]
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] True 0
+empty
+True True False
+True
+True False False
+release unlocked lock
+main goes on False 1
+end of main

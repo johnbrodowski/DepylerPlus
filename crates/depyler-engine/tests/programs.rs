@@ -66,7 +66,7 @@ programs! {
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
     p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
-    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review
+    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of

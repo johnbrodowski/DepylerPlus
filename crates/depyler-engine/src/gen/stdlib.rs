@@ -82,7 +82,7 @@ impl Gen {
     pub(super) fn prints_as_python(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Iter(_) | Ty::Func(..) | Ty::Type(_) | Ty::Ext(_) => false,
-            Ty::Native(n) => matches!(*n, "logger" | "namespace" | "argparser" | "socket"),
+            Ty::Native(n) => matches!(*n, "logger" | "namespace" | "argparser" | "socket" | "thread" | "server"),
             other => other.children().into_iter().all(|t| self.prints_as_python(t)),
         }
     }

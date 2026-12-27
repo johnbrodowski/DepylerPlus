@@ -226,6 +226,7 @@ impl Gen {
                 self.stdlib(module, name, &g, whole, want)?
             }
             "socket" | "select" => self.network(path, &g)?,
+            "threading" | "threading.Thread" | "queue" | "socketserver" => self.threading(path, &g)?,
             _ => self.other_module(path, &g, whole)?,
         };
         match made {
@@ -797,6 +798,7 @@ impl Gen {
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
             (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
+            (Ty::Native(kind @ ("thread" | "server")), _) => return self.threading_attribute(obj, kind, name),
             (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("logger"), "level") => atom(format!("{head}.level()"), Ty::Int),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
@@ -830,6 +832,7 @@ impl Gen {
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
             Ty::Native("socket") => self.socket_method(&obj, name, &g)?,
+            Ty::Native(kind @ ("thread" | "lock" | "event" | "queue" | "server" | "stream")) => self.threading_method(&obj, kind, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),
             _ => None,
         };

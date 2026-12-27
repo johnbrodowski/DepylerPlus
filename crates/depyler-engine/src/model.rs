@@ -96,8 +96,28 @@ pub struct FieldDef {
     pub default: Option<X>,
 }
 
+/// The settings of a server class; each instance starts with them
+#[derive(Clone, Copy)]
+pub struct ServerClass {
+    pub threading: bool,
+    pub daemon_threads: bool,
+    pub block_on_close: bool,
+    /// `None` leaves what the program set on `TCPServer` itself
+    pub reuse_address: Option<bool>,
+    pub queue_size: i64,
+}
+
+impl Default for ServerClass {
+    fn default() -> Self {
+        ServerClass { threading: false, daemon_threads: false, block_on_close: true, reuse_address: None, queue_size: 5 }
+    }
+}
+
 pub struct Class {
     pub name: String,
+    /// The class of `threading` or `socketserver` this is based on: `thread`,
+    /// `handler` or `stream`
+    pub library: Option<&'static str>,
     pub base: Option<usize>,
     /// The built-in exception this is based on
     pub exc_base: Option<String>,
@@ -115,6 +135,8 @@ pub struct Class {
 
 #[derive(Default)]
 pub struct Model {
+    /// Subclasses of `TCPServer`, which only hold settings
+    pub server_classes: HashMap<String, ServerClass>,
     pub funcs: Vec<Func>,
     pub classes: Vec<Class>,
     pub class_ids: HashMap<String, usize>,
@@ -477,6 +499,7 @@ impl Model {
             self.by_node.insert(s as *const Stmt as usize, id);
             self.classes.push(Class {
                 name: target.to_string(),
+                library: None,
                 base: None,
                 exc_base: None,
                 builtin_base: None,
@@ -612,6 +635,7 @@ impl Model {
         let id = self.classes.len();
         let mut class = Class {
             name: c.name.to_string(),
+            library: None,
             base: None,
             exc_base: None,
             builtin_base: None,
@@ -624,6 +648,9 @@ impl Model {
             attrs: Vec::new(),
             methods: Vec::new(),
         };
+        if self.server_class(c)? {
+            return Ok(());
+        }
         for base in &c.bases {
             if let Some(nt_fields) = self.namedtuple_fields(base) {
                 class.is_namedtuple = true;
@@ -639,6 +666,9 @@ impl Model {
                 "enum.IntEnum" => (class.is_enum, class.int_enum) = (true, true),
                 "unittest.TestCase" | "TestCase" => class.is_testcase = true,
                 "argparse.ArgumentParser" => {}
+                "threading.Thread" => class.library = Some("thread"),
+                "socketserver.BaseRequestHandler" => class.library = Some("handler"),
+                "socketserver.StreamRequestHandler" => class.library = Some("stream"),
                 "str" | "dict" | "list" | "int" => class.builtin_base = Some(full),
                 _ if self.class_ids.contains_key(&name) && class.base.is_none() => class.base = self.class_ids.get(&name).copied(),
                 _ if crate::runtime::is_exception(&name) => class.exc_base = Some(name),
@@ -648,6 +678,7 @@ impl Model {
         if let Some(base) = class.base {
             class.exc_base = self.classes[base].exc_base.clone();
             class.builtin_base = self.classes[base].builtin_base.clone();
+            class.library = self.classes[base].library;
         }
         let mut total_order = false;
         for d in &c.decorator_list {
@@ -664,8 +695,92 @@ impl Model {
         for s in &c.body {
             self.member(id, s)?;
         }
+        self.library_rules(id, c)?;
         if total_order {
             self.total_ordering(id, offset)?;
+        }
+        Ok(())
+    }
+
+    fn full_name(&self, base: &Expr) -> String {
+        let name = dotted(base).unwrap_or_default();
+        match name.split_once('.') {
+            Some((first, rest)) => format!("{}.{rest}", self.imports.get(first).map_or(first, String::as_str)),
+            None => self.imports.get(&name).cloned().unwrap_or(name),
+        }
+    }
+
+    /// A subclass of a `socketserver` server is kept as its settings. One that
+    /// has methods or attributes of its own is refused
+    fn server_class(&mut self, c: &'static ast::StmtClassDef) -> R<bool> {
+        let offset: u32 = c.range.start().into();
+        let mut settings = ServerClass::default();
+        let (mut server, mut mixin, mut other) = (false, false, false);
+        for base in &c.bases {
+            let full = self.full_name(base);
+            match full.as_str() {
+                "socketserver.TCPServer" => server = true,
+                "socketserver.ThreadingTCPServer" => (server, settings.threading) = (true, true),
+                "socketserver.ThreadingMixIn" => mixin = true,
+                _ => match self.server_classes.get(&full) {
+                    Some(found) => (server, settings) = (true, *found),
+                    None => other = true,
+                },
+            }
+        }
+        if !server && !mixin {
+            return Ok(false);
+        }
+        if !server || other || !c.decorator_list.is_empty() {
+            return no(offset, format!("class {} mixing ThreadingMixIn or a server with other classes", c.name));
+        }
+        settings.threading |= mixin;
+        for s in &c.body {
+            let set = match s {
+                Stmt::Pass(_) => continue,
+                Stmt::Expr(e) if text(&e.value).is_some() => continue,
+                Stmt::Assign(a) if a.targets.len() == 1 => name_of(&a.targets[0]).zip(match &*a.value {
+                    Expr::Constant(v) => Some(&v.value),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            match set {
+                Some(("daemon_threads", Constant::Bool(v))) => settings.daemon_threads = *v,
+                Some(("block_on_close", Constant::Bool(v))) => settings.block_on_close = *v,
+                Some(("allow_reuse_address", Constant::Bool(v))) => settings.reuse_address = Some(*v),
+                Some(("request_queue_size", Constant::Int(v))) if i64::try_from(v.clone()).is_ok() => {
+                    settings.queue_size = i64::try_from(v.clone()).unwrap_or(5);
+                }
+                _ => return no(s.range().start().into(), "a server subclass with more than class settings of its own"),
+            }
+        }
+        self.server_classes.insert(c.name.to_string(), settings);
+        Ok(true)
+    }
+
+    /// What a subclass of a library class must and must not define
+    fn library_rules(&self, id: usize, c: &'static ast::StmtClassDef) -> R<()> {
+        let class = &self.classes[id];
+        let Some(library) = class.library else { return Ok(()) };
+        let offset: u32 = c.range.start().into();
+        if class.data.is_some() || class.exc_base.is_some() || class.builtin_base.is_some() {
+            return no(offset, format!("class {} mixing a thread or handler with other kinds of class", class.name));
+        }
+        let Some((_, init)) = class.methods.iter().find(|(n, _)| n == "__init__") else { return Ok(()) };
+        if library != "thread" {
+            return no(offset, "a request handler with its own __init__; use setup()");
+        }
+        let calls = self.funcs[*init].body.iter().any(|s| {
+            let Stmt::Expr(e) = s else { return false };
+            let Expr::Call(call) = &*e.value else { return false };
+            let Expr::Attribute(a) = &*call.func else { return false };
+            let base = matches!(&*a.value, Expr::Call(c) if name_of(&c.func) == Some("super"))
+                || self.full_name(&a.value) == "threading.Thread";
+            a.attr.as_str() == "__init__" && base
+        });
+        if !calls {
+            return no(offset, "a Thread subclass whose __init__ does not call Thread.__init__");
         }
         Ok(())
     }

@@ -329,6 +329,9 @@ impl Gen {
                 _ => "py::Py::repr(self.__inner())".to_string(),
             };
         }
+        if self.class(class).library == Some("thread") {
+            return "self.__library().describe(py::Object::class_name(self))".to_string();
+        }
         if self.is_data(class) {
             let parts: Vec<String> = self
                 .field_names(class)
@@ -634,6 +637,12 @@ impl Gen {
             slots.push_str(&format!("{code}: py::Field<{ty}>,\n"));
             defaults.push_str(&format!("{code}: Default::default(),\n"));
             inherent.push_str(&format!("pub fn {code}(&self) -> &py::Field<{ty}> {{\n&self.0.{code}\n}}\n"));
+        }
+        if let Some(library) = self.class(root).library {
+            let kind = if library == "thread" { "py::thread::Thread" } else { "py::server::Handler" };
+            slots.push_str(&format!("__library: {kind},\n"));
+            defaults.push_str("__library: Default::default(),\n");
+            inherent.push_str(&format!("pub fn __library(&self) -> &{kind} {{\n&self.0.__library\n}}\n"));
         }
         if self.class(root).exc_base.is_some() {
             slots.push_str("__exc: py::Field<py::Tup<py::Value>>,\n");

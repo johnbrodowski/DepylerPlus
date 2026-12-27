@@ -1565,14 +1565,20 @@ thread_local! {
     static HANDLED: RefCell<Vec<(u64, u64, Exc)>> = const { RefCell::new(Vec::new()) };
     /// The generators that are running now, the innermost last
     static ACTIVE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    static SERIAL: StdCell<u64> = const { StdCell::new(0) };
 }
 
+/// One count for all threads, as a generator can pass from one to another
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn serial() -> u64 {
-    SERIAL.with(|n| {
-        n.set(n.get() + 1);
-        n.get()
-    })
+    SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Let go of what this thread still records as being handled: a generator left
+/// inside an `except` block keeps its record, which refers to shared values
+pub fn forget_handled() {
+    let old = HANDLED.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    drop(old);
 }
 
 /// Held while an `except` block or a `finally` runs for an exception
@@ -2552,12 +2558,31 @@ impl<T: Clone> Global<T> {
         Global(RefCell::new(None))
     }
 }
-pub fn global<T: Clone>(slot: &'static std::thread::LocalKey<Global<T>>, name: &str) -> Res<T> {
-    let value = slot.with(|g| g.0.borrow().clone());
+impl<T> Global<T> {
+    fn clear(&self) {
+        let old = self.0.borrow_mut().take();
+        drop(old);
+    }
+}
+
+/// Where a module-level variable is kept: by one thread, or for all of them
+pub trait Place<T> {
+    fn with_global<R>(&'static self, f: impl FnOnce(&Global<T>) -> R) -> R;
+    fn keep(&'static self) {}
+}
+impl<T: 'static> Place<T> for std::thread::LocalKey<Global<T>> {
+    fn with_global<R>(&'static self, f: impl FnOnce(&Global<T>) -> R) -> R {
+        self.with(f)
+    }
+}
+
+pub fn global<T: Clone>(slot: &'static impl Place<T>, name: &str) -> Res<T> {
+    let value = slot.with_global(|g| g.0.borrow().clone());
     value.ok_or_else(|| Exc::new("NameError", &format!("name '{name}' is not defined")))
 }
-pub fn set_global<T: Clone>(slot: &'static std::thread::LocalKey<Global<T>>, value: T) {
-    let old = slot.with(|g| g.0.borrow_mut().replace(value));
+pub fn set_global<T: Clone>(slot: &'static impl Place<T>, value: T) {
+    slot.keep();
+    let old = slot.with_global(|g| g.0.borrow_mut().replace(value));
     drop(old);
 }
 
@@ -2611,6 +2636,8 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("ConnectionRefusedError", "ConnectionError"),
     ("ConnectionResetError", "ConnectionError"),
     ("socket.gaierror", "OSError"),
+    ("queue.Empty", "Exception"),
+    ("queue.Full", "Exception"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -2901,10 +2928,12 @@ pub fn run(program: fn() -> Res<()>) {
     check_build();
     // Python allows about 1000 nested calls; give them plenty of room
     let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+        // this thread takes the first turn; see `thread`
+        thread::acquire();
         let result = program();
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        match result {
+        let code = match result {
             Ok(()) => 0,
             Err(exc) if exc.is("SystemExit") => exc.exit_code(),
             Err(exc) => {
@@ -2913,7 +2942,10 @@ pub fn run(program: fn() -> Res<()>) {
                 eprintln!("Traceback (most recent call last):\n{}{sep}{text}", exc.class());
                 1
             }
-        }
+        };
+        thread::finish();
+        flush();
+        code
     });
     let code = thread.expect("could not start the program").join().unwrap_or(101);
     std::process::exit(code);
@@ -4180,7 +4212,8 @@ pub fn input(prompt: &str) -> Res<Str> {
     print(prompt);
     flush();
     let mut line = String::new();
-    match std::io::stdin().read_line(&mut line) {
+    // other threads run while this one waits for the line
+    match thread::blocking(|| std::io::stdin().read_line(&mut line)) {
         Ok(n) if n > 0 => Ok(Str::from(line.trim_end_matches(['\n', '\r']))),
         _ => Err(Exc::new("EOFError", "EOF when reading a line")),
     }

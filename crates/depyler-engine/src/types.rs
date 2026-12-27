@@ -65,6 +65,12 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("csvwriter", "py::extra::CsvWriter"),
     ("logger", "py::logging::Logger"),
     ("socket", "py::net::Socket"),
+    ("thread", "py::thread::Thread"),
+    ("lock", "py::thread::Lock"),
+    ("event", "py::thread::Event"),
+    ("queue", "py::thread::Queue"),
+    ("server", "py::server::Server"),
+    ("stream", "py::server::Stream"),
 ];
 
 impl Ty {

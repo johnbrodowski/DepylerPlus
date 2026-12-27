@@ -296,20 +296,20 @@ impl Object for DateTime {
     }
 }
 
-thread_local! {
-    static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
+static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn next_random() -> u64 {
-    SEED.with(|seed| {
-        if seed.get() == 0 {
-            use std::hash::{BuildHasher, Hasher};
-            seed.set(std::collections::hash_map::RandomState::new().build_hasher().finish() | 1);
-        }
-        seed.set(seed.get().wrapping_add(0x9E37_79B9_7F4A_7C15));
-        let z = (seed.get() ^ (seed.get() >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    })
+    // one sequence for all threads; only the thread with the turn is here
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut seed = SEED.load(Relaxed);
+    if seed == 0 {
+        use std::hash::{BuildHasher, Hasher};
+        seed = std::collections::hash_map::RandomState::new().build_hasher().finish() | 1;
+    }
+    seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    SEED.store(seed, Relaxed);
+    let z = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 pub fn random() -> f64 {
     (next_random() >> 11) as f64 / (1u64 << 53) as f64
@@ -351,7 +351,8 @@ pub fn perf_counter() -> f64 {
 }
 pub fn sleep(seconds: f64) {
     flush();
-    std::thread::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0)));
+    let length = std::time::Duration::from_secs_f64(seconds.max(0.0));
+    super::thread::blocking(|| std::thread::sleep(length));
 }
 
 /// `pickle.dumps` for plain data

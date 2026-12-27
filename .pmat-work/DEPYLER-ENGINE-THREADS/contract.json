@@ -1,0 +1,20 @@
+{
+  "ticket": "DEPYLER-ENGINE-THREADS",
+  "title": "Converted programs can serve several users at once: threading, queue.Queue and socketserver",
+  "requires": [
+    "A program uses threading (Thread with target/args/kwargs/name/daemon, subclasses with run, Lock, RLock, Semaphore, Event), queue.Queue, or socketserver (TCPServer, ThreadingTCPServer, ThreadingMixIn, BaseRequestHandler, StreamRequestHandler)"
+  ],
+  "ensures": [
+    "Only the thread that holds the turn runs converted code or touches its values",
+    "The turn is given up while waiting on a socket, lock, event, queue, join, sleep or input, and in a loop that another thread is waiting out",
+    "Module-level variables, class attributes, defaults, logging setup, warning filters and the random seed are one per program, not one per thread",
+    "An uncaught exception ends its own thread only and is reported; SystemExit ends it silently",
+    "The program ends after its non-daemon threads do; daemon threads never run again after that",
+    "What is not offered is refused at conversion time with a message"
+  ],
+  "invariants": [
+    "No value is read, written or dropped by a thread without the turn",
+    "No silent wrong output",
+    "A program without threads keeps its module variables in thread-local storage as before"
+  ]
+}

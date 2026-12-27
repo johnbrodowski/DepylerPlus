@@ -11,6 +11,8 @@ pub mod json;
 pub mod logging;
 pub mod net;
 pub mod regex;
+pub mod server;
+pub mod thread;
 pub mod tools;
 
 /// Whether this names one of Python's built-in exceptions
