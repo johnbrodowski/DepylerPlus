@@ -1,0 +1,101 @@
+b'hi\r\n'
+b'\x00\x1f\x7f\xff\t\\'
+b"it's" b'say "x"' b'both \' "'
+[b'a', b''] (b'b',)
+0 3 False True
+b'h\xc3\xa9llo' 5 6
+b'h\xc3\xa9llo' b'h\xe9llo'
+héllo héllo hÃ©llo
+Ol� Olé
+b'ab'
+ok
+not utf-8: b'Ol\xe9'
+80 10 b'PRIVMSG' b'#room' b'\n\rereht olleh: moor# GSMVIRP'
+2277 116 [80, 82, 73]
+True False True True
+b'PRIVMSG #room :hello there\r\nx' b'ababab' True True [b'a', b'ab', b'b']
+294
+b'one two,three' b'  one two,three' b'  one two,three ' b'one two,three \r\n'
+[b'one', b'two,three'] [b'', b'', b'one', b'two,three', b'\r\n'] [b'  one two', b'three \r\n']
+6 -1 4 2
+True True
+b'  1 two,three \r\n' b'  ONE TWO,THREE \r\n' b'abc'
+(b'  one two', b',', b'three \r\n') b'x, y, z'
+7 [b'foo'] 3
+barbar;baz;0
+True 1 b'x y'|b'z'
+['aa', 'a\n\tq'] ['aa', 'a\n\tq'] ['aa', 'a\n\tq']
+1 1 1 1
+-1 2 3
+_a a
+	q ['aa a\n', '\tq'] ['aa a\n', '\tq']
+False True True
+('aa', ' ', 'a\n\tq') ('aa', ' ', 'a\n\tq') aa a
+	q aa a
+  q
+AA A
+	Q False a a
+	q *aa a
+	q*
+['aa', 'a\n\tq'] ['aa', 'a\n\tq'] ['aa', 'a\n\tq']
+1 1 1 1
+-1 2 3
+_a a
+	q ['aa a\n', '\tq'] ['aa a\n', '\tq']
+False True True
+('aa', ' ', 'a\n\tq') ('aa', ' ', 'a\n\tq') aa a
+	q aa a
+  q
+['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k'] ['a\x0b', 'b\x0c', 'c\x1c', 'd\x1d', 'e\x1e', 'f\x85', 'g\u2028', 'h\u2029', 'i\r\n', 'j\r', 'k']
+[3, 3, 1] 1 2 2
+2 3 2
+2 2
+True b'\xc3\xa9\nsecond\n' ['é', 'second']
+10
+b'\x00\xff' b'one\n' [b'two\n', b'three\n', b'four']
+b'\x00\xffone\n' b'two\n' b'three\n' b'four' 
+[b'a', b'b'] [b'a', b'b'] [b'a', b'b']
+['a', 'b'] ['a', 'b'] ['x', 'y', 'z']
+['a', 'A'] ['a', 'a'] ['a\nb']
+['n'] ['a', 'b,c'] ['a', 'b,c']
+baa x	\.A
+x x<aa>x
+['a', 'b,c'] ['a', 'b,c'] a-b,c
+['x', 'y'] [',']
+[b'x', b'y'] [b',']
+['a', 'b'] [',']
+[b'c', b'd'] [b',']
+[b'q', b'r']
+int() base must be >= 2 and <= 36, or 0
+int() base must be >= 2 and <= 36, or 0
+int() base must be >= 2 and <= 36, or 0
+int() base must be >= 2 and <= 36, or 0
+int() base must be >= 2 and <= 36, or 0
+int() base must be >= 2 and <= 36, or 0
+10
+10
+36
+36
+31 31 5 15 -31 0 1000
+invalid literal for int() with base 0: '010'
+invalid literal for int() with base 0: '1__0'
+invalid literal for int() with base 0: '_10'
+invalid literal for int() with base 0: '10_'
+invalid literal for int() with base 0: '0x'
+invalid literal for int() with base 0: '+-1'
+unknown encoding: nosuchcodec a a
+unknown error handler name 'nosuchhandler'
+unknown error handler name 'nosuchhandler'
+a
+['\x85\xa0\xad'] '\u200b\u2028\ue000\U000e0001\u0378é日😀'
+q b'q'
+1
+['a', 'b'] b'rest'
+cannot decode
+caught 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte
+caught again
+No active exception to reraise
+got b'Ol\xe9'
+3 bytes: b'Ol\xe9'
+x-007   2.2| [1, 2] % ff
+1 and two

@@ -71,6 +71,7 @@ impl Gen {
             Ty::Iter(t) if lazy => (e.own(), self.t.see(&t)),
             Ty::Iter(t) => (format!("{}.into_iter()", self.up(&format!("{}.rest()", e.head()))), self.t.see(&t)),
             Ty::Str => (format!("{}.iter()", e.head()), Ty::Str),
+            Ty::Bytes => (format!("{}.iter()", e.head()), Ty::Int),
             Ty::Tuple(items) => {
                 let one = items.iter().fold(Ty::Unknown, |t, x| self.t.join(&t, x));
                 let whole = self.coerce(e, &Ty::VTuple(Box::new(one.clone())))?;
@@ -82,6 +83,7 @@ impl Gen {
                 return self.iter_of(E::atom(some, *inner), offset);
             }
             Ty::Native("file") => (format!("{}.iter()", self.up(&format!("{}.readlines()", e.head()))), Ty::Str),
+            Ty::Native("binary file") => (format!("{}.iter()", self.up(&format!("{}.readlines_bytes()", e.head()))), Ty::Bytes),
             Ty::Type(c) if self.class(c).is_enum => (format!("{}::all().into_iter()", self.rust(&Ty::Class(c))), Ty::Class(c)),
             Ty::Class(c) if self.method(c, "__iter__").is_some() => {
                 let id = self.method(c, "__iter__").unwrap_or(0);
@@ -178,7 +180,8 @@ impl Gen {
             "map" => {
                 let parts = g.at[1..].iter().map(|a| self.iter_arg(a)).collect::<R<Vec<_>>>()?;
                 let types: Vec<Ty> = parts.iter().map(|(_, t)| t.clone()).collect();
-                let (f, ret) = self.inline(g.need(0)?, &types, &Ty::Unknown)?;
+                let (first, function) = self.once(g.need(0)?, &types)?;
+                let (f, ret) = self.inline(&function, &types, &Ty::Unknown)?;
                 let (items, args) = match parts.as_slice() {
                     [(a, _)] => (a.clone(), "x".to_string()),
                     [(a, _), (b, _)] => (format!("{a}.zip({b})"), "x.0, x.1".to_string()),
@@ -186,20 +189,23 @@ impl Gen {
                 };
                 let ty = self.rust(&ret);
                 let all = self.up(&format!("{items}.map(|x| ({f})({args})).collect::<py::Res<Vec<{ty}>>>()"));
-                (format!("{all}.into_iter()"), ret)
+                (if first.is_empty() { format!("{all}.into_iter()") } else { format!("{{ {first}{all}.into_iter() }}") }, ret)
             }
             "filter" => {
                 let (items, ty) = self.iter_arg(g.need(1)?)?;
                 let out = self.temp("out");
+                let mut first = String::new();
                 let test = if g.need(0)?.written().is_some_and(is_none) {
                     self.truth(&E::place("x", ty.clone()))
                 } else {
-                    let (f, ret) = self.inline(g.need(0)?, &[ty.clone()], &Ty::Unknown)?;
+                    let (made_once, function) = self.once(g.need(0)?, std::slice::from_ref(&ty))?;
+                    first = made_once;
+                    let (f, ret) = self.inline(&function, &[ty.clone()], &Ty::Unknown)?;
                     let kept = self.up(&format!("({f})(x.clone())"));
                     self.truth(&E::atom(kept, ret))
                 };
                 let item = self.rust(&ty);
-                (format!("{{ let mut {out} = Vec::<{item}>::new(); for x in {items} {{ if {test} {{ {out}.push(x); }} }} {out}.into_iter() }}"), ty)
+                (format!("{{ {first}let mut {out} = Vec::<{item}>::new(); for x in {items} {{ if {test} {{ {out}.push(x); }} }} {out}.into_iter() }}"), ty)
             }
             "itertools.islice" => {
                 // only as much is taken as is asked for
@@ -263,10 +269,11 @@ impl Gen {
             [(a, _), (b, _)] if path == "map" => (format!("{a}.zip({b})"), "x.0, x.1".to_string()),
             _ => return self.no(g.offset, format!("{path} with this many arguments")),
         };
-        let test = g.need(0)?;
+        let (made_once, function) = self.once(g.need(0)?, &types)?;
+        let test = &function;
         // a lambda's defaults are worked out now, not when it is first called
         let kept = self.default_lets(test, types.len())?;
-        let setup = format!("let mut {src} = {items}; {kept}");
+        let setup = format!("{made_once}let mut {src} = {items}; {kept}");
         let f = self.temp("f");
         self.lazy(false, setup, names, |g, _| {
             let (first, step, item) = if path == "map" {
@@ -296,6 +303,14 @@ impl Gen {
         self.lazy(false, setup, &[], |g, _| {
             let check = g.check_generator();
             Ok((format!("if let Some(x) = {src}.next() {{ return Ok(Some(x)); }}{check}"), ty))
+        })
+    }
+
+    /// The function given to `map` or `filter`, made first if a call makes it
+    fn once(&mut self, a: &Arg, params: &[Ty]) -> R<(String, Arg)> {
+        Ok(match self.made_function(a, params)? {
+            Some((first, f)) => (first, Arg::done(f)),
+            None => (String::new(), a.clone()),
         })
     }
 
@@ -356,6 +371,12 @@ impl Gen {
             let made = gen.arg(a, &Ty::Str)?;
             gen.display(made)
         };
+        for a in [g.named("sep"), g.named("end")].into_iter().flatten() {
+            let made = self.arg(a, &Ty::Str)?;
+            if self.full(&made.ty) == Ty::Bytes {
+                return self.no(g.offset, "bytes as sep or end of print");
+            }
+        }
         let sep = g.named("sep").map(|a| text(self, a)).transpose()?.unwrap_or("\" \"".to_string());
         let end = g.named("end").map(|a| text(self, a)).transpose()?.unwrap_or("\"\\n\"".to_string());
         let literal = |code: &str| code.strip_prefix('"').and_then(|c| c.strip_suffix('"')).map(|c| c.replace('{', "{{").replace('}', "}}"));
@@ -484,14 +505,25 @@ impl Gen {
         let Some(a) = g.at.first() else { return Ok(E::atom("0", Ty::Int)) };
         let e = self.arg(a, &Ty::Unknown)?;
         let e = self.unopt(e);
+        if g.get(1, "base").is_some() {
+            let kind = self.full(&e.ty);
+            if kind == Ty::Any {
+                let base = self.arg_as(g.get(1, "base").map_or_else(|| g.need(1), Ok)?, &Ty::Int)?.own();
+                return Ok(E::atom(self.up(&format!("py::int_with_base({}, {base})", e.by_ref())), Ty::Int));
+            }
+            if !matches!(kind, Ty::Unknown | Ty::Str | Ty::Bytes) {
+                return self.no(g.offset, format!("int() of {} with a base", self.show(&kind)));
+            }
+        }
         Ok(match self.full(&e.ty) {
             Ty::Unknown => E::unknown(),
             Ty::Int => e,
             Ty::Bool => self.coerce(e, &Ty::Int)?,
             Ty::Float => E::atom(self.up(&format!("py::int_from_float({})", e.code)), Ty::Int),
-            Ty::Str => {
+            ty @ (Ty::Str | Ty::Bytes) => {
                 let base = g.get(1, "base").map_or(Ok("10".to_string()), |b| Ok(self.arg_as(b, &Ty::Int)?.own()))?;
-                E::atom(self.up(&format!("py::int_from_str({}, {base})", e.by_ref())), Ty::Int)
+                let name = if ty == Ty::Str { "int_from_str" } else { "int_from_bytes" };
+                E::atom(self.up(&format!("py::{name}({}, {base})", e.by_ref())), Ty::Int)
             }
             Ty::Any => E::atom(self.up(&format!("py::int_of({})", e.by_ref())), Ty::Int),
             Ty::Ext(_) => self.layer_number(e, "i64", Ty::Int, g.offset)?,
@@ -506,6 +538,7 @@ impl Gen {
             Ty::Unknown => E::unknown(),
             Ty::Int | Ty::Bool | Ty::Float => self.coerce(e, &Ty::Float)?,
             Ty::Str => E::atom(self.up(&format!("py::float_from_str({})", e.by_ref())), Ty::Float),
+            Ty::Bytes => E::atom(self.up(&format!("py::float_from_bytes({})", e.by_ref())), Ty::Float),
             Ty::Any => E::atom(self.up(&format!("py::float_of({})", e.by_ref())), Ty::Float),
             Ty::Ext(_) => self.layer_number(e, "f64", Ty::Float, g.offset)?,
             other => return self.no(g.offset, format!("float() of {}", self.show(&other))),
@@ -627,6 +660,9 @@ impl Gen {
                     _ => E::atom(format!("{}.length()", e.head()), Ty::Int),
                 }
             }
+            // `str(data, encoding)` decodes
+            "str" if g.at.len() > 1 || g.named("encoding").or(g.named("errors")).is_some() => self.str_decoding(&g)?,
+            "bytes" => self.bytes_new(&g)?,
             "str" => match g.at.first() {
                 None => E::text(""),
                 Some(a) => {
@@ -799,13 +835,38 @@ impl Gen {
     fn open(&mut self, g: Given) -> R<E> {
         let name = self.arg(g.need(0)?, &Ty::Unknown)?;
         let name = self.unopt(name);
+        if self.full(&name.ty) == Ty::Bytes {
+            return self.no(g.offset, "a file name made of bytes");
+        }
         let name = if self.full(&name.ty) == Ty::Any { self.coerce(name, &Ty::Str)? } else { name };
-        let mode = g.get(1, "mode").map(|a| self.arg_as(a, &Ty::Str)).transpose()?.unwrap_or(E::text("r"));
-        let newline = match g.named("newline").and_then(Arg::written) {
-            Some(e) if !is_none(e) => format!("Some({:?})", text(e).unwrap_or("")),
-            _ => "None".to_string(),
+        self.check_taken(&g, "open", 2, 1, &["mode", "newline", "encoding"])?;
+        self.open_file(&name.by_ref(), &g, 1)
+    }
+
+    /// The rest of `open(name, ...)` and `path.open(...)`: the mode is argument
+    /// `at`, and a mode written out says whether the file holds bytes
+    pub(super) fn open_file(&mut self, name: &str, g: &Given, at_mode: usize) -> R<E> {
+        let mode = g.get(at_mode, "mode").map(|a| self.arg_as(a, &Ty::Str)).transpose()?.unwrap_or(E::text("r"));
+        if mode.lit.as_ref().is_some_and(|m| m.contains('+')) {
+            let mode = mode.lit.unwrap_or_default();
+            return self.no(g.offset, format!("the open() mode \"{mode}\""));
+        }
+        let binary = mode.lit.as_ref().is_some_and(|m| m.contains('b'));
+        let given = |name: &str| g.named(name).and_then(Arg::written).filter(|e| !is_none(e));
+        if let Some(e) = given("encoding") {
+            let plain = text(e).map(|t| t.to_ascii_lowercase().replace(['-', '_'], ""));
+            if binary || plain.as_deref() != Some("utf8") {
+                return self.no(g.offset, "this encoding for open(); only utf-8 text is supported");
+            }
+        }
+        let newline = match given("newline") {
+            Some(_) if binary => return self.no(g.offset, "newline for a binary file"),
+            Some(e) => format!("Some({:?})", text(e).unwrap_or("")),
+            None => "None".to_string(),
         };
+        let open = if mode.lit.is_some() { "open" } else { "open_text" };
         let mode = mode.lit.as_ref().map_or(mode.by_ref(), |m| format!("{m:?}"));
-        Ok(E::atom(self.up(&format!("py::files::open({}, {mode}, {newline})", name.by_ref())), Ty::Native("file")))
+        let ty = Ty::Native(if binary { "binary file" } else { "file" });
+        Ok(E::atom(self.up(&format!("py::files::{open}({name}, {mode}, {newline})")), ty))
     }
 }

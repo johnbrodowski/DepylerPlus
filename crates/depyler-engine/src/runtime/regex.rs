@@ -25,14 +25,16 @@ enum Item {
     Class(char),
 }
 
-fn in_class(class: char, c: char) -> bool {
+/// A pattern made of bytes knows only the ASCII digits, letters and spaces
+fn in_class(class: char, c: char, ascii: bool) -> bool {
     match class {
+        'd' if ascii => c.is_ascii_digit(),
+        'w' if ascii => c.is_ascii_alphanumeric() || c == '_',
+        's' if ascii => c == ' ' || ('\t'..='\r').contains(&c),
         'd' => c.is_numeric() && !c.is_alphabetic(),
-        'D' => !in_class('d', c),
         'w' => c.is_alphanumeric() || c == '_',
-        'W' => !in_class('w', c),
         's' => c.is_whitespace(),
-        _ => !c.is_whitespace(),
+        _ => !in_class(class.to_ascii_lowercase(), c, ascii),
     }
 }
 
@@ -40,11 +42,19 @@ struct Parser {
     chars: Vec<char>,
     at: usize,
     names: Vec<Option<String>>,
+    /// The groups not yet closed
+    open: Vec<usize>,
 }
+
+/// Marks an error for something Python's `re` has and this matcher does not
+const LACKING: &str = "Unsupported";
 
 impl Parser {
     fn fail<T>(&self, what: &str) -> Res<T> {
         Err(Exc::new("error", &format!("{what} at position {}", self.at)))
+    }
+    fn lacks<T>(&self, what: &str) -> Res<T> {
+        Err(Exc::new(LACKING, what))
     }
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
@@ -70,9 +80,11 @@ impl Parser {
         Ok(Node::Seq(parts))
     }
     fn repeat(&mut self, mut atom: Node) -> Res<Node> {
+        let mut repeated = false;
         loop {
             let (low, high) = match self.peek() {
                 Some('*') => (0, usize::MAX),
+                Some('+') if repeated => return self.lacks("possessive repeats in a pattern"),
                 Some('+') => (1, usize::MAX),
                 Some('?') => (0, 1),
                 Some('{') => match self.counts() {
@@ -81,9 +93,16 @@ impl Parser {
                 },
                 _ => return Ok(atom),
             };
+            if repeated {
+                return self.fail("multiple repeat");
+            }
+            if matches!(atom, Node::Start | Node::End | Node::TextStart | Node::TextEnd | Node::Word(_)) {
+                return self.fail("nothing to repeat");
+            }
             self.at += 1;
             let greedy = !self.eat("?");
             atom = Node::Repeat(Box::new(atom), low, high, greedy);
+            repeated = true;
         }
     }
     /// `{m}`, `{m,}` or `{m,n}`; leaves the position on the closing brace
@@ -109,9 +128,42 @@ impl Parser {
             'B' => Node::Word(false),
             'A' => Node::TextStart,
             'Z' => Node::TextEnd,
-            '1'..='9' => Node::Back(c as usize - '0' as usize),
+            '1'..='9' => self.numbered(c)?,
             _ => Node::Char(self.plain_escape(c)?),
         })
+    }
+    /// Up to `most` more octal digits added to `code`
+    fn octal(&mut self, mut code: u32, most: usize) -> Res<char> {
+        for _ in 0..most {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(8)) else { break };
+            code = code * 8 + digit;
+            self.at += 1;
+        }
+        match char::from_u32(code).filter(|_| code <= 0o377) {
+            Some(c) => Ok(c),
+            None => self.fail("octal escape value outside of range 0-0o377"),
+        }
+    }
+    /// `\1` to `\99` name a group, three octal digits a character
+    fn numbered(&mut self, first: char) -> Res<Node> {
+        let next = self.peek().filter(char::is_ascii_digit);
+        let third = self.chars.get(self.at + 1).copied();
+        let octal = |c: char| c.is_digit(8);
+        if next.is_some_and(octal) && octal(first) && third.is_some_and(octal) {
+            return Ok(Node::Char(self.octal(first as u32 - '0' as u32, 2)?));
+        }
+        let mut group = first as usize - '0' as usize;
+        if let Some(d) = next {
+            group = group * 10 + (d as usize - '0' as usize);
+            self.at += 1;
+        }
+        if group >= self.names.len() {
+            return self.fail(&format!("invalid group reference {group}"));
+        }
+        if self.open.contains(&group) {
+            return self.fail("cannot refer to an open group");
+        }
+        Ok(Node::Back(group))
     }
     fn plain_escape(&mut self, c: char) -> Res<char> {
         Ok(match c {
@@ -120,9 +172,14 @@ impl Parser {
             'r' => '\r',
             'f' => '\x0c',
             'v' => '\x0b',
-            '0' => '\0',
-            'x' | 'u' => {
-                let n = if c == 'x' { 2 } else { 4 };
+            'a' => '\x07',
+            '0' => self.octal(0, 2)?,
+            'x' | 'u' | 'U' => {
+                let n = match c {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
                 let digits: String = self.chars[self.at..].iter().take(n).collect();
                 self.at += n;
                 let code = u32::from_str_radix(&digits, 16).ok().and_then(char::from_u32);
@@ -131,6 +188,52 @@ impl Parser {
             c if c.is_ascii_alphabetic() => return self.fail(&format!("bad escape \\{c}")),
             c => c,
         })
+    }
+    /// An escape inside `[...]`, where digits are always octal
+    fn class_escape(&mut self, e: char) -> Res<char> {
+        match e {
+            'b' => Ok('\x08'),
+            '0'..='7' => self.octal(e as u32 - '0' as u32, 2),
+            '8' | '9' => self.fail(&format!("bad escape \\{e}")),
+            _ => self.plain_escape(e),
+        }
+    }
+    /// What may follow `(?` other than the groups handled here
+    fn extension<T>(&mut self) -> Res<T> {
+        let rest: String = self.chars[self.at + 1..].iter().collect();
+        let named = [("<=", "lookbehind"), ("<!", "lookbehind"), ("#", "comments"), ("P=", "(?P=name)"), ("(", "conditional groups"), (">", "atomic groups")];
+        if let Some((_, what)) = named.iter().find(|(start, _)| rest.starts_with(start)) {
+            return self.lacks(&format!("{what} in a pattern"));
+        }
+        let flags = rest.chars().take_while(|c| "aiLmsux-".contains(*c)).count();
+        match rest.chars().nth(flags) {
+            Some(':') if flags > 0 => self.lacks("an inline flag for one part of a pattern"),
+            Some(')') if flags > 0 => self.fail("global flags not at the start of the expression"),
+            _ => self.fail("unknown extension"),
+        }
+    }
+    /// `(?i)` and the like at the start of the pattern, as the bits they stand for
+    fn global_flags(&mut self, bytes: bool) -> Res<i64> {
+        let mut bits = 0;
+        while self.chars[self.at..].starts_with(&['(', '?']) {
+            let letters: Vec<char> = self.chars[self.at + 2..].iter().take_while(|c| "aiLmsux".contains(**c)).copied().collect();
+            let end = self.at + 2 + letters.len();
+            if letters.is_empty() || self.chars.get(end) != Some(&')') {
+                break;
+            }
+            for letter in letters {
+                bits |= match letter {
+                    'i' => IGNORECASE,
+                    'm' => MULTILINE,
+                    's' => DOTALL,
+                    'a' => ASCII,
+                    'u' if !bytes => 0,
+                    other => return self.lacks(&format!("the inline flag {other} in a pattern")),
+                };
+            }
+            self.at = end + 1;
+        }
+        Ok(bits)
     }
     fn set(&mut self) -> Res<Node> {
         let negated = self.eat("^");
@@ -151,7 +254,7 @@ impl Parser {
                     items.push(Item::Class(e));
                     continue;
                 }
-                low = if e == 'b' { '\x08' } else { self.plain_escape(e)? };
+                low = self.class_escape(e)?;
             }
             let mut high = low;
             if self.peek() == Some('-') && self.chars.get(self.at + 1).is_some_and(|c| *c != ']') {
@@ -161,7 +264,7 @@ impl Parser {
                 if high == '\\' {
                     let e = self.peek().unwrap_or('\\');
                     self.at += 1;
-                    high = self.plain_escape(e)?;
+                    high = self.class_escape(e)?;
                 }
             }
             items.push(Item::Range(low, high));
@@ -195,11 +298,14 @@ impl Parser {
                         None
                     };
                     if self.peek() == Some('?') {
-                        return self.fail("unknown extension");
+                        return self.extension();
                     }
                     self.names.push(name);
                     let number = self.names.len() - 1;
-                    Node::Group(Box::new(self.either()?), Some(number))
+                    self.open.push(number);
+                    let inner = self.either()?;
+                    self.open.pop();
+                    Node::Group(Box::new(inner), Some(number))
                 };
                 if !self.eat(")") {
                     return self.fail("missing ), unterminated subpattern");
@@ -217,11 +323,17 @@ struct Flags {
     ignore_case: bool,
     multiline: bool,
     dotall: bool,
+    /// Set for a pattern made of bytes
+    ascii: bool,
 }
 
 pub const IGNORECASE: i64 = 2;
 pub const MULTILINE: i64 = 8;
 pub const DOTALL: i64 = 16;
+const ASCII: i64 = 256;
+/// The flag bits this matcher follows: ignore case, multiline, dot all, Unicode
+/// and ASCII
+const FOLLOWED: i64 = IGNORECASE | MULTILINE | DOTALL | 32 | ASCII;
 
 /// A compiled pattern
 #[derive(Clone)]
@@ -249,15 +361,21 @@ type Next<'n> = &'n mut dyn FnMut(usize, &mut State) -> Option<usize>;
 
 impl Run<'_> {
     fn same(&self, a: char, b: char) -> bool {
-        a == b || (self.flags.ignore_case && a.to_lowercase().eq(b.to_lowercase()))
+        if a == b || !self.flags.ignore_case {
+            return a == b;
+        }
+        if self.flags.ascii { a.eq_ignore_ascii_case(&b) } else { a.to_lowercase().eq(b.to_lowercase()) }
     }
     fn in_set(&self, items: &[Item], c: char) -> bool {
         let hit = |c: char| {
             items.iter().any(|item| match item {
                 Item::Range(a, b) => (*a..=*b).contains(&c),
-                Item::Class(class) => in_class(*class, c),
+                Item::Class(class) => in_class(*class, c, self.flags.ascii),
             })
         };
+        if self.flags.ascii {
+            return hit(c) || (self.flags.ignore_case && (hit(c.to_ascii_lowercase()) || hit(c.to_ascii_uppercase())));
+        }
         hit(c) || (self.flags.ignore_case && (c.to_lowercase().any(hit) || c.to_uppercase().any(hit)))
     }
     /// The width of a match of a one-character node, or None if it is not one
@@ -271,7 +389,7 @@ impl Run<'_> {
         }
     }
     fn is_word(&self, at: Option<usize>) -> bool {
-        at.and_then(|i| self.text.get(i)).is_some_and(|c| in_class('w', *c))
+        at.and_then(|i| self.text.get(i)).is_some_and(|c| in_class('w', *c, self.flags.ascii))
     }
     fn seq(&self, nodes: &[Node], at: usize, state: &mut State, next: Next) -> Option<usize> {
         match nodes.split_first() {
@@ -379,13 +497,39 @@ impl Run<'_> {
 }
 
 pub fn compile(text: &Str, flags: i64) -> Res<Pattern> {
-    let mut parser = Parser { chars: text.chars().collect(), at: 0, names: vec![None] };
+    build(text, flags, false)
+}
+
+fn build(text: &Str, flags: i64, ascii: bool) -> Res<Pattern> {
+    match parse(text, flags, ascii) {
+        Err(problem) if problem.is(LACKING) => cannot(&problem.py_str()),
+        made => made,
+    }
+}
+
+fn parse(text: &str, flags: i64, bytes: bool) -> Res<Pattern> {
+    let mut parser = Parser { chars: text.chars().collect(), at: 0, names: vec![None], open: Vec::new() };
+    let flags = flags | parser.global_flags(bytes)?;
+    if flags & !FOLLOWED != 0 {
+        return parser.lacks("this re flag");
+    }
     let node = parser.either()?;
     if parser.at < parser.chars.len() {
         return parser.fail("unbalanced parenthesis");
     }
-    let flags = Flags { ignore_case: flags & 2 != 0, multiline: flags & 8 != 0, dotall: flags & 16 != 0 };
-    Ok(Pattern(Rc::new(PatternObj { text: text.clone(), node, flags, names: parser.names })))
+    let flags = Flags {
+        ignore_case: flags & IGNORECASE != 0,
+        multiline: flags & MULTILINE != 0,
+        dotall: flags & DOTALL != 0,
+        ascii: bytes || flags & ASCII != 0,
+    };
+    Ok(Pattern(Rc::new(PatternObj { text: Str::from(text), node, flags, names: parser.names })))
+}
+
+/// What in a pattern written out in the source this matcher does not have
+pub fn unsupported(pattern: &str, bytes: bool) -> Option<String> {
+    let problem = parse(pattern, 0, bytes).err()?;
+    problem.is(LACKING).then(|| problem.py_str())
 }
 
 impl Pattern {
@@ -431,6 +575,9 @@ impl Pattern {
     }
     /// The one group, or the whole match when the pattern has no groups
     pub fn findall(&self, text: &Str) -> List<Str> {
+        if self.0.names.len() > 2 {
+            cannot("findall with several groups in a pattern that is not written out");
+        }
         let group = usize::from(self.0.names.len() == 2);
         List::collect(self.finditer(text).iter().map(|m| m.part(group).unwrap_or(s(""))))
     }
@@ -457,15 +604,64 @@ impl Pattern {
         Ok(Str::from(out))
     }
     pub fn sub(&self, new: &Str, text: &Str, limit: i64) -> Res<Str> {
-        self.sub_with(|m| m.expand(new), text, limit)
+        // Python reads the replacement first, so a bad one fails with no match
+        let pieces = self.template(new)?;
+        let filled = |m: Match| {
+            let one = |piece: &Piece| match piece {
+                Piece::Text(text) => text.clone(),
+                Piece::Group(group) => m.part(*group).map_or(String::new(), |part| part.to_string()),
+            };
+            Ok(Str::from(pieces.iter().map(one).collect::<String>()))
+        };
+        self.sub_with(filled, text, limit)
     }
-    pub fn split(&self, text: &Str) -> List<Str> {
+    /// The replacement text of `sub`, with Python's rules for backslashes
+    fn template(&self, new: &str) -> Res<Vec<Piece>> {
+        let mut parser = Parser { chars: new.chars().collect(), at: 0, names: self.0.names.clone(), open: Vec::new() };
+        let mut pieces = Vec::new();
+        while let Some(c) = parser.peek() {
+            parser.at += 1;
+            if c != '\\' {
+                pieces.push(Piece::Text(c.to_string()));
+                continue;
+            }
+            let Some(e) = parser.peek() else { return parser.fail("bad escape (end of pattern)") };
+            parser.at += 1;
+            pieces.push(match e {
+                'g' => Piece::Group(parser.named_group()?),
+                '0' => Piece::Text(parser.octal(0, 2)?.to_string()),
+                '1'..='9' => match parser.numbered(e)? {
+                    Node::Char(c) => Piece::Text(c.to_string()),
+                    Node::Back(group) => Piece::Group(group),
+                    _ => return parser.fail("bad escape"),
+                },
+                'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' => Piece::Text(match e {
+                    'b' => "\x08".to_string(),
+                    _ => parser.plain_escape(e)?.to_string(),
+                }),
+                '\\' => Piece::Text("\\".to_string()),
+                e if e.is_ascii_alphabetic() => return parser.fail(&format!("bad escape \\{e}")),
+                e => Piece::Text(format!("\\{e}")),
+            });
+        }
+        Ok(pieces)
+    }
+    pub fn split(&self, text: &Str, limit: i64) -> List<Str> {
         let chars: Vec<char> = text.chars().collect();
         let (mut out, mut at) = (Vec::new(), 0);
-        for hit in self.finditer(text).iter() {
+        let most = match limit {
+            0 => usize::MAX,
+            n => n.max(0) as usize,
+        };
+        for hit in self.finditer(text).iter().take(most) {
             let (start, end) = hit.range(0).unwrap_or((at, at));
             out.push(Str::from(chars[at..start].iter().collect::<String>()));
-            out.extend((1..self.0.names.len()).map(|i| hit.part(i).unwrap_or(s(""))));
+            for group in 1..self.0.names.len() {
+                match hit.part(group) {
+                    Some(part) => out.push(part),
+                    None => cannot("a split group that matched nothing"),
+                }
+            }
             at = end;
         }
         out.push(Str::from(chars[at..].iter().collect::<String>()));
@@ -485,6 +681,71 @@ impl Object for Pattern {
     }
     fn obj_repr(&self) -> String {
         format!("re.compile({})", str_repr(&self.0.text))
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        let most = match name {
+            "findall" | "finditer" | "search" | "match" | "fullmatch" => 1,
+            "split" => 2,
+            "sub" => 3,
+            _ => cannot(&format!("Pattern.{name} on a value of unknown type")),
+        };
+        check_count(name, &args, most)?;
+        let text = |i: usize| args.get(i).map_or_else(|| Err(missing(name)), Str::from_value);
+        let int = |i: usize| args.get(i).map_or(Ok(0), i64::from_value);
+        Ok(match name {
+            "search" => self.search(&text(0)?).to_value(),
+            "match" => self.match_(&text(0)?).to_value(),
+            "fullmatch" => self.fullmatch(&text(0)?).to_value(),
+            "findall" => self.findall(&text(0)?).to_value(),
+            "finditer" => self.finditer(&text(0)?).to_value(),
+            "split" => self.split(&text(0)?, int(1)?).to_value(),
+            _ => {
+                if matches!(args.first(), Some(Value::Func(_))) {
+                    cannot("Pattern.sub with a function on a value of unknown type");
+                }
+                self.sub(&text(0)?, &text(1)?, int(2)?)?.to_value()
+            }
+        })
+    }
+}
+
+fn missing(name: &str) -> Exc {
+    Exc::new("TypeError", &format!("{name}() is missing an argument"))
+}
+
+fn check_count(name: &str, args: &[Value], most: usize) -> Res<()> {
+    if args.len() <= most {
+        return Ok(());
+    }
+    Err(Exc::new("TypeError", &format!("{name}() takes at most {most} arguments ({} given)", args.len())))
+}
+
+enum Piece {
+    Text(String),
+    Group(usize),
+}
+
+impl Parser {
+    /// The `<name>` or `<number>` after `\g` in a replacement
+    fn named_group(&mut self) -> Res<usize> {
+        if !self.eat("<") {
+            return self.fail("missing <");
+        }
+        let start = self.at;
+        while self.peek().is_some_and(|c| c != '>') {
+            self.at += 1;
+        }
+        let name: String = self.chars[start..self.at].iter().collect();
+        if !self.eat(">") {
+            return self.fail("missing >, unterminated name");
+        }
+        if let Ok(number) = name.parse::<usize>() {
+            return if number < self.names.len() { Ok(number) } else { self.fail(&format!("invalid group reference {number}")) };
+        }
+        match self.names.iter().position(|n| n.as_deref() == Some(&name)) {
+            Some(number) => Ok(number),
+            None => Err(Exc::new("IndexError", &format!("unknown group name '{name}'"))),
+        }
     }
 }
 
@@ -537,38 +798,7 @@ impl Match {
     pub fn end(&self, group: &Value) -> Res<i64> {
         Ok(self.range(self.number(group)?).map_or(-1, |(_, b)| b as i64))
     }
-    /// Fill `\1` and `\g<name>` in replacement text
-    fn expand(&self, new: &Str) -> Res<Str> {
-        if !new.contains('\\') {
-            return Ok(new.clone());
-        }
-        let mut out = String::new();
-        let mut chars = new.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                out.push(c);
-                continue;
-            }
-            let group = match chars.next() {
-                Some('g') => {
-                    chars.next();
-                    let name: String = chars.by_ref().take_while(|c| *c != '>').collect();
-                    name.parse().map_or_else(|_| Value::Str(Str::from(name)), Value::Int)
-                }
-                Some(d) if d.is_ascii_digit() => Value::Int(d as i64 - '0' as i64),
-                Some('n') => {
-                    out.push('\n');
-                    continue;
-                }
-                other => {
-                    out.extend(other);
-                    continue;
-                }
-            };
-            out.push_str(&self.group(&group)?.unwrap_or(s("")));
-        }
-        Ok(Str::from(out))
-    }
+
 }
 
 impl Object for Match {
@@ -580,5 +810,124 @@ impl Object for Match {
     }
     fn address(&self) -> usize {
         Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+    fn obj_repr(&self) -> String {
+        let (start, end) = self.range(0).unwrap_or((0, 0));
+        let found: String = self.0.text[start..end].iter().collect();
+        let shown: String = str_repr(&found).chars().take(50).collect();
+        format!("<re.Match object; span=({start}, {end}), match={shown}>")
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        let group = |i: usize| args.get(i).cloned().unwrap_or(Value::Int(0));
+        Ok(match name {
+            "group" if args.len() < 2 => self.group(&group(0))?.to_value(),
+            "start" | "end" => {
+                check_count(name, &args, 1)?;
+                let at = if name == "start" { self.start(&group(0))? } else { self.end(&group(0))? };
+                at.to_value()
+            }
+            "groups" if args.is_empty() => self.groups().to_value(),
+            "groupdict" if args.is_empty() => self.groupdict().to_value(),
+            _ => cannot(&format!("Match.{name} with these arguments on a value of unknown type")),
+        })
+    }
+}
+
+// ---------------------------------------------------- patterns of bytes ----
+
+/// Each byte as the one character with its number, so one matcher serves both
+fn widened(data: &[u8]) -> Str {
+    Str::from(data.iter().map(|c| *c as char).collect::<String>())
+}
+fn narrowed(text: impl Iterator<Item = char>) -> Bytes {
+    Bytes::from(text.map(|c| c as u8).collect::<Vec<u8>>())
+}
+
+/// A compiled pattern made of bytes
+#[derive(Clone)]
+pub struct BytesPattern(Pattern);
+
+pub fn compile_bytes(pattern: &Bytes, flags: i64) -> Res<BytesPattern> {
+    if pattern.windows(2).any(|w| w[0] == b'\\' && matches!(w[1], b'u' | b'U' | b'N')) {
+        cannot("this escape in a bytes pattern");
+    }
+    build(&widened(pattern), flags, true).map(BytesPattern)
+}
+
+/// The pattern of a `str`, when the type of the pattern is only known at run time
+pub fn text_pattern(value: &Value) -> Res<Str> {
+    if let Value::Bytes(_) = value {
+        cannot("a bytes pattern whose type is not known at conversion time");
+    }
+    Str::from_value(value)
+}
+
+/// `re.split` and `re.findall` where neither the pattern nor the text has a type
+/// known at conversion time
+pub fn with_any(name: &str, pattern: &Value, text: &Value, limit: i64, flags: i64) -> Res<List<Value>> {
+    let args = if name == "split" { vec![text.clone(), Value::Int(limit)] } else { vec![text.clone()] };
+    let made = match pattern {
+        Value::Bytes(data) => compile_bytes(data, flags)?.call(name, args)?,
+        Value::Obj(compiled) => compiled.call(name, args)?,
+        _ => compile(&Str::from_value(pattern)?, flags)?.call(name, args)?,
+    };
+    List::<Value>::from_value(&made)
+}
+
+impl BytesPattern {
+    pub fn split(&self, data: &Bytes, limit: i64) -> Res<List<Bytes>> {
+        let (mut out, mut at) = (Vec::new(), 0);
+        let most = match limit {
+            0 => usize::MAX,
+            n => n.max(0) as usize,
+        };
+        for hit in self.0.finditer(&widened(data)).iter().take(most) {
+            let (start, end) = hit.range(0).unwrap_or((at, at));
+            out.push(Bytes::from(&data[at..start]));
+            for group in 1..=self.0.groups() {
+                match hit.part(group) {
+                    Some(part) => out.push(narrowed(part.chars())),
+                    None => cannot("a split group that matched nothing"),
+                }
+            }
+            at = end;
+        }
+        out.push(Bytes::from(&data[at..]));
+        Ok(List::new(out))
+    }
+    pub fn findall(&self, data: &Bytes) -> Res<List<Bytes>> {
+        if self.0.groups() > 1 {
+            cannot("findall with several groups in a bytes pattern");
+        }
+        Ok(List::collect(self.0.findall(&widened(data)).iter().map(|part| narrowed(part.chars()))))
+    }
+}
+
+impl Object for BytesPattern {
+    fn class_name(&self) -> &'static str {
+        "Pattern"
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["Pattern"]
+    }
+    fn address(&self) -> usize {
+        self.0.address()
+    }
+    fn obj_repr(&self) -> String {
+        format!("re.compile({})", bytes_repr(&narrowed(self.0 .0.text.chars())))
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        let data = |i: usize| args.get(i).map_or_else(|| Err(missing(name)), Bytes::from_value);
+        Ok(match name {
+            "split" => {
+                check_count(name, &args, 2)?;
+                self.split(&data(0)?, args.get(1).map_or(Ok(0), i64::from_value)?)?.to_value()
+            }
+            "findall" => {
+                check_count(name, &args, 1)?;
+                self.findall(&data(0)?)?.to_value()
+            }
+            _ => cannot(&format!("Pattern.{name} of a bytes pattern on a value of unknown type")),
+        })
     }
 }

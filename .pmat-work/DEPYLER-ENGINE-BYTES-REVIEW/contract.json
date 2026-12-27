@@ -1,0 +1,21 @@
+{
+  "ticket": "DEPYLER-ENGINE-BYTES-REVIEW",
+  "title": "Defects found by review of bytes and the library pieces",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "a method of a str, list, dict, set or tuple uses every argument as Python does, whether the type is known at conversion time or only while running, or refuses the call",
+    "a file opened in binary mode reads and writes bytes",
+    "re escapes (octal included) and the inline flags i, m, s and a match as Python does; other constructs are refused",
+    "ordering comparisons of objects try the reflected method, also on values of unknown type and in sorting and bisect",
+    "a function with a return annotation that can end after a caught exception returns None",
+    "compiled patterns work when their type is only known while running",
+    "int() of text or bytes follows Python's rules for every base",
+    "an unknown codec or error handler name raises LookupError",
+    "str and repr escape every character Python calls unprintable",
+    "a bare raise in a function called from an except block raises the exception being handled",
+    "an iterator of one type can be used where an iterator of any type is expected",
+    "str % value formats as Python does"
+  ],
+  "invariants": ["what cannot be done the way Python does it is refused at conversion or stops the program, never gives a different answer"],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

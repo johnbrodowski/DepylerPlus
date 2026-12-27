@@ -64,7 +64,8 @@ programs! {
     p06_optional_and_or p07_floats p08_closure p09_dict_groups p10_enum_dataclass
     p11_generators p12_generator_errors p13_class_values p14_override_defaults
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
-    p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts
+    p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
+    p25_plain_library p26_bytes_untyped p27_stdlib_wider
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -93,6 +94,64 @@ fn a_number_beyond_64_bits_stops_the_program() {
         let errors = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && errors.contains("OverflowError"), "{name}: {out:?}");
     }
+}
+
+/// What the converted program could not do the way Python does is refused
+#[test]
+fn says_which_uses_of_bytes_it_does_not_support() {
+    let cases = [
+        ("print(b\"%d\" % 5)\n", "bytes % int"),
+        ("x = bytearray(b\"ab\")\nprint(x)\n", "bytearray"),
+        ("x = b\"ab\"\nx[0] = 1\nprint(x)\n", "assigning into bytes"),
+        ("print(\"a\" + b\"b\")\n", "str + bytes"),
+        ("print(\"a\".encode(\"utf-16\"))\n", "utf-16"),
+        ("print(b\"a\".decode(\"utf-8\", \"backslashreplace\"))\n", "backslashreplace"),
+        ("import re\nprint(re.search(b\"a\", b\"cab\"))\n", "bytes pattern"),
+        ("print(1, 2, sep=b\" \")\n", "sep or end"),
+        ("with open(\"o\", \"wb\") as f:\n    f.write(\"ab\")\n", "str where bytes is expected"),
+    ];
+    for (source, about) in cases {
+        let said = refusal(source);
+        assert!(said.contains(about), "{source}: {said}");
+    }
+}
+
+#[test]
+fn says_which_uses_of_the_library_pieces_it_does_not_support() {
+    let cases = [
+        ("import struct\nprint(struct.pack(\"e\", 1.0))\n", "struct format \"e\""),
+        ("import struct\nfmt = \"B\"\nprint(struct.pack(fmt, 1))\n", "not written out"),
+        ("import struct\nprint(struct.Struct(\"B\"))\n", "struct.Struct"),
+        ("import base64\nprint(base64.b32encode(b\"a\"))\n", "base64.b32encode"),
+        ("import textwrap\nprint(textwrap.fill(\"a b\", 1))\n", "textwrap.fill"),
+        ("import logging\nlogging.basicConfig(filename=\"x\")\n", "logging option filename"),
+        ("import logging\nlogging.basicConfig(format=\"%(asctime)s %(message)s\")\n", "asctime"),
+        ("import logging\nlogging.getLogger().exception(\"a\")\n", "exception"),
+        ("import logging\nlogging.error(\"a\", exc_info=True)\n", "keyword arguments for the logging call"),
+        ("import logging\nprint(logging.StreamHandler())\n", "logging.StreamHandler"),
+        ("import warnings\nwarnings.filterwarnings(\"ignore\", message=\"a\")\n", "message of a warnings filter"),
+        ("from functools import partial\ndef f(a: int) -> int:\n    return a\nxs = [1]\nprint(partial(f, *xs)())\n", "partial with *"),
+        ("from functools import partial\ndef f(a: int, b: int = 1) -> int:\n    return a + b\ng = partial(f)\nprint(g(1, 2))\n", "calling a function value"),
+        ("from functools import total_ordering\n@total_ordering\nclass A:\n    pass\nprint(A())\n", "total_ordering"),
+        ("from contextlib import suppress as quiet\nwith quiet(KeyError):\n    print(1)\n", "suppress under another name"),
+    ];
+    for (source, about) in cases {
+        let said = refusal(source);
+        assert!(said.contains(about), "{source}: {said}");
+    }
+}
+
+/// With no logging configured, only warnings and errors are written, bare, to
+/// standard error
+#[test]
+fn unconfigured_logging_writes_the_bare_message_to_stderr() {
+    let source = "import logging\nlog = logging.getLogger(\"a\")\nlog.info(\"no\")\nlog.warning(\"bare %d\", 1)\nlogging.error(\"root\")\nlog.warning(\"then\")\nprint(\"out\")\n";
+    let made = depyler_engine::convert(source, None).expect("converts");
+    let out = build(&work("logging_bare"), &made.code, &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "out\n");
+    let errors = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    assert_eq!(errors, "bare 1\nERROR:root:root\nWARNING:a:then\n");
 }
 
 #[test]
@@ -129,4 +188,58 @@ fn leaves_a_module_with_nothing_to_run_to_the_previous_engine() {
 fn says_what_it_does_not_support_and_where() {
     let said = refusal("import collections\n\nprint(collections.Counter('aa'))\n");
     assert!(said.starts_with("line 3: ") && said.contains("Counter"), "{said}");
+}
+
+/// Found by review: a call that would be run without some of its arguments, or
+/// a pattern or file the support code would treat differently, is refused
+#[test]
+fn says_which_arguments_modes_and_patterns_it_does_not_support() {
+    let cases = [
+        ("print(\"a\".lower(1))\n", "these arguments for str.lower"),
+        ("x = [1]\nx.sort(None)\n", "these arguments for list.sort"),
+        ("x = {}\nx.update(a=1)\n", "these arguments for dict.update"),
+        ("x = {1}\nx.update({2}, {3})\nprint(x)\n", "these arguments for set.update"),
+        ("f = open(\"o\", encoding=\"latin-1\")\nprint(f.read())\n", "encoding"),
+        ("f = open(\"o\", \"r+b\")\nprint(f.read())\n", "open() mode \"r+b\""),
+        ("import re\nprint(re.search(r\"(?<=a)b\", \"ab\"))\n", "lookbehind"),
+        ("import re\nprint(re.search(r\"a++\", \"aa\"))\n", "possessive"),
+        ("import re\nprint(re.search(r\"(?x) a\", \"a\"))\n", "inline flag"),
+        ("import re\nprint(re.search(rb\"(?i:a)\", b\"A\"))\n", "bytes pattern"),
+        ("import re\nprint(re.split(r\"(?i:a)\", \"A\"))\n", "inline flag"),
+        ("from functools import partial\ndef f(a, b=2):\n    return a, b\ng = partial(f, 1)\nprint(g(), g(3))\n", "calling a function value"),
+        ("def f():\n    try:\n        pass\n    finally:\n        raise\nf()\n", "a bare raise here"),
+    ];
+    for (source, about) in cases {
+        let said = refusal(source);
+        assert!(said.contains(about), "{source}: {said}");
+    }
+}
+
+/// The same things, when they are only known while the program runs
+#[test]
+fn stops_where_only_the_running_program_shows_what_it_cannot_do() {
+    let cases = [
+        ("lookbehind", "import re\ndef f(p: str) -> None:\n    print(re.findall(p, \"ab\"))\nf(\"(?<=a)b\")\n"),
+        ("verbose", "import re\ndef f(flags: int) -> None:\n    print(re.findall(\"a b\", \"ab\", flags))\nf(64)\n"),
+        ("several_groups", "import re\np = re.compile(\"(a)(b)\")\nprint(p.findall(\"ab\"))\n"),
+        ("unmatched_group", "import re\nprint(re.split(\"(a)|b\", \"xby\"))\n"),
+        ("keywords", "class A:\n    def go(self, a):\n        return a\nx: list = [A(), 1]\nprint(x[0].go(a=1))\n"),
+        ("method", "x: list = [\"a\", 1]\nprint(x[0].translate({}))\n"),
+        ("mode", "def f(mode: str) -> None:\n    open(\"o\", mode)\nf(\"wb\")\n"),
+        ("codec", "def f(name: str) -> None:\n    print(b\"a\".decode(name))\nf(\"utf-16\")\n"),
+    ];
+    for (name, source) in cases {
+        let made = depyler_engine::convert(source, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let out = build(&work(name), &made.code, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && errors.contains("does not support"), "{name}: {out:?}");
+    }
+}
+
+#[test]
+fn a_whole_number_too_long_to_read_stops_the_program() {
+    let source = "print(int(\"99999999999999999999\"))\n";
+    let made = depyler_engine::convert(source, None).expect("converts");
+    let out = build(&work("long_text"), &made.code, &[]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("OverflowError"), "{out:?}");
 }

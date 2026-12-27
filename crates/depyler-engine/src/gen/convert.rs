@@ -19,6 +19,7 @@ impl Gen {
             }
             (Ty::Set(a) | Ty::Iter(a) | Ty::VTuple(a) | Ty::Deque(a), Ty::List(b)) | (Ty::List(a), Ty::Iter(b)) => self.fits(&a, &b),
             (Ty::Dict(k, v), Ty::Dict(k2, v2)) => self.fits(&k, &k2) && self.fits(&v, &v2),
+            (Ty::Iter(a), Ty::Iter(b)) => self.fits(&a, &b),
             (Ty::Class(a), Ty::Class(b)) => self.root(a) == self.root(b),
             (Ty::Class(a), Ty::Exc) => self.class(a).exc_base.is_some(),
             (Ty::Func(p, _), Ty::Func(q, _)) => p.len() == q.len(),
@@ -115,7 +116,15 @@ impl Gen {
                 };
                 self.coerce(made, &list((**b).clone()))
             }
-            (Ty::List(_), Ty::Iter(_)) => done(format!("py::Iter::new({}.iter())", e.head())),
+            (Ty::List(a), Ty::Iter(b)) => {
+                let items = self.convert_items(format!("{}.iter()", e.head()), a, b)?;
+                done(format!("py::Iter::new({items})"))
+            }
+            // taken one at a time still, each value changed as it comes
+            (Ty::Iter(a), Ty::Iter(b)) => {
+                let each = self.item_closure(a, b)?;
+                done(format!("{}.convert({each})", e.head()))
+            }
             (Ty::Class(a), Ty::Class(b)) if self.root(*a) == self.root(*b) => Ok(E { ty: to.clone(), ..e }),
             (Ty::Class(_), Ty::Exc) => done(format!("py::Exc::user({})", e.by_ref())),
             (Ty::Func(p, r), Ty::Func(q, s)) if p.len() == q.len() => self.adapt(&e, (p, r), (q, s)),
@@ -153,7 +162,7 @@ impl Gen {
         Ok(E::atom(format!("{{ let {f} = {}; std::rc::Rc::new(move |{}| Ok({code})) as {kind} }}", e.own(), head.join(", ")), ty))
     }
 
-    fn to_any(&mut self, e: E, from: &Ty) -> E {
+    pub(super) fn to_any(&mut self, e: E, from: &Ty) -> E {
         let code = match from {
             Ty::None if e.code == "()" => "py::Value::None".to_string(),
             Ty::None => format!("{{ {}; py::Value::None }}", e.code),
@@ -161,6 +170,7 @@ impl Gen {
             Ty::Int => format!("py::Value::Int({})", e.code),
             Ty::Float => format!("py::Value::Float({})", e.code),
             Ty::Str => format!("py::Value::Str({})", e.own()),
+            Ty::Bytes => format!("py::Value::Bytes({})", e.own()),
             Ty::List(t) if **t == Ty::Any => format!("py::Value::List({})", e.own()),
             Ty::VTuple(t) if **t == Ty::Any => format!("py::Value::Tuple({})", e.own()),
             Ty::Dict(k, v) if **k == Ty::Any && **v == Ty::Any => format!("py::Value::Dict({})", e.own()),
@@ -180,6 +190,7 @@ impl Gen {
             Ty::Int => "int".into(),
             Ty::Float => "float".into(),
             Ty::Str => "str".into(),
+            Ty::Bytes => "bytes".into(),
             Ty::List(t) => format!("list[{}]", self.show(&t)),
             Ty::Set(t) => format!("set[{}]", self.show(&t)),
             Ty::Deque(t) => format!("deque[{}]", self.show(&t)),

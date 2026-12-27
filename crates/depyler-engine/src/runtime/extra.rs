@@ -379,6 +379,11 @@ pub fn pickle_dumps(value: &Value) -> Res<Vec<u8>> {
                 out.extend((text.len() as u32).to_le_bytes());
                 out.extend(text.as_bytes());
             }
+            Value::Bytes(data) => {
+                out.push(b'B');
+                out.extend((data.len() as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
             Value::List(list) => {
                 out.extend(*b"](");
                 list.iter().try_for_each(|item| put(&item, out))?;
@@ -457,6 +462,10 @@ pub fn pickle_loads(data: &[u8]) -> Res<Value> {
                 let n = whole(take(match op { 0x8c => 1, b'X' => 4, _ => 8 })?);
                 let text = std::str::from_utf8(take(n)?).map_err(|_| bad())?;
                 stack.push(Value::Str(Str::from(text)));
+            }
+            b'C' | b'B' | 0x8e => {
+                let n = whole(take(match op { b'C' => 1, b'B' => 4, _ => 8 })?);
+                stack.push(Value::Bytes(Bytes::from(take(n)?)));
             }
             b']' => stack.push(Value::List(List::new(Vec::new()))),
             b'}' => stack.push(Value::Dict(Dict::new(Vec::new()))),

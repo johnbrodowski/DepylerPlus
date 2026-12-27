@@ -1,6 +1,7 @@
 //! Writes Rust for a program. The same code works out the types: it runs over
 //! the program until it learns nothing new, then once more for real.
 mod builtins;
+mod bytes;
 mod call;
 mod class;
 mod convert;
@@ -10,6 +11,7 @@ mod layered;
 mod module;
 mod names;
 mod narrow;
+mod stdlib;
 mod stmt;
 
 use crate::model::*;
@@ -127,6 +129,8 @@ pub struct Ctx {
     /// How to say `self`
     pub me: String,
     pub exc: Vec<String>,
+    /// How many `finally` blocks are around the current statement
+    pub cleanups: usize,
     /// Start and end of the blocks around the current statement
     pub blocks: Vec<(u32, u32)>,
     pub yields: Option<String>,

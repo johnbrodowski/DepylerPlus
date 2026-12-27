@@ -350,14 +350,19 @@ impl Gen {
 
     /// `__eq__`, `__lt__` and friends called with another object of the family
     fn compare_with(&mut self, id: usize, other: &str) -> String {
+        let call = self.call_with_other(id, other);
+        format!("py::Py::truthy(&py::must({call}))")
+    }
+
+    fn call_with_other(&mut self, id: usize, other: &str) -> String {
         let canon = self.canon(id);
-        let Some(param) = self.m.funcs[canon].params.first().map(|p| p.name.clone()) else { return "false".to_string() };
+        let Some(param) = self.m.funcs[canon].params.first().map(|p| p.name.clone()) else { return "Ok::<bool, py::Exc>(false)".to_string() };
         let arg = match self.full(&self.fact(&local(canon, &param))) {
             Ty::Any => format!("py::value({other})"),
             Ty::Opt(_) => format!("Some({other}.clone())"),
             _ => format!("{other}.clone()"),
         };
-        format!("py::Py::truthy(&py::must(self.{}({arg})))", self.method_fn(id))
+        format!("self.{}({arg})", self.method_fn(id))
     }
 
     fn equal_of(&mut self, class: usize) -> String {
@@ -401,14 +406,31 @@ impl Gen {
         "py::Object::address(self) as u64".to_string()
     }
 
-    fn order_of(&mut self, class: usize) -> String {
-        if let Some(id) = self.method(class, "__lt__") {
-            let less = self.compare_with(id, "other");
-            return format!(
-                "Ok(if {less} {{\nstd::cmp::Ordering::Less\n}} else if other.less_than(self) {{\nstd::cmp::Ordering::Greater\n}} else {{\nstd::cmp::Ordering::Equal\n}})"
-            );
+    fn compares(&self, class: usize) -> bool {
+        ["__lt__", "__le__", "__gt__", "__ge__"].iter().any(|name| self.method(class, name).is_some())
+    }
+
+    fn is_ordered_data(&self, class: usize) -> bool {
+        !self.compares(class) && self.class(class).data.as_ref().is_some_and(|d| d.order)
+    }
+
+    /// The comparison methods of a class, each by the sign that calls it
+    fn rich_of(&mut self, class: usize) -> String {
+        if self.is_ordered_data(class) {
+            return "Some(py::Object::obj_cmp(self, other).map(|order| match op {\npy::Cmp::Lt => order.is_lt(),\npy::Cmp::Le => order.is_le(),\npy::Cmp::Gt => order.is_gt(),\npy::Cmp::Ge => order.is_ge(),\n}))".to_string();
         }
-        if self.class(class).data.as_ref().is_some_and(|d| d.order) {
+        let mut arms = String::new();
+        for (name, sign) in [("__lt__", "Lt"), ("__le__", "Le"), ("__gt__", "Gt"), ("__ge__", "Ge")] {
+            if let Some(id) = self.method(class, name) {
+                let call = self.call_with_other(id, "other");
+                arms.push_str(&format!("py::Cmp::{sign} => Some({call}.map(|answer| py::Py::truthy(&answer))),\n"));
+            }
+        }
+        format!("match op {{\n{arms}_ => None,\n}}")
+    }
+
+    fn order_of(&mut self, class: usize) -> String {
+        if self.is_ordered_data(class) {
             let parts: String = self
                 .field_names(class)
                 .into_iter()
@@ -419,8 +441,7 @@ impl Gen {
                 .collect();
             return format!("{{\n{parts}Ok(std::cmp::Ordering::Equal)\n}}");
         }
-        let name = self.class(class).name.clone();
-        format!("Err(py::Exc::new(\"TypeError\", \"'<' not supported between instances of '{name}' and '{name}'\"))")
+        "py::rich_order(self, other)".to_string()
     }
 
     fn value_of_attribute(&mut self, class: usize, name: &str) -> Option<String> {
@@ -443,16 +464,33 @@ impl Gen {
     fn call_of_method(&mut self, class: usize, name: &str) -> Option<String> {
         let id = self.method(class, name).filter(|i| self.m.funcs[*i].kind == FnKind::Method)?;
         let canon = self.canon(id);
+        let simple = self.m.funcs[id].params.iter().all(|p| p.kind == ParamKind::Normal);
+        let needed = self.m.funcs[id].params.iter().filter(|p| p.default.is_none()).count();
         let params: Vec<String> = self.m.funcs[canon].params.iter().map(|p| p.name.clone()).collect();
         let args: Vec<String> = params
             .iter()
             .enumerate()
             .map(|(i, p)| {
                 let ty = self.rust(&self.fact(&local(canon, p)));
-                format!("py::cast::<{ty}>(args.get({i}).ok_or_else(|| py::Exc::new(\"TypeError\", \"{name}() is missing an argument\"))?)?")
+                format!("py::cast::<{ty}>(&args[{i}])?")
             })
             .collect();
-        Some(format!("Ok(py::value(&self.{}({})?))", self.method_fn(id), args.join(", ")))
+        let count = params.len();
+        let shown = format!("{}.{name}()", self.class(class).name);
+        if !simple {
+            return Some(format!("{{ let _ = args; py::cannot(\"calling {shown} on a value of unknown type\") }}"));
+        }
+        let short = if needed < count {
+            format!("py::cannot(\"calling {shown} without all its arguments on a value of unknown type\")")
+        } else {
+            format!("return Err(py::Exc::new(\"TypeError\", \"{shown} is missing an argument\"))")
+        };
+        let takes = if needed < count { format!("from {} to {}", needed + 1, count + 1) } else { format!("{}", count + 1) };
+        let plural = if count == 0 { "" } else { "s" };
+        let checks = format!(
+            "if args.len() < {count} {{ {short} }}\nif args.len() > {count} {{ return Err(py::Exc::new(\"TypeError\", &format!(\"{shown} takes {takes} positional argument{plural} but {{}} {{}} given\", args.len() + 1, if args.is_empty() {{ \"was\" }} else {{ \"were\" }}))) }}\n"
+        );
+        Some(format!("{{ {checks}Ok(py::value(&self.{}({})?)) }}", self.method_fn(id), args.join(", ")))
     }
 
     fn object_trait(&mut self, root: usize, family: &[usize]) -> String {
@@ -474,6 +512,8 @@ impl Gen {
         let equal = by_class(family, |c| self.equal_of(c));
         let hash = by_class(family, |c| self.hash_of(c));
         let order = by_class(family, |c| self.order_of(c));
+        let rich = by_class(family, |c| self.rich_of(c));
+        let compares = by_class(family, |c| self.compares(c).to_string());
         let none = "Err(py::no_attribute(py::Object::class_name(self), name))";
         let mut attrs: Vec<String> = self.dyn_attrs.iter().cloned().collect();
         attrs.sort();
@@ -503,7 +543,9 @@ impl Gen {
              fn obj_truthy(&self) -> bool {{\n{truth}\n}}\n\
              fn obj_eq(&self, other: &Self) -> bool {{\n{equal}\n}}\n\
              fn obj_hash(&self) -> u64 {{\n{hash}\n}}\n\
-             fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n"
+             fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n\
+             fn obj_rich(&self, op: py::Cmp, other: &Self) -> Option<py::Res<bool>> {{\nlet _ = other;\n{rich}\n}}\n\
+             fn obj_compares(&self) -> bool {{\n{compares}\n}}\n"
         );
         if family.iter().any(|c| self.method(*c, "__format__").is_some()) {
             let format = by_class(family, |c| match self.method(c, "__format__") {
@@ -569,13 +611,6 @@ impl Gen {
                 inherent.push_str(&self.method_code(*id)?);
                 inherent.push_str(&self.dispatcher(*id).unwrap_or_default());
             }
-        }
-        if family.iter().any(|c| self.method(*c, "__lt__").is_some()) {
-            let less = by_class(&family, |c| match self.method(c, "__lt__") {
-                Some(id) => self.compare_with(id, "other"),
-                None => "false".to_string(),
-            });
-            inherent.push_str(&format!("fn less_than(&self, other: &{name}) -> bool {{\n{less}\n}}\n"));
         }
         let object = self.object_trait(root, &family);
         Ok(format!(

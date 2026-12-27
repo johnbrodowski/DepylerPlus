@@ -1,0 +1,15 @@
+{
+  "ticket": "DEPYLER-ENGINE-BYTES",
+  "title": "Python's immutable bytes type",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "bytes literals, repr, str and format print exactly what Python prints",
+    "str.encode and bytes.decode give Python's result for utf-8, ascii and latin-1 with errors strict, replace and ignore",
+    "UnicodeDecodeError and UnicodeEncodeError can be caught and carry Python's message and args",
+    "indexing and iteration give int; slicing, membership, joining, comparison, hashing, truth and len match Python",
+    "the common bytes methods give Python's result, whether the type is known at conversion time or only while running",
+    "a re pattern made of bytes matches with Python's rules for bytes and split and findall give bytes"
+  ],
+  "invariants": ["a bytes operation that is not supported is refused at conversion or stops the program, never gives a different answer"],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

@@ -8,6 +8,7 @@ pub type Facts = Vec<(String, Ty)>;
 fn plain_type(name: &str) -> Option<Ty> {
     Some(match name {
         "str" => Ty::Str,
+        "bytes" => Ty::Bytes,
         "list" => list(Ty::Any),
         "dict" => dict(Ty::Any, Ty::Any),
         "set" => Ty::Set(Box::new(Ty::Any)),
@@ -191,7 +192,7 @@ impl Gen {
             (Ty::Exc, _) => format!("{}.is({short:?})", e.head()),
             (known, _) => {
                 let same = match (known, short.as_str()) {
-                    (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") => true,
+                    (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,
                     (Ty::List(_), "list") | (Ty::Dict(..), "dict") | (Ty::Set(_), "set") => true,
                     (Ty::Tuple(_) | Ty::VTuple(_), "tuple") | (Ty::Deque(_), "collections.deque") => true,
                     (Ty::Class(c), _) => {

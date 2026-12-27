@@ -1,0 +1,54 @@
+b'  one, two, three, \r\n' 21 True 32 10 b' o' b'\n\r ,eerht ,owt ,eno  '
+[b'one,', b'two,', b'three,'] [b'', b' one, two, three, \r\n'] [b'  one, two, three,', b'\r\n'] [b'one,', b'two, three, \r\n']
+b'one, two, three,' b'one, two, three, \r\n' b'  one, two, three, \r\n' b'  ONE, TWO, THREE, \r\n' b'  One, Two, Three, \r\n' b'  ONE, TWO, THREE, \r\n'
+0 18 5 0 0
+True False True False
+b'+ one, two, three, \r\n' (b'', b' ', b' one, two, three, \r\n') b' one, two, three, \r\n' b'  one, two, three, \r\n'
+[b'  one, two, three, \r\n'] 20 20 6f 6e 65 2c 20 74 77 6f 2c 20 74 68 72 65 65 2c 20 0d 0a b'  one, two, three, \r\n'
+'  one, two, three, \r\n' '  one, two, three, \r\n' '  one, two, three, \r\n' b'  one, two, three, \r\n' b'  one, two, three, \r\n'
+b'  one, two, three, \r\n ' b'  one, two, three, \r\n  one, two, three, \r\n' False False False b'one, two, three,' b'  one, two, three, \r\n'
+1519 [32, 32, 111, 110] 1 2
+b'abc abc' 7 True 97 99 b'bc' b'cba cba'
+[b'abc', b'abc'] [b'a', b'c abc'] [b'abc a', b'c'] [b'abc', b'abc']
+b'abc abc' b'abc abc' b'abc abc' b'ABC ABC' b'Abc Abc' b'ABC ABC'
+1 5 2 1 2
+True False True False
+b'a+c abc' (b'a', b'b', b'c abc') b'abc abc' b'00000abc abc'
+[b'abc abc'] 61 62 63 20 61 62 63 b'******abc abc*******'
+'abc abc' 'abc abc' 'abc abc' b'abc abc' b'abc abc'
+b'abc abcb' b'abc abcabc abc' False True False b'abcbabc' b'abc abc'
+620 [97, 98, 99, 32] 1 2
+b'h\xc3\xa9llo \xe2\x82\xac\xf0\x9f\x98\x80' b'h\xe9llo ??' b'h\xe9llo '
+'latin-1' codec can't encode characters in position 6-7: ordinal not in range(256)
+UnicodeEncodeError('latin-1', 'héllo €😀', 6, 8, 'ordinal not in range(256)') 6 8 ordinal not in range(256)
+b's' b's' b's'
+b's'
+'utf-8' codec can't decode byte 0xe9 in position 2: unexpected end of data
+UnicodeDecodeError('utf-8', b'Ol\xe9', 2, 3, 'unexpected end of data') 2 3 unexpected end of data
+Ol� Olé
+'utf-8' codec can't decode bytes in position 2-3: unexpected end of data
+UnicodeDecodeError('utf-8', b'ab\xe2\x82', 2, 4, 'unexpected end of data') 2 4 unexpected end of data
+ab� abâ
+'utf-8' codec can't decode byte 0xc3 in position 0: invalid continuation byte
+UnicodeDecodeError('utf-8', b'\xc3(', 0, 1, 'invalid continuation byte') 0 1 invalid continuation byte
+�( Ã(
+ok
+ok ok
+'ascii' codec can't decode byte 0xff in position 1: ordinal not in range(128)
+UnicodeDecodeError('ascii', b'a\xffb', 1, 2, 'ordinal not in range(128)') 1 2 ordinal not in range(128)
+b'12' 12
+b'\x00\x00\x00' 0
+b'AB' 0
+TypeError string argument without an encoding
+ValueError negative count
+ValueError bytes must be in range(0, 256)
+TypeError cannot convert 'float' object to bytes
+ValueError invalid literal for int() with base 10: b'xy'
+b'ab'
+TypeError can't concat str to bytes
+TypeError can only concatenate str (not "bytes") to str
+TypeError unsupported operand type(s) for +: 'int' and 'bytes'
+[b'  one', b'two', b'three', b''] [b'a', b'b,c'] [b'; ', b', ']
+[b'caf', b'\xc3\xa9 ', b'ok'] [b'XA', b'xb']
+b'\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff'
+b'\xde\xad\xbe\xef' 782079 b'' b'\x00\x00\x00'

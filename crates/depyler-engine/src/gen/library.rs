@@ -4,6 +4,7 @@ use super::builtins::Given;
 use super::call::{Arg, ArgValue};
 use super::expr::{typed, typed_ref};
 use super::*;
+use rustpython_parser::ast::Constant;
 
 fn tuple(items: Vec<Ty>) -> Ty {
     Ty::Tuple(items)
@@ -23,7 +24,7 @@ impl Gen {
     // ------------------------------------------------- argument helpers ----
 
     /// Argument `i` (or the one called `name`) as `&Str`
-    fn text_arg(&mut self, a: &Arg) -> R<String> {
+    pub(super) fn text_arg(&mut self, a: &Arg) -> R<String> {
         Ok(self.arg_as(a, &Ty::Str)?.by_ref())
     }
     fn str_at(&mut self, g: &Given, i: usize) -> R<String> {
@@ -48,26 +49,26 @@ impl Gen {
         }
     }
     /// An optional whole number, `None` when left out
-    fn maybe_int(&mut self, a: Option<&Arg>) -> R<String> {
+    pub(super) fn maybe_int(&mut self, a: Option<&Arg>) -> R<String> {
         match a {
             Some(a) if !a.written().is_some_and(is_none) => Ok(format!("Some({})", typed(&self.arg_as(a, &Ty::Int)?))),
             _ => Ok("None".to_string()),
         }
     }
-    fn int_or(&mut self, a: Option<&Arg>, default: &str) -> R<String> {
+    pub(super) fn int_or(&mut self, a: Option<&Arg>, default: &str) -> R<String> {
         match a {
             Some(a) => Ok(typed(&self.arg_as(a, &Ty::Int)?)),
             None => Ok(default.to_string()),
         }
     }
-    fn maybe_str(&mut self, a: Option<&Arg>) -> R<String> {
+    pub(super) fn maybe_str(&mut self, a: Option<&Arg>) -> R<String> {
         match a {
             Some(a) if !a.written().is_some_and(is_none) => Ok(format!("Some({})", self.text_arg(a)?)),
             _ => Ok("None".to_string()),
         }
     }
     /// An argument stored into a container slot
-    fn item(&mut self, a: &Arg, slot: &Ty) -> R<E> {
+    pub(super) fn item(&mut self, a: &Arg, slot: &Ty) -> R<E> {
         let hint = self.t.see(slot);
         let made = self.arg(a, &hint)?;
         self.put_made(made, slot)
@@ -88,6 +89,12 @@ impl Gen {
             return self.layer_value(path);
         }
         match path {
+            "logging.NOTSET" => int("0"),
+            "logging.DEBUG" => int("10"),
+            "logging.INFO" => int("20"),
+            "logging.WARNING" | "logging.WARN" => int("30"),
+            "logging.ERROR" => int("40"),
+            "logging.CRITICAL" | "logging.FATAL" => int("50"),
             "math.pi" => float("std::f64::consts::PI"),
             "math.e" => float("std::f64::consts::E"),
             "math.tau" => float("std::f64::consts::TAU"),
@@ -125,8 +132,8 @@ impl Gen {
             "pow" => ("**", None),
             "lt" => ("lt", Some("py::lt(&a, &b)")),
             "le" => ("le", Some("py::le(&a, &b)")),
-            "gt" => ("gt", Some("py::lt(&b, &a)")),
-            "ge" => ("ge", Some("py::le(&b, &a)")),
+            "gt" => ("gt", Some("py::gt(&a, &b)")),
+            "ge" => ("ge", Some("py::ge(&a, &b)")),
             "eq" => ("eq", Some("Ok(py::eq(&a, &b))")),
             "ne" => ("ne", Some("Ok(!py::eq(&a, &b))")),
             _ => return None,
@@ -168,6 +175,9 @@ impl Gen {
                 return self.library_method(me, Ty::Str, rest, args, whole, want);
             }
         }
+        if let Some(rest) = path.strip_prefix("bytes.") {
+            return self.bytes_class_call(rest, args, whole, want);
+        }
         if matches!(path, "map" | "filter") {
             let names = crate::model::names_in(whole);
             return self.lazy_call(path, Given::new(args, offset), &names);
@@ -200,6 +210,9 @@ impl Gen {
             "re" => self.re(name, &g, whole)?,
             "heapq" => self.heapq(name, &g)?,
             "pickle" => self.pickle(name, &g)?,
+            "base64" | "struct" | "bisect" | "textwrap" | "functools" | "warnings" | "logging" => {
+                self.stdlib(module, name, &g, whole, want)?
+            }
             _ => self.other_module(path, &g, whole)?,
         };
         match made {
@@ -561,25 +574,86 @@ impl Gen {
         Ok(Some(match name {
             "dump" => {
                 let value = self.any_at(g, 0)?;
-                let file = self.arg_as(g.need(1)?, &FILE)?;
+                let file = self.arg_as(g.need(1)?, &Ty::Native("binary file"))?;
                 atom(self.up(&format!("py::extra::pickle_dump({}, {})", value.by_ref(), file.by_ref())), Ty::None)
             }
             "load" => {
-                let file = self.arg_as(g.need(0)?, &FILE)?;
+                let file = self.arg_as(g.need(0)?, &Ty::Native("binary file"))?;
                 atom(self.up(&format!("py::extra::pickle_load({})", file.by_ref())), Ty::Any)
             }
             _ => return Ok(None),
         }))
     }
 
+    /// Refuse more than `positional` arguments by position, any name that is not
+    /// one of `names`, and an argument given both ways. The names are positions
+    /// `first` onwards
+    pub(super) fn check_taken(&self, g: &Given, what: &str, positional: usize, first: usize, names: &[&str]) -> R<()> {
+        let named = g.named.iter().all(|a| {
+            let at = a.name.as_deref().and_then(|n| names.iter().position(|known| *known == n));
+            at.is_some_and(|i| g.at.len() <= first + i)
+        });
+        if g.at.len() <= positional && named && !g.at.iter().any(|a| a.star) {
+            return Ok(());
+        }
+        self.no(g.offset, format!("these arguments for {what}()"))
+    }
+
+    /// Refuse a pattern written out in the source that the matcher cannot follow
+    fn check_pattern(&mut self, g: &Given) -> R<()> {
+        let found = match g.need(0)?.written() {
+            Some(Expr::Constant(c)) => match &c.value {
+                Constant::Str(pattern) => crate::runtime::regex::unsupported(pattern, false),
+                Constant::Bytes(pattern) => {
+                    let widened: String = pattern.iter().map(|c| *c as char).collect();
+                    crate::runtime::regex::unsupported(&widened, true).map(|what| format!("{what} (a bytes pattern)"))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match found {
+            Some(what) => self.no(g.offset, what),
+            None => Ok(()),
+        }
+    }
+
     /// `re.search(pattern, text)` is the compiled pattern's method
     fn re(&mut self, name: &str, g: &Given, whole: X) -> R<Option<E>> {
-        let flags_at = match name {
-            "compile" => 1,
-            "sub" => 4,
-            _ => 2,
+        // where the flags come, and the other argument that may be named
+        let (flags_at, extra): (usize, &str) = match name {
+            "compile" => (1, "flags"),
+            "split" => (3, "maxsplit"),
+            "sub" => (4, "count"),
+            _ => (2, "flags"),
         };
-        let pattern = self.str_at(g, 0)?;
+        if matches!(name, "compile" | "split" | "sub" | "search" | "match" | "fullmatch" | "findall" | "finditer") {
+            self.check_call(g, &format!("re.{name}"), flags_at + 1, &["flags", extra])?;
+        }
+        self.check_pattern(g)?;
+        let pattern = self.arg(g.need(0)?, &Ty::Unknown)?;
+        let pattern = self.unopt(pattern);
+        if self.full(&pattern.ty) == Ty::Any && matches!(name, "split" | "findall") {
+            let text = self.arg(g.need(1)?, &Ty::Unknown)?;
+            match self.full(&text.ty) {
+                Ty::Unknown => return Ok(Some(E::unknown())),
+                Ty::Str => {}
+                _ => {
+                    let text = self.coerce(text, &Ty::Any)?;
+                    let limit = self.int_or(g.get(2, "maxsplit").filter(|_| name == "split"), "0")?;
+                    let flags = self.int_or(g.get(flags_at, "flags"), "0")?;
+                    let code = format!("py::regex::with_any({name:?}, {}, {}, {limit}, {flags})", pattern.by_ref(), text.by_ref());
+                    return Ok(Some(atom(self.up(&code), list(Ty::Any))));
+                }
+            }
+        }
+        let pattern = match self.full(&pattern.ty) {
+            Ty::Unknown => return Ok(Some(E::unknown())),
+            Ty::Bytes => return Ok(Some(self.bytes_re(name, pattern, g, whole)?)),
+            // known only while running, when it may turn out to be bytes
+            Ty::Any => format!("&{}", self.up(&format!("py::regex::text_pattern({})", pattern.by_ref()))),
+            _ => self.coerce(pattern, &Ty::Str)?.by_ref(),
+        };
         let flags = self.int_or(g.get(flags_at, "flags"), "0")?;
         let compiled = atom(self.up(&format!("py::regex::compile({pattern}, {flags})")), REGEX);
         if name == "compile" {
@@ -589,19 +663,21 @@ impl Gen {
             return Ok(None);
         }
         let groups = g.at.first().and_then(Arg::written).and_then(text).map(|p| capture_count(p));
+        let named = g.named.iter().filter(|a| a.name.as_deref() != Some("flags"));
         let rest: Vec<Arg> = g
             .at
             .iter()
             .skip(1)
             .take(flags_at - 1)
+            .chain(named)
             .map(|a| Arg {
                 value: match &a.value {
                     ArgValue::Written(e) => ArgValue::Written(e),
                     ArgValue::Done(e) => ArgValue::Done(e.clone()),
                 },
                 star: a.star,
-                name: None,
-                spread: false,
+                name: a.name.clone(),
+                spread: a.spread,
             })
             .collect();
         if name == "findall" && groups.is_some_and(|n| n > 1) {
@@ -689,7 +765,7 @@ impl Gen {
                 let e = self.arg(g.need(0)?, &Ty::Unknown)?;
                 match self.t.see(&e.ty) {
                     Ty::List(_) | Ty::Dict(..) | Ty::Set(_) | Ty::Deque(_) => atom(format!("{}.copy()", e.head()), e.ty),
-                    Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::None | Ty::Unknown => e,
+                    Ty::Int | Ty::Float | Ty::Str | Ty::Bytes | Ty::Bool | Ty::None | Ty::Unknown => e,
                     _ => return Ok(None),
                 }
             }
@@ -706,6 +782,8 @@ impl Gen {
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
             (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
+            (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
+            (Ty::Native("logger"), "level") => atom(format!("{head}.level()"), Ty::Int),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
             _ => return None,
         })
@@ -714,20 +792,28 @@ impl Gen {
     pub fn library_method(&mut self, obj: E, ty: Ty, name: &str, args: Vec<Arg>, whole: X, want: &Ty) -> R<E> {
         let offset = at(whole);
         let g = Given::new(args, offset);
+        if let Some((kind, most, names)) = signature(&ty, name) {
+            // the names stand for the last of the positional arguments
+            self.check_taken(&g, &format!("{kind}.{name}"), most, most.saturating_sub(names.len()), names)?;
+        }
         let made = match &ty {
             Ty::Str => self.str_method(&obj, name, &g)?,
+            Ty::Bytes => self.bytes_method(&obj, name, &g)?,
+            Ty::Native("bytes regex") => self.bytes_regex_method(&obj, name, &g)?,
             Ty::List(t) => self.list_method(&obj, t, name, &g)?,
             Ty::Deque(t) => self.deque_method(&obj, t, name, &g)?,
             Ty::Dict(k, v) => self.dict_method(&obj, k, v, name, &g)?,
             Ty::Set(t) => self.set_method(&obj, t, name, &g)?,
             Ty::Tuple(_) | Ty::VTuple(_) => self.tuple_method(&obj, name, &g)?,
             Ty::Native("file") => self.file_method(&obj, name, &g)?,
+            Ty::Native("binary file") => self.binary_file_method(&obj, name, &g)?,
             Ty::Native("path") => self.path_method(&obj, name, &g)?,
             Ty::Native("match") => self.match_method(&obj, name, &g)?,
             Ty::Native("regex") => self.regex_method(&obj, name, &g)?,
             Ty::Native("csvwriter") => self.csv_method(&obj, name, &g)?,
             Ty::Native("datetime") => self.date_method(&obj, name, &g)?,
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
+            Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),
             _ => None,
         };
@@ -744,6 +830,7 @@ impl Gen {
         Ok(Some(match name {
             "lower" | "upper" | "capitalize" | "swapcase" | "title" => text(format!("{s}.{name}()")),
             "casefold" => text(format!("{s}.lower()")),
+            "encode" => self.str_encoding(&s, g)?,
             "strip" | "lstrip" | "rstrip" => {
                 let chars = self.maybe_str(g.at.first())?;
                 text(format!("{s}.{name}({chars})"))
@@ -758,7 +845,13 @@ impl Gen {
                 atom(self.up(&format!("{s}.{name}({sep}, {limit})")), list(Ty::Str))
             }
             "splitlines" => {
-                let keep = self.flag(g, "keepends", false)?;
+                let keep = match g.get(0, "keepends") {
+                    Some(a) => {
+                        let flag = self.arg(a, &Ty::Bool)?;
+                        self.truth(&flag)
+                    }
+                    None => "false".to_string(),
+                };
                 atom(format!("{s}.splitlines({keep})"), list(Ty::Str))
             }
             "partition" | "rpartition" => {
@@ -775,36 +868,43 @@ impl Gen {
                 text(format!("{s}.swap({old}, {new}, {limit})"))
             }
             "startswith" | "endswith" => {
-                let method = if name == "startswith" { "starts" } else { "ends" };
+                let end = name == "endswith";
+                let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
+                let bounded = g.at.len() > 1;
+                let test = |text: &str, part: &str| match (bounded, end) {
+                    (false, false) => format!("{text}.starts({part})"),
+                    (false, true) => format!("{text}.ends({part})"),
+                    (true, _) => format!("{text}.affixed({part}, from, to, {end})"),
+                };
+                let bounds = if bounded { format!("let (from, to) = ({start}, {stop}); ") } else { String::new() };
                 if let Some(Expr::Tuple(t)) = g.need(0)?.written() {
                     let v = self.temp("v");
                     let mut tests = Vec::new();
                     for e in &t.elts {
-                        tests.push(format!("{v}.{method}({})", self.as_type(e, &Ty::Str)?.by_ref()));
+                        let part = self.as_type(e, &Ty::Str)?.by_ref();
+                        tests.push(test(&v, &part));
                     }
                     let all = if tests.is_empty() { "false".to_string() } else { tests.join(" || ") };
-                    return Ok(Some(atom(format!("{{ let {v} = &{s}; {all} }}"), Ty::Bool)));
-                }
-                if g.at.len() != 1 {
-                    return Ok(None);
+                    return Ok(Some(atom(format!("{{ let {v} = &{s}; {bounds}{all} }}"), Ty::Bool)));
                 }
                 let part = self.str_at(g, 0)?;
-                atom(format!("{s}.{method}({part})"), Ty::Bool)
+                let test = test(&s, &part);
+                atom(if bounded { format!("{{ {bounds}{test} }}") } else { test }, Ty::Bool)
             }
             "find" | "rfind" | "index" | "rindex" => {
                 let part = self.str_at(g, 0)?;
                 let last = name.starts_with('r');
+                let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
                 if name.ends_with("index") {
-                    atom(self.up(&format!("{s}.index_of({part}, {last})")), Ty::Int)
+                    atom(self.up(&format!("{s}.index_of({part}, {start}, {stop}, {last})")), Ty::Int)
                 } else {
-                    let start = self.maybe_int(g.at.get(1))?;
-                    let stop = self.maybe_int(g.at.get(2))?;
                     atom(format!("{s}.position({part}, {start}, {stop}, {last})"), Ty::Int)
                 }
             }
             "count" => {
                 let part = self.str_at(g, 0)?;
-                atom(format!("{s}.count_of({part})"), Ty::Int)
+                let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
+                atom(format!("{s}.count_of({part}, {start}, {stop})"), Ty::Int)
             }
             "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" => atom(format!("{s}.{name}()"), Ty::Bool),
             "isnumeric" | "isdecimal" => atom(format!("{s}.isdigit()"), Ty::Bool),
@@ -821,7 +921,7 @@ impl Gen {
                 text(format!("{s}.zfill({width})"))
             }
             "expandtabs" => {
-                let size = self.int_or(g.at.first(), "8")?;
+                let size = self.int_or(g.get(0, "tabsize"), "8")?;
                 text(format!("{s}.expandtabs({size})"))
             }
             "format" => {
@@ -881,6 +981,11 @@ impl Gen {
                     None => format!("{l}.pop()"),
                 };
                 atom(self.up(&code), self.t.see(item))
+            }
+            "index" if g.at.len() > 1 => {
+                let v = self.item(g.need(0)?, item)?;
+                let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
+                atom(self.up(&format!("{l}.index_between({}, {start}, {stop})", typed_ref(&v))), Ty::Int)
             }
             "remove" | "index" | "count" => {
                 let v = self.item(g.need(0)?, item)?;
@@ -1034,6 +1139,11 @@ impl Gen {
         let (items, ty) = self.iter_of(obj.clone(), g.offset)?;
         let whole = format!("py::Tup::new({items}.collect())");
         let v = self.item(g.need(0)?, &ty)?;
+        if g.at.len() > 1 {
+            let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
+            let call = format!("{whole}.index_between({}, {start}, {stop})", typed_ref(&v));
+            return Ok(Some(atom(self.up(&call), Ty::Int)));
+        }
         let call = format!("{whole}.{name}({})", typed_ref(&v));
         Ok(Some(atom(if name == "index" { self.up(&call) } else { call }, Ty::Int)))
     }
@@ -1055,6 +1165,28 @@ impl Gen {
             }
             "readline" => atom(self.up(&format!("{f}.readline()")), Ty::Str),
             "readlines" => atom(self.up(&format!("{f}.readlines()")), list(Ty::Str)),
+            "close" | "flush" => atom(self.up(&format!("{f}.{name}()")), Ty::None),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn binary_file_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
+        let f = obj.head();
+        Ok(Some(match name {
+            "write" => {
+                let data = self.arg_as(g.need(0)?, &Ty::Bytes)?.by_ref();
+                atom(self.up(&format!("{f}.write_data({data})")), Ty::Int)
+            }
+            "writelines" => {
+                let items = self.iter_arg_as(g.need(0)?, &Ty::Bytes)?;
+                atom(self.up(&format!("{f}.writelines_data({items})")), Ty::None)
+            }
+            "read" => {
+                let count = self.maybe_int(g.at.first())?;
+                atom(self.up(&format!("{f}.read_data({count})")), Ty::Bytes)
+            }
+            "readline" => atom(self.up(&format!("{f}.readline_bytes()")), Ty::Bytes),
+            "readlines" => atom(self.up(&format!("{f}.readlines_bytes()")), list(Ty::Bytes)),
             "close" | "flush" => atom(self.up(&format!("{f}.{name}()")), Ty::None),
             _ => return Ok(None),
         }))
@@ -1097,13 +1229,27 @@ impl Gen {
         }))
     }
 
+    /// Refuse an `encoding` that is not the utf-8 the support code writes
+    fn utf8_only(&mut self, g: &Given, at: usize) -> R<()> {
+        let Some(e) = g.get(at, "encoding").and_then(Arg::written).filter(|e| !is_none(e)) else { return Ok(()) };
+        let plain = text(e).map(|t| t.to_ascii_lowercase().replace(['-', '_'], ""));
+        if plain.as_deref() == Some("utf8") {
+            return Ok(());
+        }
+        self.no(g.offset, "this encoding; only utf-8 text is supported")
+    }
+
     fn path_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
         let p = obj.head();
         Ok(Some(match name {
             "exists" | "is_file" | "is_dir" => atom(format!("{p}.{name}()"), Ty::Bool),
             "resolve" => atom(format!("{p}.resolve()"), PATH),
-            "read_text" => atom(self.up(&format!("{p}.read_text()")), Ty::Str),
+            "read_text" => {
+                self.utf8_only(g, 0)?;
+                atom(self.up(&format!("{p}.read_text()")), Ty::Str)
+            }
             "write_text" => {
+                self.utf8_only(g, 1)?;
                 let text = self.str_at(g, 0)?;
                 atom(self.up(&format!("{p}.write_text({text})")), Ty::Int)
             }
@@ -1127,17 +1273,7 @@ impl Gen {
                 let part = self.str_at(g, 0)?;
                 atom(format!("{p}.{name}({part})"), PATH)
             }
-            "open" => {
-                let mode = match g.get(0, "mode") {
-                    Some(a) => self.text_arg(a)?,
-                    None => "\"r\"".to_string(),
-                };
-                let newline = match g.named("newline").and_then(Arg::written) {
-                    Some(e) if !is_none(e) => format!("Some({:?})", text(e).unwrap_or("")),
-                    _ => "None".to_string(),
-                };
-                atom(self.up(&format!("py::files::open({p}.text(), {mode}, {newline})")), FILE)
-            }
+            "open" => self.open_file(&format!("{p}.text()"), g, 0)?,
             _ => return Ok(None),
         }))
     }
@@ -1194,7 +1330,8 @@ impl Gen {
             }
             "split" => {
                 let text = self.str_at(g, 0)?;
-                atom(format!("{p}.split({text})"), list(Ty::Str))
+                let limit = self.int_or(g.get(1, "maxsplit"), "0")?;
+                atom(format!("{p}.split({text}, {limit})"), list(Ty::Str))
             }
             "sub" => {
                 let limit = self.int_or(g.get(2, "count"), "0")?;
@@ -1254,6 +1391,57 @@ impl Gen {
             _ => return Ok(None),
         }))
     }
+}
+
+/// What a method of a built-in value takes: the name of its type, the most
+/// arguments, and those that may be given by name. Anything else is refused
+/// rather than left out
+fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'static str])> {
+    let (kind, most, names): (&str, usize, &[&str]) = match (ty, name) {
+        (Ty::Str, "lower" | "upper" | "capitalize" | "swapcase" | "title" | "casefold") => ("str", 0, &[]),
+        (Ty::Str, "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isnumeric" | "isdecimal") => ("str", 0, &[]),
+        (Ty::Str, "strip" | "lstrip" | "rstrip" | "removeprefix" | "removesuffix" | "partition" | "rpartition" | "join" | "zfill") => ("str", 1, &[]),
+        (Ty::Str, "split" | "rsplit") => ("str", 2, &["sep", "maxsplit"]),
+        (Ty::Str, "splitlines") => ("str", 1, &["keepends"]),
+        (Ty::Str, "expandtabs") => ("str", 1, &["tabsize"]),
+        (Ty::Str, "ljust" | "rjust" | "center") => ("str", 2, &[]),
+        (Ty::Str, "replace" | "startswith" | "endswith" | "find" | "rfind" | "index" | "rindex" | "count") => ("str", 3, &[]),
+        (Ty::List(_), "clear" | "reverse" | "copy") => ("list", 0, &[]),
+        (Ty::List(_), "sort") => ("list", 0, &["key", "reverse"]),
+        (Ty::List(_), "append" | "extend" | "pop" | "remove" | "count") => ("list", 1, &[]),
+        (Ty::List(_), "insert") => ("list", 2, &[]),
+        (Ty::List(_), "index") => ("list", 3, &[]),
+        (Ty::Deque(_), "pop" | "popleft" | "clear" | "reverse" | "copy") => ("deque", 0, &[]),
+        (Ty::Deque(_), "append" | "appendleft" | "extend" | "rotate") => ("deque", 1, &[]),
+        (Ty::Dict(..), "keys" | "values" | "items" | "popitem" | "clear" | "copy") => ("dict", 0, &[]),
+        (Ty::Dict(..), "update") => ("dict", 1, &[]),
+        (Ty::Dict(..), "get" | "pop" | "setdefault") => ("dict", 2, &[]),
+        (Ty::Set(_), "pop" | "clear" | "copy") => ("set", 0, &[]),
+        (Ty::Set(_), "add" | "discard" | "remove" | "update" | "union" | "intersection" | "difference") => ("set", 1, &[]),
+        (Ty::Set(_), "symmetric_difference" | "issubset" | "issuperset" | "isdisjoint") => ("set", 1, &[]),
+        (Ty::Tuple(_) | Ty::VTuple(_), "count") => ("tuple", 1, &[]),
+        (Ty::Tuple(_) | Ty::VTuple(_), "index") => ("tuple", 3, &[]),
+        (Ty::Float, "is_integer") => ("float", 0, &[]),
+        (Ty::Native("file" | "binary file"), "readline" | "readlines" | "close" | "flush") => ("file", 0, &[]),
+        (Ty::Native("file" | "binary file"), "read" | "write" | "writelines") => ("file", 1, &[]),
+        (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir") => ("Path", 0, &[]),
+        (Ty::Native("path"), "read_text") => ("Path", 1, &["encoding"]),
+        (Ty::Native("path"), "write_text") => ("Path", 2, &["encoding"]),
+        (Ty::Native("path"), "mkdir") => ("Path", 0, &["parents", "exist_ok"]),
+        (Ty::Native("path"), "unlink") => ("Path", 0, &["missing_ok"]),
+        (Ty::Native("path"), "with_suffix" | "with_name") => ("Path", 1, &[]),
+        (Ty::Native("path"), "open") => ("Path", 1, &["mode", "newline", "encoding"]),
+        (Ty::Native("match"), "groups" | "groupdict") => ("Match", 0, &[]),
+        (Ty::Native("match"), "start" | "end") => ("Match", 1, &[]),
+        (Ty::Native("regex"), "match" | "fullmatch" | "search" | "finditer" | "findall") => ("Pattern", 1, &[]),
+        (Ty::Native("regex"), "split") => ("Pattern", 2, &["maxsplit"]),
+        (Ty::Native("regex"), "sub") => ("Pattern", 3, &["count"]),
+        (Ty::Native("csvwriter"), "writerow" | "writerows") => ("writer", 1, &[]),
+        (Ty::Native("datetime"), "date" | "toordinal" | "weekday" | "isoformat") => ("datetime", 0, &[]),
+        (Ty::Native("datetime"), "strftime") => ("datetime", 1, &[]),
+        _ => return None,
+    };
+    Some((kind, most, names))
 }
 
 /// The number of capturing groups in a pattern

@@ -1,0 +1,21 @@
+{
+  "ticket": "DEPYLER-ENGINE-STDLIB1",
+  "title": "base64, struct, bisect, functools, contextlib.suppress, warnings, textwrap.dedent and basic logging",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "base64 standard and URL-safe encoding and decoding give Python's bytes and raise binascii.Error with Python's message",
+    "struct.pack, unpack, unpack_from and calcsize give Python's values and errors for the formats x c b B ? h H i I l L q Q n N f d s",
+    "bisect and insort find Python's position on any comparable items, with lo, hi and key",
+    "functools.partial keeps the values bound when it was made; total_ordering adds the comparisons Python adds",
+    "contextlib.suppress stops exactly the exceptions named and their subclasses",
+    "warnings filters by action and category; the action 'error' raises the warning",
+    "textwrap.dedent removes exactly the margin Python removes",
+    "logging writes the same records to the same stream as Python for basicConfig stream, format, level and force, and %-style arguments are formatted only when shown",
+    "with no logging configuration a logger writes warnings and errors to stderr as the bare message and nothing lower"
+  ],
+  "invariants": [
+    "a struct format, logging option or field, warning option or partial target that is not supported is refused at conversion time",
+    "integers outside 64 bits stop the program instead of giving a wrong number"
+  ],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

@@ -14,6 +14,7 @@ pub enum Ty {
     Int,
     Float,
     Str,
+    Bytes,
     List(Box<Ty>),
     Dict(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
@@ -53,13 +54,16 @@ pub fn opt(t: Ty) -> Ty {
 /// Python name, Rust path
 pub const NATIVES: &[(&str, &str)] = &[
     ("file", "py::files::File"),
+    ("binary file", "py::files::File"),
     ("path", "py::files::Path"),
     ("match", "py::regex::Match"),
     ("regex", "py::regex::Pattern"),
+    ("bytes regex", "py::regex::BytesPattern"),
     ("datetime", "py::extra::DateTime"),
     ("argparser", "py::extra::ArgParser"),
     ("namespace", "py::extra::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
+    ("logger", "py::logging::Logger"),
 ];
 
 impl Ty {

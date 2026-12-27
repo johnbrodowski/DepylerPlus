@@ -559,8 +559,8 @@ impl Gen {
                 let other = self.as_type(value, &cur.ty.clone())?;
                 format!("{}.update({}.items());", cur.head(), other.head())
             }
-            (Ty::Str, "+") if cur.kind == Kind::Place => {
-                let other = self.as_type(value, &Ty::Str)?;
+            (ty @ (Ty::Str | Ty::Bytes), "+") if cur.kind == Kind::Place => {
+                let other = self.as_type(value, &ty)?;
                 if other.lit.is_some() {
                     format!("{}.push(&{});", cur.code, other.code)
                 } else {
@@ -923,6 +923,8 @@ impl Gen {
             Some(e) => self.exception_value(e)?,
             None => match self.cx.exc.last() {
                 Some(current) => format!("{current}.clone()"),
+                // which exception that is, only the running program knows
+                None if self.cx.cleanups == 0 => "py::reraised()".to_string(),
                 None => return self.no(x.range.start().into(), "a bare raise here"),
             },
         };
@@ -966,6 +968,11 @@ impl Gen {
                 tests.push(format!("{exc}.is({name:?})"));
                 continue;
             }
+            let full = self.path(e).unwrap_or_default();
+            if full == "struct.error" || full == "binascii.Error" {
+                tests.push(format!("{exc}.is({full:?})"));
+                continue;
+            }
             let mut short = name.rsplit('.').next().unwrap_or("");
             if short == "IOError" || short == "EnvironmentError" {
                 short = "OSError";
@@ -997,9 +1004,15 @@ impl Gen {
         let inner = inner?;
         let used = frame.map_or([false; 3], |f| f.used);
         self.cx.assigned = before;
-        let cleanup = self.block(&x.finalbody)?;
+        self.cx.cleanups += 1;
+        let cleanup = self.block(&x.finalbody);
+        self.cx.cleanups -= 1;
+        let cleanup = cleanup?;
         let after = self.cx.assigned.clone();
         let (flow, exc) = (self.temp("flow"), self.temp("exc"));
+        let (held, raised) = (self.temp("handling"), self.temp("raised"));
+        // the exception on its way out is the current one while `finally` runs
+        let cleanup = format!("let {held} = match &{flow} {{ Err({raised}) => Some(py::Handling::new({raised})), Ok(_) => None }};\n{cleanup}drop({held});\n");
         let mut arms = String::new();
         if used[0] {
             let v = self.temp("v");
@@ -1063,7 +1076,8 @@ impl Gen {
             self.cx.layers.pop();
             after = join_states(after, self.cx.assigned.take());
             let all = test == "true";
-            arms.push((test, first + &code?));
+            let held = self.temp("handling");
+            arms.push((test, format!("let {held} = py::Handling::new(&{exc});\n") + &first + &code?));
             if all {
                 break;
             }
@@ -1127,15 +1141,18 @@ impl Gen {
                 }
             }
         }
+        if let Some(made) = self.suppress(x)? {
+            return Ok(made);
+        }
         let mut out = String::new();
         for item in &x.items {
             let made = self.value(&item.context_expr)?;
             match self.t.see(&made.ty) {
-                Ty::Native("file") => {
+                Ty::Native(kind @ ("file" | "binary file")) => {
                     let (file, closer) = (self.temp("file"), self.temp("_closer"));
                     out.push_str(&format!("let {file} = {};\nlet {closer} = py::files::Closer({file}.clone());\n", made.own()));
                     if let Some(var) = &item.optional_vars {
-                        out.push_str(&self.assign_to(var, E::place(file, Ty::Native("file")))?);
+                        out.push_str(&self.assign_to(var, E::place(file, Ty::Native(kind)))?);
                         out.push('\n');
                     }
                 }
@@ -1148,6 +1165,50 @@ impl Gen {
             }
         }
         Ok(out + &self.block(&x.body)?)
+    }
+
+    /// `with contextlib.suppress(...):` is `try` with handlers that do nothing
+    fn suppress(&mut self, x: &'static ast::StmtWith) -> R<Option<String>> {
+        let mut found = None;
+        for item in &x.items {
+            if let Expr::Call(c) = &item.context_expr {
+                if self.path(&c.func).as_deref() == Some("contextlib.suppress") {
+                    found = Some((item, c));
+                }
+            }
+        }
+        let Some((item, call)) = found else { return Ok(None) };
+        let offset = at(&item.context_expr);
+        // the name is how `diverges` knows the block can be left early
+        if dotted(&call.func).is_none_or(|n| n.rsplit('.').next() != Some("suppress")) {
+            return self.no(offset, "suppress under another name");
+        }
+        if x.items.len() > 1 || item.optional_vars.is_some() || !call.keywords.is_empty() {
+            return self.no(offset, "suppress together with `as` or another context manager");
+        }
+        let exc = self.temp("exc");
+        let mut tests = Vec::new();
+        for kind in &call.args {
+            if matches!(kind, Expr::Starred(_) | Expr::Tuple(_)) {
+                return self.no(offset, "these arguments for suppress()");
+            }
+            tests.push(self.handler_test(Some(kind), &exc, offset)?.0);
+        }
+        let test = if tests.is_empty() { "false".to_string() } else { tests.join(" || ") };
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        let before = self.cx.assigned.clone();
+        let label = self.push(FrameKind::Try, "attempt");
+        let body = self.block(&x.body);
+        self.cx.frames.pop();
+        let body = body?;
+        self.forget(&names);
+        // what the block gives a value may have been skipped
+        self.cx.assigned = before;
+        let throw = self.throw(&exc);
+        Ok(Some(format!(
+            "match '{label}: {{\n{body}Ok::<(), py::Exc>(())\n}} {{\nOk(()) => {{}}\nErr({exc}) if {test} => {{}}\nErr({exc}) => {{ {throw}; }}\n}}"
+        )))
     }
 
     fn delete(&mut self, x: &'static ast::StmtDelete) -> R<String> {
