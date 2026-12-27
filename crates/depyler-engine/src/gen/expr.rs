@@ -192,7 +192,11 @@ impl Gen {
                 if let Some((shift, mask, mask_first)) = masked(b) {
                     return self.masked_shift(shift, mask, mask_first, want, at(e));
                 }
-                let (l, r) = (self.expr(&b.left, want)?, self.expr(&b.right, want)?);
+                let l = self.expr(&b.left, want)?;
+                // a fixed tuple stops at twelve values; `%` takes any number
+                let many = b.op == Operator::Mod && matches!(self.full(&l.ty), Ty::Str) && matches!(&*b.right, Expr::Tuple(t) if t.elts.len() > 12);
+                let want = if many { Ty::VTuple(Box::new(Ty::Any)) } else { want.clone() };
+                let r = self.expr(&b.right, &want)?;
                 self.binop(op_text(b.op), l, r, at(e))
             }
             Expr::UnaryOp(u) => self.unary(u, at(e)),

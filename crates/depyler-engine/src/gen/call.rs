@@ -323,13 +323,28 @@ impl Gen {
     }
 
     /// Whether a default can simply be written again at each call
-    pub fn plain_default(e: X) -> bool {
+    /// Whether function `id` can write this default out again at each call
+    pub fn plain_default(&self, id: usize, e: X) -> bool {
         match e {
-            Expr::Constant(_) | Expr::Name(_) | Expr::Attribute(_) | Expr::Lambda(_) => true,
-            Expr::UnaryOp(u) => Self::plain_default(&u.operand),
-            Expr::Tuple(t) => t.elts.iter().all(Self::plain_default),
+            Expr::Constant(_) | Expr::Lambda(_) => true,
+            // Python reads a module's variable once, where the function is
+            // defined, so it is kept from there like any computed default
+            Expr::Name(n) => !(self.keeps_defaults(id) && self.module_variable(&n.id)),
+            Expr::Attribute(a) => self.plain_default(id, &a.value),
+            Expr::UnaryOp(u) => self.plain_default(id, &u.operand),
+            Expr::Tuple(t) => t.elts.iter().all(|e| self.plain_default(id, e)),
             _ => false,
         }
+    }
+    /// A function inside a function has nowhere to keep a default of its own
+    fn keeps_defaults(&self, id: usize) -> bool {
+        self.m.funcs[id].class.is_some() || self.m.top_funcs.values().any(|top| *top == id)
+    }
+    fn module_variable(&self, name: &str) -> bool {
+        self.m.funcs[0].names.contains_key(name)
+            && !self.m.top_funcs.contains_key(name)
+            && !self.m.class_ids.contains_key(name)
+            && !self.m.aliases.contains_key(name)
     }
     pub fn default_static(id: usize, param: &str) -> String {
         format!("G_default_{id}_{param}")
@@ -350,7 +365,7 @@ impl Gen {
         if w.data {
             return self.data_default(d, &w.key);
         }
-        if !Self::plain_default(d) {
+        if !self.plain_default(id, d) {
             let name = self.m.funcs[id].params[i].name.clone();
             return Ok(self.up(&format!("py::global(&{}, {name:?})", Self::default_static(id, &name))));
         }
