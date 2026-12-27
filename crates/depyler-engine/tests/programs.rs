@@ -27,14 +27,19 @@ fn rustc(args: &[&std::ffi::OsStr]) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// Build the converted program, run it in its own folder and give what it printed
-fn run(dir: &Path, code: &str, links: &[&std::ffi::OsStr]) -> String {
+/// Build the converted program and run it in its own folder
+fn build(dir: &Path, code: &str, links: &[&std::ffi::OsStr]) -> std::process::Output {
     let (source, program) = (dir.join("program.rs"), dir.join(format!("program{}", std::env::consts::EXE_SUFFIX)));
     std::fs::write(&source, code).expect("source written");
     let mut args = vec![source.as_os_str(), "-o".as_ref(), program.as_os_str()];
     args.extend_from_slice(links);
     rustc(&args);
-    let out = Command::new(&program).current_dir(dir).output().expect("program runs");
+    Command::new(&program).current_dir(dir).output().expect("program runs")
+}
+
+/// What the converted program printed
+fn run(dir: &Path, code: &str, links: &[&std::ffi::OsStr]) -> String {
+    let out = build(dir, code, links);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
 }
@@ -59,7 +64,35 @@ programs! {
     p06_optional_and_or p07_floats p08_closure p09_dict_groups p10_enum_dataclass
     p11_generators p12_generator_errors p13_class_values p14_override_defaults
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
-    p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept
+    p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts
+}
+
+/// Python's whole numbers have no limit and these have 64 bits, so each of
+/// these has to stop with `OverflowError` rather than print a wrong number
+#[test]
+fn a_number_beyond_64_bits_stops_the_program() {
+    let cases = [
+        ("shift", "def f(a: int, b: int) -> int:\n    return a << b\nprint(f(1, 63))\n"),
+        ("shift_far", "def f(a: int, b: int) -> int:\n    return a << b\nprint(f(3, 200))\n"),
+        ("shift_negative", "x = -3\nx <<= 62\nprint(x)\n"),
+        ("shift_constant", "limit = 1 << 63\nprint(limit > 0)\n"),
+        ("shift_any", "items = [1, \"a\"]\nprint(items[0] << 64)\n"),
+        // worked out in decimals, each of these would give a wrong answer
+        ("part_compared", "def f(x: float) -> None:\n    print(x == (1 << 64) + 1)\nf(18446744073709551616.0)\n"),
+        ("part_remainder", "z: float = ((1 << 64) + 1) % 10\nprint(z)\n"),
+        ("part_floor", "import math\nprint(math.floor((1 << 63) + 1000))\n"),
+        ("part_beside_a_number", "def f(n: int) -> float:\n    return (n + 2 ** 64) % 2 ** 64\nprint(f(5))\n"),
+        ("two_slots", "y = 0\nx = 1.5\nx = y = 1 << 63\nprint(x, y)\n"),
+        ("two_slots_apart", "d = 0\nb = 1.5\na, b = c, d = 0, 1 << 63\nprint(d - 1)\n"),
+        ("from_float", "x = 9.25e18\nprint(int(x))\n"),
+        ("from_float_low", "x = -9.25e18\nprint(int(x))\n"),
+    ];
+    for (name, source) in cases {
+        let made = depyler_engine::convert(source, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let out = build(&work(name), &made.code, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && errors.contains("OverflowError"), "{name}: {out:?}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Statements and function bodies
 use super::call::Arg;
-use super::expr::{op_text, typed};
+use super::expr::{op_text, too_big, typed};
 use super::names::ident;
 use super::*;
 use rustpython_parser::ast::{self, Ranged};
@@ -297,8 +297,22 @@ impl Gen {
         {
             return Ok(String::new());
         }
-        let hint = self.hint_for(&targets[0]);
-        let made = self.expr(value, &hint)?;
+        let made = match (&targets[0], value) {
+            // `a, b = 0, 1 << 63`: each item has to see the slot it is headed for
+            (Expr::Tuple(to), Expr::Tuple(from)) if targets.len() == 1 && to.elts.len() == from.elts.len() && from.elts.iter().any(too_big) => {
+                let mut items = Vec::new();
+                for (slot, item) in to.elts.iter().zip(&from.elts) {
+                    let hint = self.hint_for(slot);
+                    items.push(self.stored(item, &hint)?);
+                }
+                self.make_tuple(&items)
+            }
+            _ => {
+                let hint = self.hint_for(&targets[0]);
+                // `x = y = ...` has more than one slot, so no one of them decides
+                if targets.len() == 1 { self.stored(value, &hint)? } else { self.expr(value, &hint)? }
+            }
+        };
         if let [target] = targets {
             return self.assign_to(target, made);
         }
@@ -525,7 +539,7 @@ impl Gen {
             _ => {}
         }
         let Some(value) = &x.value else { return Ok(String::new()) };
-        let made = self.expr(value, &ty)?;
+        let made = self.stored(value, &ty)?;
         let made = self.coerce(made, &ty)?;
         self.assign_to(&x.target, made)
     }
