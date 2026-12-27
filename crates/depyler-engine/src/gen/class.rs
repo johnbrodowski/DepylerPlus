@@ -182,26 +182,43 @@ impl Gen {
     }
 
     /// The method run for an object of each class, when subclasses differ
-    fn dispatcher(&mut self, canon: usize) -> Option<String> {
+    fn dispatcher(&mut self, canon: usize) -> R<Option<String>> {
         let f = &self.m.funcs[canon];
         let skip = f.name == "__init__" || matches!(f.kind, FnKind::Setter | FnKind::Static | FnKind::ClassMethod);
-        if skip || self.canon(canon) != canon || self.overrides(canon).len() < 2 {
-            return None;
-        }
-        let (name, class) = (f.name.clone(), f.class?);
+        let Some(class) = f.class.filter(|_| !skip && self.canon(canon) == canon && self.overrides(canon).len() >= 2) else {
+            return Ok(None);
+        };
+        let name = f.name.clone();
         let count = f.params.len();
         let types: Vec<String> = (0..count).map(|i| self.rust(&self.fact(&local(canon, &self.m.funcs[canon].params[i].name)))).collect();
         let head: Vec<String> = types.iter().enumerate().map(|(i, t)| format!("p{i}: {t}")).collect();
         let args = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>().join(", ");
-        let parts: Vec<(usize, String)> = self
-            .family(class)
-            .into_iter()
-            .filter_map(|c| Some((c, format!("self.{}({args})", self.impl_fn(self.method(c, &name)?)))))
-            .collect();
+        let found: Vec<(usize, usize)> = self.family(class).into_iter().filter_map(|c| Some((c, self.method(c, &name)?))).collect();
+        if self.strict {
+            found.iter().try_for_each(|(_, id)| self.same_signature(canon, *id))?;
+        }
+        let parts: Vec<(usize, String)> = found.into_iter().map(|(c, id)| (c, format!("self.{}({args})", self.impl_fn(id)))).collect();
         let body = chain(parts, format!("self.{}({args})", self.impl_fn(canon)));
         let ret = self.rust(&self.fact(&(Slot::Return, canon, String::new())));
         let head = std::iter::once("&self".to_string()).chain(head).collect::<Vec<_>>().join(", ");
-        Some(format!("pub fn {}({head}) -> py::Res<{ret}> {{\n{body}\n}}\n", self.method_fn(canon)))
+        Ok(Some(format!("pub fn {}({head}) -> py::Res<{ret}> {{\n{body}\n}}\n", self.method_fn(canon))))
+    }
+
+    /// The methods of a family are called through one signature, so each has to
+    /// take and give what the first one does
+    fn same_signature(&self, first: usize, other: usize) -> R<()> {
+        let (a, b) = (&self.m.funcs[first], &self.m.funcs[other]);
+        let result = |id| (Slot::Return, id, String::new());
+        let params = a.params.iter().zip(&b.params).map(|(p, q)| (local(first, &p.name), local(other, &q.name), q.name.as_str()));
+        for (one, two, name) in params.chain(std::iter::once((result(first), result(other), "return"))) {
+            let (want, have) = (self.fact(&one), self.fact(&two));
+            if self.rust(&want) != self.rust(&have) {
+                let what = if name == "return" { "a result".to_string() } else { format!("a parameter `{name}`") };
+                let (have, want) = (self.show(&self.full(&have)), self.show(&self.full(&want)));
+                return self.no(b.offset as u32, format!("an override of {} with {what} of type {have} where the base has {want}", b.name));
+            }
+        }
+        Ok(())
     }
 
     /// `new`, or `new_Name` for each class of a family
@@ -216,7 +233,15 @@ impl Gen {
             let params: Vec<String> = head.iter().map(|p| p.split(':').next().unwrap_or("").to_string()).collect();
             let mut body = make;
             if exception {
-                let values: Vec<String> = params.iter().map(|p| format!("py::value(&{p})")).collect();
+                // `e.args` holds the very objects that were passed, unless
+                // `super().__init__` puts its own arguments in their place
+                let replaced = self.args_replaced(init);
+                if !replaced {
+                    let taken: Vec<String> = self.m.funcs[init].params.iter().map(|p| p.name.clone()).collect();
+                    taken.iter().for_each(|p| self.hand_out(&local(init, p)));
+                }
+                let how = if replaced { "py::look" } else { "py::value" };
+                let values: Vec<String> = params.iter().map(|p| format!("{how}(&{p})")).collect();
                 body.push_str(&store(format!("vec![{}]", values.join(", "))));
             }
             body.push_str(&format!("__obj.{}({})?;\n", self.impl_fn(init), params.join(", ")));
@@ -229,6 +254,9 @@ impl Gen {
             for (c, i) in fields {
                 let field = self.class(c).fields[i].name.clone();
                 let owner = self.field(c, &field).unwrap_or(c);
+                if exception {
+                    self.hand_out(&(Slot::Field, owner, field.clone()));
+                }
                 let ty = self.rust(&self.fact(&(Slot::Field, owner, field.clone())));
                 let code = ident(&field);
                 head.push(format!("{code}: {ty}"));
@@ -444,13 +472,30 @@ impl Gen {
         "py::rich_order(self, other)".to_string()
     }
 
+    /// Whether this `__init__` is certain to lead to the built-in one, which
+    /// takes the place of the arguments kept when the exception was made
+    fn args_replaced(&self, init: usize) -> bool {
+        let base = self.m.funcs[init].class.and_then(|c| self.class(c).base);
+        calls_base_init(self.m.funcs[init].body) && base.and_then(|c| self.method(c, "__init__")).is_none_or(|next| self.args_replaced(next))
+    }
+
+    /// What is kept here is also reached by code that does not know its type,
+    /// so it has to be the same object to both
+    fn hand_out(&mut self, key: &Key) {
+        let ty = self.t.see(&self.fact(key));
+        self.t.escape(&ty);
+    }
+
     fn value_of_attribute(&mut self, class: usize, name: &str) -> Option<String> {
         if let Some(id) = self.method(class, name).filter(|i| self.m.funcs[*i].kind == FnKind::Property) {
+            self.hand_out(&(Slot::Return, id, String::new()));
             return Some(format!("Ok(py::value(&self.{}()?))", self.method_fn(id)));
         }
         if let Some(owner) = self.field(class, name) {
             let cell = self.field_fn(owner, name);
+            self.hand_out(&(Slot::Field, owner, name.to_string()));
             if let Some(holder) = self.attr_owner(class, name) {
+                self.hand_out(&(Slot::Attr, holder, name.to_string()));
                 let shared = format!("py::global(&{}, {name:?})?", self.attr_static(holder, name));
                 return Some(format!("Ok(match self.{cell}().peek() {{ Some(v) => py::value(&v), None => py::value(&{shared}) }})"));
             }
@@ -458,6 +503,7 @@ impl Gen {
             return Some(format!("Ok(py::value(&self.{cell}().try_get({class:?}, {name:?})?))"));
         }
         let owner = self.attr_owner(class, name)?;
+        self.hand_out(&(Slot::Attr, owner, name.to_string()));
         Some(format!("Ok(py::value(&py::global(&{}, {name:?})?))", self.attr_static(owner, name)))
     }
 
@@ -467,6 +513,10 @@ impl Gen {
         let simple = self.m.funcs[id].params.iter().all(|p| p.kind == ParamKind::Normal);
         let needed = self.m.funcs[id].params.iter().filter(|p| p.default.is_none()).count();
         let params: Vec<String> = self.m.funcs[canon].params.iter().map(|p| p.name.clone()).collect();
+        if simple {
+            params.iter().for_each(|p| self.hand_out(&local(canon, p)));
+            self.hand_out(&(Slot::Return, canon, String::new()));
+        }
         let args: Vec<String> = params
             .iter()
             .enumerate()
@@ -533,6 +583,10 @@ impl Gen {
                 call_arms.push_str(&format!("{m:?} => {},\n", chain(parts, none.to_string())));
             }
         }
+        let args = match self.class(root).exc_base {
+            Some(_) => "fn obj_args(&self) -> Vec<py::Value> {\nself.exc_args().get().iter().collect()\n}\n",
+            None => "",
+        };
         let mut out = format!(
             "impl py::Object for {name} {{\n\
              fn class_name(&self) -> &'static str {{\n{class_name}\n}}\n\
@@ -545,7 +599,7 @@ impl Gen {
              fn obj_hash(&self) -> u64 {{\n{hash}\n}}\n\
              fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n\
              fn obj_rich(&self, op: py::Cmp, other: &Self) -> Option<py::Res<bool>> {{\nlet _ = other;\n{rich}\n}}\n\
-             fn obj_compares(&self) -> bool {{\n{compares}\n}}\n"
+             fn obj_compares(&self) -> bool {{\n{compares}\n}}\n{args}"
         );
         if family.iter().any(|c| self.method(*c, "__format__").is_some()) {
             let format = by_class(family, |c| match self.method(c, "__format__") {
@@ -609,7 +663,7 @@ impl Gen {
                     continue;
                 }
                 inherent.push_str(&self.method_code(*id)?);
-                inherent.push_str(&self.dispatcher(*id).unwrap_or_default());
+                inherent.push_str(&self.dispatcher(*id)?.unwrap_or_default());
             }
         }
         let object = self.object_trait(root, &family);
@@ -706,6 +760,16 @@ impl Gen {
             variants.join(",\n")
         ))
     }
+}
+
+/// Whether these statements are certain to run `super().__init__`
+fn calls_base_init(body: Body) -> bool {
+    body.iter().any(|s| {
+        let Stmt::Expr(e) = s else { return false };
+        let Expr::Call(call) = &*e.value else { return false };
+        let Expr::Attribute(a) = &*call.func else { return false };
+        a.attr.as_str() == "__init__" && matches!(&*a.value, Expr::Call(c) if name_of(&c.func) == Some("super"))
+    })
 }
 
 /// Whether every way through these statements sets `path`

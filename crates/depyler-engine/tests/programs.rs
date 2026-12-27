@@ -66,7 +66,7 @@ programs! {
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
     p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
-    p30_socket_review p31_os_errors
+    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -94,6 +94,29 @@ fn a_number_beyond_64_bits_stops_the_program() {
         let out = build(&work(name), &made.code, &[]);
         let errors = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && errors.contains("OverflowError"), "{name}: {out:?}");
+    }
+}
+
+/// Python never copies a list, set, deque or generator that is passed on. Where
+/// the converted program would have to, it stops before going on with the copy
+#[test]
+fn a_shared_value_is_never_copied() {
+    let cases = [
+        (
+            "generator_kept",
+            "def use(xs: list[int]) -> None:\n    print(sum(xs))\nsquares = (x * x for x in range(4))\nuse(squares)\nprint(list(squares))\n",
+        ),
+        (
+            "generator_kept_as_iterator",
+            "def walk(xs: list[int]) -> None:\n    for x in xs:\n        print(x)\n        break\ndef count():\n    yield 1\n    yield 2\ng = count()\nwalk(g)\nprint(next(g))\n",
+        ),
+    ];
+    for (name, source) in cases {
+        let made = depyler_engine::convert(source, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let out = build(&work(name), &made.code, &[]);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && errors.contains("would have to be copied"), "{name}: {out:?}");
+        assert!(out.stdout.is_empty(), "{name}: {out:?}");
     }
 }
 
@@ -238,6 +261,11 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
         ("import re\nprint(re.search(r\"(?x) a\", \"a\"))\n", "inline flag"),
         ("import re\nprint(re.search(rb\"(?i:a)\", b\"A\"))\n", "bytes pattern"),
         ("import re\nprint(re.split(r\"(?i:a)\", \"A\"))\n", "inline flag"),
+        // found by review: this was a program that `rustc` could not build
+        (
+            "class B:\n    def add(self, item: str):\n        print(item)\nclass C(B):\n    def add(self, item):\n        print(item)\nfor o in [B(), C()]:\n    o.add(\"z\")\nC().add(5)\n",
+            "an override of add with a parameter `item`",
+        ),
         ("from functools import partial\ndef f(a, b=2):\n    return a, b\ng = partial(f, 1)\nprint(g(), g(3))\n", "calling a function value"),
         ("def f():\n    try:\n        pass\n    finally:\n        raise\nf()\n", "a bare raise here"),
     ];

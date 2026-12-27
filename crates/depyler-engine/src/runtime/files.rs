@@ -243,8 +243,8 @@ impl Object for File {
             "read" => self.read(count()?)?.to_value(),
             "readline" if binary => self.readline_bytes()?.to_value(),
             "readline" => self.readline()?.to_value(),
-            "readlines" | "__iter__" if binary => self.readlines_bytes()?.to_value(),
-            "readlines" | "__iter__" => self.readlines()?.to_value(),
+            "readlines" | "__iter__" if binary => self.readlines_bytes()?.into_value(),
+            "readlines" | "__iter__" => self.readlines()?.into_value(),
             "flush" => {
                 self.flush()?;
                 Value::None

@@ -39,6 +39,11 @@ impl Gen {
     fn any_at(&mut self, g: &Given, i: usize) -> R<E> {
         self.arg_as(g.need(i)?, &Ty::Any)
     }
+    /// An argument of unknown type that is only read while the call runs
+    fn read_at(&mut self, g: &Given, i: usize) -> R<E> {
+        let made = self.arg(g.need(i)?, &Ty::Unknown)?;
+        self.look(made)
+    }
     fn flag(&mut self, g: &Given, name: &str, default: bool) -> R<String> {
         match g.named(name) {
             Some(a) => {
@@ -556,12 +561,12 @@ impl Gen {
     fn json(&mut self, name: &str, g: &Given) -> R<Option<E>> {
         Ok(Some(match name {
             "dumps" => {
-                let value = self.any_at(g, 0)?;
+                let value = self.read_at(g, 0)?;
                 let (indent, sort, ascii) = self.json_options(g)?;
                 atom(self.up(&format!("py::json::dumps({}, {indent}, {sort}, {ascii})", value.by_ref())), Ty::Str)
             }
             "dump" => {
-                let value = self.any_at(g, 0)?;
+                let value = self.read_at(g, 0)?;
                 let file = self.arg_as(g.need(1)?, &FILE)?;
                 let (indent, sort, ascii) = self.json_options(g)?;
                 atom(self.up(&format!("py::json::dump({}, {}, {indent}, {sort}, {ascii})", value.by_ref(), file.by_ref())), Ty::None)
@@ -581,7 +586,7 @@ impl Gen {
     fn pickle(&mut self, name: &str, g: &Given) -> R<Option<E>> {
         Ok(Some(match name {
             "dump" => {
-                let value = self.any_at(g, 0)?;
+                let value = self.read_at(g, 0)?;
                 let file = self.arg_as(g.need(1)?, &Ty::Native("binary file"))?;
                 atom(self.up(&format!("py::extra::pickle_dump({}, {})", value.by_ref(), file.by_ref())), Ty::None)
             }
@@ -1008,7 +1013,7 @@ impl Gen {
                 }
             }
             "clear" | "reverse" => none(format!("{l}.{name}()")),
-            "copy" => atom(format!("{l}.copy()"), obj.ty.clone()),
+            "copy" => atom(format!("{l}.copy()"), self.t.fresh(&obj.ty)),
             "sort" => self.sort(obj, item, g)?,
             _ => return Ok(None),
         }))
@@ -1029,7 +1034,7 @@ impl Gen {
                 none(format!("{d}.extend({items})"))
             }
             "clear" | "reverse" => none(format!("{d}.{name}()")),
-            "copy" => atom(format!("{d}.copy()"), obj.ty.clone()),
+            "copy" => atom(format!("{d}.copy()"), self.t.fresh(&obj.ty)),
             "rotate" => {
                 let n = self.int_or(g.at.first(), "1")?;
                 none(format!("{d}.rotate({n})"))
@@ -1103,7 +1108,7 @@ impl Gen {
                 atom(format!("{{ {} }}", steps.join(" ")), Ty::None)
             }
             "clear" => atom(format!("{d}.clear()"), Ty::None),
-            "copy" => atom(format!("{d}.copy()"), obj.ty.clone()),
+            "copy" => atom(format!("{d}.copy()"), self.t.fresh(&obj.ty)),
             _ => return Ok(None),
         }))
     }
@@ -1128,7 +1133,7 @@ impl Gen {
                 let items = self.iter_arg_as(g.need(0)?, item)?;
                 none(format!("{s}.update({items})"))
             }
-            "copy" => atom(format!("{s}.copy()"), obj.ty.clone()),
+            "copy" => atom(format!("{s}.copy()"), self.t.fresh(&obj.ty)),
             "union" | "intersection" | "difference" | "symmetric_difference" | "issubset" | "issuperset" | "isdisjoint" => {
                 let part = self.t.see(item);
                 let other = self.iter_arg_as(g.need(0)?, item)?;

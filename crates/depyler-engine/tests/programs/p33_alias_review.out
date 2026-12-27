@@ -1,0 +1,54 @@
+[1, 2, 1.5]
+[1, 2]
+3 1.5 1.5
+[1, 2] [1.5] 0
+[1, 2]
+[1.5]
+[1.5] [1, 2]
+apples 3
+{'apples': 3}
+boxes: 1
+2 2.5 0.0
+25 25 20
+3 3 0
+True True
+[1, 2]
+3 2.5 [1, 2] [2.5]
+9007199254740993 0.5
+[9007199254740993]
+[[1, 2], [3, 4]]
+[1, 2]
+[3, 4]
+[1, 2]
+[[1]]
+[1]
+a
+b
+1 1
+2
+{'self': {...}}
+[[...], 1] 2
+first: [0, 0, 1]
+first: [0, 1, 1]
+[[0, 0], 's']
+all: [0, 0, 1, 1, 0, 1]
+[0, 0, 1, 1, 0, 1, 7] 1
+bye ('bye',) Gone('bye')
+(2, 'x') (2, 'x') Closed(2, 'x')
+ () Closed()
+('low', 3) ('low', 3) Low('low', 3)
+RuntimeError dictionary changed size during iteration
+2
+RuntimeError dictionary changed size during iteration
+1
+RuntimeError Set changed size during iteration
+3
+RuntimeError dictionary changed size during iteration
+a 1
+b 5
+{'a': 2, 'b': 6}
+{'a': 2, 'b': 6, 'c': 3}
+{}
+RuntimeError dictionary keys changed during iteration
+[[2], [3]]
+RuntimeError dictionary changed size during iteration

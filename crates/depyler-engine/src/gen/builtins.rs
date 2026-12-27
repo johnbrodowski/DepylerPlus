@@ -31,6 +31,11 @@ impl Gen {
     /// Rust code that walks over a value, and the type of each item
     pub fn iter(&mut self, e: X) -> R<(String, Ty)> {
         let lazy = std::mem::take(&mut self.header);
+        if lazy {
+            if let Some(made) = self.walk_view(e)? {
+                return Ok(made);
+            }
+        }
         if let Expr::Call(c) = e {
             // a loop takes `map` and `filter` one value at a time
             if let Some(path) = self.path(&c.func).filter(|p| !(lazy && matches!(p.as_str(), "map" | "filter"))) {
@@ -55,6 +60,26 @@ impl Gen {
         self.header = lazy;
         self.iter_of(made, at(e))
     }
+    /// `d.items()` and the like in a loop: walked live, as Python's views are
+    fn walk_view(&mut self, e: X) -> R<Option<(String, Ty)>> {
+        let Expr::Call(c) = e else { return Ok(None) };
+        let Expr::Attribute(a) = &*c.func else { return Ok(None) };
+        let view = a.attr.as_str();
+        if !matches!(view, "items" | "keys" | "values") || !c.args.is_empty() || !c.keywords.is_empty() || self.path(&c.func).is_some() {
+            return Ok(None);
+        }
+        let obj = self.value(&a.value)?;
+        let Ty::Dict(k, v) = self.t.see(&obj.ty) else { return Ok(None) };
+        self.walks = true;
+        let (k, v) = (self.t.see(&k), self.t.see(&v));
+        let (method, item) = match view {
+            "items" => ("walk_items", Ty::Tuple(vec![k, v])),
+            "keys" => ("walk", k),
+            _ => ("walk_values", v),
+        };
+        Ok(Some((format!("{}.{method}()", obj.head()), item)))
+    }
+
     pub fn iter_arg(&mut self, a: &Arg) -> R<(String, Ty)> {
         match &a.value {
             ArgValue::Written(e) => self.iter(e),
@@ -66,6 +91,10 @@ impl Gen {
         let lazy = std::mem::take(&mut self.header);
         Ok(match self.t.see(&e.ty) {
             Ty::Unknown => ("std::iter::empty::<()>()".to_string(), Ty::Unknown),
+            Ty::Set(t) | Ty::Dict(t, _) if lazy => {
+                self.walks = true;
+                (format!("{}.walk()", e.head()), self.t.see(&t))
+            }
             Ty::List(t) | Ty::Set(t) | Ty::Deque(t) | Ty::VTuple(t) => (format!("{}.iter()", e.head()), self.t.see(&t)),
             Ty::Dict(k, _) => (format!("{}.iter()", e.head()), self.t.see(&k)),
             Ty::Iter(t) if lazy => (e.own(), self.t.see(&t)),
@@ -76,6 +105,10 @@ impl Gen {
                 let one = items.iter().fold(Ty::Unknown, |t, x| self.t.join(&t, x));
                 let whole = self.coerce(e, &Ty::VTuple(Box::new(one.clone())))?;
                 (format!("{}.iter()", whole.head()), one)
+            }
+            Ty::Any if lazy => {
+                self.walks = true;
+                (self.up(&format!("{}.lazy()", e.head())), Ty::Any)
             }
             Ty::Any => (self.up(&format!("{}.iter()", e.head())), Ty::Any),
             Ty::Opt(inner) => {
@@ -326,6 +359,18 @@ impl Gen {
             Ok(format!("if {test} {{ {hit} = {stop_when}; break '{label}; }}"))
         })?;
         Ok(Some(format!("{{ let mut {hit} = {}; {body} {hit} }}", !stop_when)))
+    }
+
+    /// `iter(x)`: reads `x` as it is asked, and an iterator is its own
+    fn iter_made(&mut self, g: Given) -> R<E> {
+        let made = self.arg(g.need(0)?, &Ty::Unknown)?;
+        if self.t.see(&made.ty) == Ty::Any {
+            let code = self.up(&format!("{}.walker()", made.head()));
+            return Ok(E::atom(code, Ty::Iter(Box::new(Ty::Any))));
+        }
+        self.header = true;
+        let (items, ty) = self.iter_of(made, g.offset)?;
+        Ok(E::atom(format!("py::Iter::over({items})"), Ty::Iter(Box::new(ty))))
     }
 
     fn next(&mut self, g: Given) -> R<E> {
@@ -696,11 +741,15 @@ impl Gen {
                 let e = first(self)?;
                 match (self.full(&e.ty), g.get(1, "ndigits")) {
                     (Ty::Unknown, _) => e,
+                    // an int stays one, which only the running program can tell
                     (Ty::Any, digits) => {
-                        let e = self.coerce(e, &Ty::Float)?;
+                        let e = self.coerce(e, &Ty::Any)?;
                         match digits {
-                            Some(n) => E::atom(format!("py::round_to({}, {})", e.code, self.arg_as(n, &Ty::Int)?.own()), Ty::Float),
-                            None => E::atom(self.up(&format!("py::round({})", e.code)), Ty::Int),
+                            Some(n) => {
+                                let n = self.arg_as(n, &Ty::Int)?.own();
+                                E::atom(self.up(&format!("py::round_value({}, {n})", e.by_ref())), Ty::Any)
+                            }
+                            None => E::atom(self.up(&format!("py::round_whole({})", e.by_ref())), Ty::Int),
                         }
                     }
                     (Ty::Float, Some(n)) => E::atom(format!("py::round_to({}, {})", e.code, self.arg_as(n, &Ty::Int)?.own()), Ty::Float),
@@ -735,10 +784,7 @@ impl Gen {
             "list" | "set" | "frozenset" | "tuple" => self.collect(name, g, whole, want)?,
             "dict" => self.dict_of(g, whole, want)?,
             "next" => self.next(g)?,
-            "iter" => {
-                let (items, ty) = self.iter_arg(g.need(0)?)?;
-                E::atom(format!("py::Iter::new({items})"), Ty::Iter(Box::new(ty)))
-            }
+            "iter" => self.iter_made(g)?,
             "isinstance" => {
                 let Expr::Call(c) = whole else { return self.no(g.offset, "isinstance here") };
                 E::low(self.instance_test(c)?, Ty::Bool)

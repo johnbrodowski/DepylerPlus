@@ -526,8 +526,18 @@ pub trait Py: Clone + 'static {
         let name = self.type_name();
         Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{name}' and '{name}'")))
     }
+    /// This value as one of unknown type: the same object, not a copy of it
     fn to_value(&self) -> Value;
     fn from_value(value: &Value) -> Res<Self>;
+    /// `to_value` for a value that is handed over: one that nothing else holds
+    /// may be rebuilt with items of unknown type
+    fn into_value(self) -> Value {
+        self.to_value()
+    }
+    /// A copy for a receiver that only reads it while it is being passed
+    fn look(&self) -> Value {
+        self.to_value()
+    }
     fn type_name(&self) -> String;
     /// What `print(type(x))` shows, which may name a module
     fn type_repr(&self) -> String {
@@ -721,6 +731,21 @@ pub fn cast<T: Py>(value: &Value) -> Res<T> {
 }
 pub fn value<T: Py>(value: &T) -> Value {
     value.to_value()
+}
+pub fn give<T: Py>(value: T) -> Value {
+    value.into_value()
+}
+pub fn look<T: Py>(value: &T) -> Value {
+    value.look()
+}
+/// Two names for one list, dict or set have to stay one object. Where that
+/// cannot be done the program stops; going on with a copy would lose changes
+fn copied(what: &str) -> ! {
+    cannot(&format!("sharing this {what}: it would have to be copied to get where it is going, and a change to one would not show in the other"))
+}
+/// What nothing else holds, so that rebuilding it cannot be noticed
+fn sole<T>(shared: Rc<T>, what: &str) -> T {
+    Rc::try_unwrap(shared).unwrap_or_else(|_| copied(what))
 }
 pub fn type_name<T: Py>(value: &T) -> Str {
     Str::from(value.type_name())
@@ -945,6 +970,12 @@ impl<T: Py> Py for Option<T> {
     fn to_value(&self) -> Value {
         self.as_ref().map_or(Value::None, T::to_value)
     }
+    fn into_value(self) -> Value {
+        self.map_or(Value::None, T::into_value)
+    }
+    fn look(&self) -> Value {
+        self.as_ref().map_or(Value::None, T::look)
+    }
     fn from_value(value: &Value) -> Res<Self> {
         if value.is_none() { Ok(None) } else { T::from_value(value).map(Some) }
     }
@@ -990,6 +1021,12 @@ macro_rules! tuple_py {
             }
             fn to_value(&self) -> Value {
                 Value::Tuple(Tup::new(vec![$(self.$i.to_value()),+]))
+            }
+            fn into_value(self) -> Value {
+                Value::Tuple(Tup::new(vec![$(self.$i.into_value()),+]))
+            }
+            fn look(&self) -> Value {
+                Value::Tuple(Tup::new(vec![$(self.$i.look()),+]))
             }
             fn from_value(value: &Value) -> Res<Self> {
                 match value {
@@ -1049,6 +1086,23 @@ func_py!(A, B, C, D);
 func_py!(A, B, C, D, E);
 
 // -------------------------------------------------- lists and tuples ----
+
+thread_local! {
+    /// The lists and dicts being shown, outermost first
+    static SHOWING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One that holds itself is shown as `again` where it comes up inside itself
+fn show_once<T>(shared: &Rc<T>, again: &str, show: impl FnOnce() -> String) -> String {
+    let at = Rc::as_ptr(shared) as *const () as usize;
+    if SHOWING.with(|s| s.borrow().contains(&at)) {
+        return again.to_string();
+    }
+    SHOWING.with(|s| s.borrow_mut().push(at));
+    let text = show();
+    SHOWING.with(|s| s.borrow_mut().pop());
+    text
+}
 
 fn seq_repr<'a, T: Py>(open: &str, items: impl Iterator<Item = &'a T>, close: &str) -> String {
     let parts: Vec<String> = items.map(T::repr).collect();
@@ -1143,6 +1197,15 @@ impl<T: Py> Py for Tup<T> {
     fn to_value(&self) -> Value {
         Value::Tuple(Tup::new(self.0.iter().map(T::to_value).collect()))
     }
+    fn into_value(self) -> Value {
+        match Rc::try_unwrap(self.0) {
+            Ok(items) => Value::Tuple(Tup::new(items.into_iter().map(T::into_value).collect())),
+            Err(items) => Value::Tuple(Tup::new(items.iter().map(T::to_value).collect())),
+        }
+    }
+    fn look(&self) -> Value {
+        Value::Tuple(Tup::new(self.0.iter().map(T::look).collect()))
+    }
     fn from_value(value: &Value) -> Res<Self> {
         match value {
             Value::Tuple(t) => Ok(Tup::new(t.0.iter().map(T::from_value).collect::<Res<Vec<T>>>()?)),
@@ -1173,7 +1236,8 @@ impl<T: Clone> Iterator for ListIter<T> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         let item = self.list.0.borrow().get(self.next).cloned();
-        self.next += 1;
+        // once at the end it stays there, whatever is added later
+        self.next = if item.is_some() { self.next + 1 } else { usize::MAX };
         item
     }
 }
@@ -1298,15 +1362,24 @@ impl<T: Py> List<T> {
         *self.0.borrow_mut() = sorted.to_vec();
         Ok(())
     }
-    /// A new list of another type; only used when the two types differ
-    pub fn convert<U: Py>(&self, change: impl FnMut(T) -> Res<U>) -> Res<List<U>> {
-        Ok(List::new(self.to_vec().into_iter().map(change).collect::<Res<Vec<U>>>()?))
+    /// The same list with items of another type, for a list nothing else holds
+    pub fn convert<U: Py>(self, change: impl FnMut(T) -> Res<U>) -> Res<List<U>> {
+        let items = sole(self.0, "list").into_inner();
+        Ok(List::new(items.into_iter().map(change).collect::<Res<Vec<U>>>()?))
+    }
+    /// The list itself, when its items are already of unknown type
+    fn unknown(&self) -> Option<List<Value>> {
+        (self as &dyn std::any::Any).downcast_ref::<List<Value>>().cloned()
+    }
+    pub fn repeat(&self, n: i64) {
+        let items = self.times(n).to_vec();
+        *self.0.borrow_mut() = items;
     }
 }
 
 impl<T: Py> Py for List<T> {
     fn repr(&self) -> String {
-        seq_repr("[", self.0.borrow().iter(), "]")
+        show_once(&self.0, "[...]", || seq_repr("[", self.0.borrow().iter(), "]"))
     }
     fn truthy(&self) -> bool {
         !self.is_empty()
@@ -1321,18 +1394,23 @@ impl<T: Py> Py for List<T> {
         seq_cmp(&self.0.borrow(), &other.0.borrow())
     }
     fn to_value(&self) -> Value {
-        // A list of any-type values keeps its identity; others are copied
-        if let Some(list) = (self as &dyn std::any::Any).downcast_ref::<List<Value>>() {
-            return Value::List(list.clone());
+        Value::List(self.unknown().unwrap_or_else(|| copied("list")))
+    }
+    fn into_value(self) -> Value {
+        match self.unknown() {
+            Some(list) => Value::List(list),
+            None => Value::List(List::new(sole(self.0, "list").into_inner().into_iter().map(T::into_value).collect())),
         }
-        Value::List(List::new(self.0.borrow().iter().map(T::to_value).collect()))
+    }
+    fn look(&self) -> Value {
+        Value::List(self.unknown().unwrap_or_else(|| List::new(self.0.borrow().iter().map(T::look).collect())))
     }
     fn from_value(value: &Value) -> Res<Self> {
         let Value::List(list) = value else { return wrong_type("list", value) };
-        if let Some(list) = (list as &dyn std::any::Any).downcast_ref::<Self>() {
-            return Ok(list.clone());
+        match (list as &dyn std::any::Any).downcast_ref::<Self>() {
+            Some(list) => Ok(list.clone()),
+            None => copied("list"),
         }
-        Ok(List::new(list.0.borrow().iter().map(T::from_value).collect::<Res<Vec<T>>>()?))
     }
     fn type_name(&self) -> String {
         "list".to_string()
@@ -1410,6 +1488,19 @@ impl<T: Py> Deque<T> {
     pub fn copy(&self) -> Self {
         Deque(Rc::new(RefCell::new(self.0.borrow().clone())), Rc::new(StdCell::new(self.1.get())))
     }
+    pub fn unshared(self) -> Self {
+        if Rc::strong_count(&self.0) > 1 {
+            copied("deque");
+        }
+        self
+    }
+    fn unknown(&self) -> Option<Deque<Value>> {
+        (self as &dyn std::any::Any).downcast_ref::<Deque<Value>>().cloned()
+    }
+    fn remade(&self, items: impl Iterator<Item = Value>) -> Value {
+        let out = Deque(Rc::new(RefCell::new(items.collect())), Rc::new(StdCell::new(self.1.get())));
+        Value::Deque(out)
+    }
     pub fn reverse(&self) {
         self.0.borrow_mut().make_contiguous().reverse();
     }
@@ -1428,7 +1519,7 @@ impl<T: Py> Py for Deque<T> {
             usize::MAX => "])".to_string(),
             limit => format!("], maxlen={limit})"),
         };
-        seq_repr("deque([", self.0.borrow().iter(), &close)
+        show_once(&self.0, "[...]", || seq_repr("deque([", self.0.borrow().iter(), &close))
     }
     fn truthy(&self) -> bool {
         !self.is_empty()
@@ -1440,10 +1531,28 @@ impl<T: Py> Py for Deque<T> {
         Rc::ptr_eq(&self.0, &other.0)
     }
     fn to_value(&self) -> Value {
-        Value::List(List::new(self.0.borrow().iter().map(T::to_value).collect()))
+        Value::Deque(self.unknown().unwrap_or_else(|| copied("deque")))
+    }
+    fn into_value(self) -> Value {
+        if let Some(deque) = self.unknown() {
+            return Value::Deque(deque);
+        }
+        let limit = self.1.get();
+        let items = sole(self.0, "deque").into_inner().into_iter().map(T::into_value).collect();
+        Value::Deque(Deque(Rc::new(RefCell::new(items)), Rc::new(StdCell::new(limit))))
+    }
+    fn look(&self) -> Value {
+        match self.unknown() {
+            Some(deque) => Value::Deque(deque),
+            None => self.remade(self.0.borrow().iter().map(T::look)),
+        }
     }
     fn from_value(value: &Value) -> Res<Self> {
-        Ok(Deque::new(List::<T>::from_value(value)?.iter(), None))
+        let Value::Deque(deque) = value else { return wrong_type("deque", value) };
+        match (deque as &dyn std::any::Any).downcast_ref::<Self>() {
+            Some(deque) => Ok(deque.clone()),
+            None => copied("deque"),
+        }
     }
     fn type_name(&self) -> String {
         "collections.deque".to_string()
@@ -1615,6 +1724,14 @@ impl<T: 'static> Iter<T> {
 }
 
 impl<T: 'static> Iter<T> {
+    /// Walks something as it is asked, so that changes to it are seen
+    pub fn over<I: Iterator<Item = T> + 'static>(mut items: I) -> Self {
+        // one that is an iterator already stays itself, errors and all
+        if let Some(same) = (&items as &dyn std::any::Any).downcast_ref::<Iter<T>>() {
+            return same.clone();
+        }
+        Iter::from_fn(move || Ok(items.next()))
+    }
     /// What `map`, `zip` and the like give: unlike a generator, it can still be
     /// asked again after it has raised
     pub fn from_fn(step: impl FnMut() -> Res<Option<T>> + 'static) -> Self {
@@ -1630,6 +1747,12 @@ impl<T> Iter<T> {
             Source::Ready(items) => Ok(items.next()),
             Source::Running(step) => step(),
         }
+    }
+    pub fn unshared(self) -> Self {
+        if Rc::strong_count(&self.0) > 1 {
+            copied("generator");
+        }
+        self
     }
     /// Everything that is left
     pub fn rest(&self) -> Res<Vec<T>> {
@@ -1691,10 +1814,23 @@ impl<T: Py> Py for Iter<T> {
         Rc::ptr_eq(&self.0, &other.0)
     }
     fn to_value(&self) -> Value {
-        Value::List(List::collect(self.clone().map(|x| x.to_value())))
+        // the same source: what one takes, the other no longer gets
+        match (self as &dyn std::any::Any).downcast_ref::<Iter<Value>>() {
+            Some(iter) => Value::Iter(iter.clone()),
+            None => Value::Iter(self.convert(|x| Ok(x.into_value()))),
+        }
     }
     fn from_value(value: &Value) -> Res<Self> {
-        Ok(Iter::new(List::<T>::from_value(value)?.iter()))
+        // an item of the wrong type ends the program: a loop over this may not
+        // look for what was raised
+        if let Value::Iter(iter) = value {
+            return Ok(match (iter as &dyn std::any::Any).downcast_ref::<Self>() {
+                Some(iter) => iter.clone(),
+                None => iter.convert(|x| Ok(must(T::from_value(&x)))),
+            });
+        }
+        let items = value.iter()?;
+        Ok(Iter::over(items.map(|x| must(T::from_value(&x)))))
     }
     fn type_name(&self) -> String {
         "generator".to_string()
@@ -1734,11 +1870,13 @@ impl std::hash::Hasher for PassHash {
 pub struct Table<K, V> {
     spots: HashMap<Key<K>, usize, std::hash::BuildHasherDefault<PassHash>>,
     entries: Vec<Option<(K, V)>>,
+    /// Counts the times entries have moved, which a walk over them cannot follow
+    moves: usize,
 }
 
 impl<K: Py, V: Clone> Table<K, V> {
     fn new() -> Self {
-        Table { spots: HashMap::default(), entries: Vec::new() }
+        Table { spots: HashMap::default(), entries: Vec::new(), moves: 0 }
     }
     fn key(key: &K) -> Key<K> {
         Key(key.clone(), key.py_hash())
@@ -1763,6 +1901,7 @@ impl<K: Py, V: Clone> Table<K, V> {
         let gone = self.entries[spot].take();
         if self.entries.len() > 16 && self.spots.len() * 2 < self.entries.len() {
             self.entries.retain(Option::is_some);
+            self.moves += 1;
             for (i, entry) in self.entries.iter().enumerate() {
                 if let Some((k, _)) = entry {
                     self.spots.insert(Self::key(k), i);
@@ -1789,6 +1928,9 @@ impl<K, V> Clone for Dict<K, V> {
 }
 
 impl<K: Py, V: Py> Dict<K, V> {
+    fn unknown(&self) -> Option<Dict<Value, Value>> {
+        (self as &dyn std::any::Any).downcast_ref::<Dict<Value, Value>>().cloned()
+    }
     pub fn new(items: Vec<(K, V)>) -> Self {
         Dict::collect(items.into_iter())
     }
@@ -1863,10 +2005,52 @@ impl<K: Py, V: Py> Dict<K, V> {
         items.into_iter().for_each(|(k, v)| self.put(k, v));
     }
     pub fn clear(&self) {
-        *self.0.borrow_mut() = Table::new();
+        let mut table = self.0.borrow_mut();
+        let moves = table.moves + 1;
+        *table = Table { moves, ..Table::new() };
     }
     pub fn copy(&self) -> Self {
         Dict::collect(self.items())
+    }
+    pub fn walk(&self) -> Iter<K> {
+        self.walking(|k, _| k.clone())
+    }
+    pub fn walk_values(&self) -> Iter<V> {
+        self.walking(|_, v| v.clone())
+    }
+    pub fn walk_items(&self) -> Iter<(K, V)> {
+        self.walking(|k, v| (k.clone(), v.clone()))
+    }
+    /// What a `for` loop walks: it sees values as they are when it gets there,
+    /// and raises as Python does when keys have come or gone
+    fn walking<T: 'static>(&self, take: impl Fn(&K, &V) -> T + 'static) -> Iter<T> {
+        let dict = self.clone();
+        let (size, moves) = (self.0.borrow().len(), self.0.borrow().moves);
+        let (mut at, mut left, mut done) = (0, size, false);
+        Iter::from_fn(move || {
+            if done {
+                return Ok(None);
+            }
+            let table = dict.0.borrow();
+            if table.len() != size {
+                return Err(Exc::new("RuntimeError", "dictionary changed size during iteration"));
+            }
+            if table.moves != moves {
+                cannot("replacing keys of a dict while looping over it");
+            }
+            while let Some(entry) = table.entries.get(at) {
+                at += 1;
+                if let Some((k, v)) = entry {
+                    if left == 0 {
+                        return Err(Exc::new("RuntimeError", "dictionary keys changed during iteration"));
+                    }
+                    left -= 1;
+                    return Ok(Some(take(k, v)));
+                }
+            }
+            done = true;
+            Ok(None)
+        })
     }
     pub fn convert<A: Py, B: Py>(&self, change: impl FnMut((K, V)) -> Res<(A, B)>) -> Res<Dict<A, B>> {
         Ok(Dict::new(self.items().map(change).collect::<Res<Vec<(A, B)>>>()?))
@@ -1875,9 +2059,11 @@ impl<K: Py, V: Py> Dict<K, V> {
 
 impl<K: Py, V: Py> Py for Dict<K, V> {
     fn repr(&self) -> String {
-        let table = self.0.borrow();
-        let parts: Vec<String> = table.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
-        format!("{{{}}}", parts.join(", "))
+        show_once(&self.0, "{...}", || {
+            let table = self.0.borrow();
+            let parts: Vec<String> = table.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
+            format!("{{{}}}", parts.join(", "))
+        })
     }
     fn truthy(&self) -> bool {
         !self.is_empty()
@@ -1891,17 +2077,24 @@ impl<K: Py, V: Py> Py for Dict<K, V> {
         Rc::ptr_eq(&self.0, &other.0)
     }
     fn to_value(&self) -> Value {
-        if let Some(dict) = (self as &dyn std::any::Any).downcast_ref::<Dict<Value, Value>>() {
-            return Value::Dict(dict.clone());
+        Value::Dict(self.unknown().unwrap_or_else(|| copied("dict")))
+    }
+    fn into_value(self) -> Value {
+        if let Some(dict) = self.unknown() {
+            return Value::Dict(dict);
         }
-        Value::Dict(Dict::collect(self.items().map(|(k, v)| (k.to_value(), v.to_value()))))
+        let entries = sole(self.0, "dict").into_inner().entries;
+        Value::Dict(Dict::collect(entries.into_iter().flatten().map(|(k, v)| (k.into_value(), v.into_value()))))
+    }
+    fn look(&self) -> Value {
+        Value::Dict(self.unknown().unwrap_or_else(|| Dict::collect(self.items().map(|(k, v)| (k.look(), v.look())))))
     }
     fn from_value(value: &Value) -> Res<Self> {
         let Value::Dict(dict) = value else { return wrong_type("dict", value) };
-        if let Some(dict) = (dict as &dyn std::any::Any).downcast_ref::<Self>() {
-            return Ok(dict.clone());
+        match (dict as &dyn std::any::Any).downcast_ref::<Self>() {
+            Some(dict) => Ok(dict.clone()),
+            None => copied("dict"),
         }
-        dict.convert(|(k, v)| Ok((K::from_value(&k)?, V::from_value(&v)?)))
     }
     fn type_name(&self) -> String {
         "dict".to_string()
@@ -1962,6 +2155,22 @@ impl<T: Py> Set<T> {
     pub fn copy(&self) -> Self {
         Set::collect(self.iter())
     }
+    /// What a `for` loop walks: it raises as Python does when the size changes
+    pub fn walk(&self) -> Iter<T> {
+        let (set, size) = (self.clone(), self.length());
+        let mut items = Some(self.iter());
+        Iter::from_fn(move || {
+            let Some(left) = &mut items else { return Ok(None) };
+            if set.length() != size {
+                return Err(Exc::new("RuntimeError", "Set changed size during iteration"));
+            }
+            let next = left.next();
+            if next.is_none() {
+                items = None;
+            }
+            Ok(next)
+        })
+    }
     pub fn union(&self, other: &Self) -> Self {
         Set::collect(self.iter().chain(other.iter()))
     }
@@ -1980,8 +2189,34 @@ impl<T: Py> Set<T> {
     pub fn isdisjoint(&self, other: &Self) -> bool {
         !self.iter().any(|x| other.has(&x))
     }
-    pub fn convert<U: Py>(&self, change: impl FnMut(T) -> Res<U>) -> Res<Set<U>> {
-        Ok(Set::new(self.iter().map(change).collect::<Res<Vec<U>>>()?))
+    /// The same set with items of another type, for a set nothing else holds
+    pub fn convert<U: Py>(self, change: impl FnMut(T) -> Res<U>) -> Res<Set<U>> {
+        let entries = sole(self.0, "set").into_inner().entries;
+        let items = entries.into_iter().flatten().map(|(k, _)| k);
+        Ok(Set::new(items.map(change).collect::<Res<Vec<U>>>()?))
+    }
+    pub fn unshared(self) -> Self {
+        if Rc::strong_count(&self.0) > 1 {
+            copied("set");
+        }
+        self
+    }
+    fn unknown(&self) -> Option<Set<Value>> {
+        (self as &dyn std::any::Any).downcast_ref::<Set<Value>>().cloned()
+    }
+    /// Take another set's contents, keeping this object
+    fn become_like(&self, other: Self) {
+        let table = std::mem::replace(&mut *other.0.borrow_mut(), Table::new());
+        *self.0.borrow_mut() = table;
+    }
+    pub fn intersection_update(&self, other: &Self) {
+        self.become_like(self.intersection(other));
+    }
+    pub fn difference_update(&self, other: &Self) {
+        self.become_like(self.difference(other));
+    }
+    pub fn symmetric_difference_update(&self, other: &Self) {
+        self.become_like(self.symmetric_difference(other));
     }
 }
 
@@ -2005,17 +2240,24 @@ impl<T: Py> Py for Set<T> {
         self.iter().fold(self.length() as u64, |h, x| h ^ x.py_hash())
     }
     fn to_value(&self) -> Value {
-        if let Some(set) = (self as &dyn std::any::Any).downcast_ref::<Set<Value>>() {
-            return Value::Set(set.clone());
+        Value::Set(self.unknown().unwrap_or_else(|| copied("set")))
+    }
+    fn into_value(self) -> Value {
+        if let Some(set) = self.unknown() {
+            return Value::Set(set);
         }
-        Value::Set(Set::collect(self.iter().map(|x| x.to_value())))
+        let entries = sole(self.0, "set").into_inner().entries;
+        Value::Set(Set::collect(entries.into_iter().flatten().map(|(k, _)| k.into_value())))
+    }
+    fn look(&self) -> Value {
+        Value::Set(self.unknown().unwrap_or_else(|| Set::collect(self.iter().map(|x| x.look()))))
     }
     fn from_value(value: &Value) -> Res<Self> {
         let Value::Set(set) = value else { return wrong_type("set", value) };
-        if let Some(set) = (set as &dyn std::any::Any).downcast_ref::<Self>() {
-            return Ok(set.clone());
+        match (set as &dyn std::any::Any).downcast_ref::<Self>() {
+            Some(set) => Ok(set.clone()),
+            None => copied("set"),
         }
-        set.convert(|x| T::from_value(&x))
     }
     fn type_name(&self) -> String {
         "set".to_string()
@@ -2069,6 +2311,10 @@ pub trait Object: Clone + 'static {
     }
     fn attr(&self, name: &str) -> Res<Value> {
         Err(no_attribute(self.class_name(), name))
+    }
+    /// `args`, when this is an exception
+    fn obj_args(&self) -> Vec<Value> {
+        Vec::new()
     }
     fn call(&self, name: &str, _args: Vec<Value>) -> Res<Value> {
         Err(no_attribute(self.class_name(), name))
@@ -2421,7 +2667,7 @@ impl Exc {
     /// Wrap an object of a class the program defined
     pub fn user<T: Object>(obj: &T) -> Exc {
         let user = Some((obj.classes(), obj.to_value()));
-        Exc(Rc::new(ExcObj { class: obj.class_name(), args: Vec::new(), user, cause: None, file: None }))
+        Exc(Rc::new(ExcObj { class: obj.class_name(), args: obj.obj_args(), user, cause: None, file: None }))
     }
     pub fn caused_by(&self, cause: Exc) -> Exc {
         let (class, args, user) = (self.0.class, self.0.args.clone(), self.0.user.clone());
@@ -2688,6 +2934,8 @@ pub enum Value {
     Tuple(Tup<Value>),
     Dict(Dict<Value, Value>),
     Set(Set<Value>),
+    Deque(Deque<Value>),
+    Iter(Iter<Value>),
     Func(Rc<dyn std::any::Any>),
     Obj(Rc<dyn AnyObject>),
 }
@@ -2728,6 +2976,7 @@ impl Value {
             Value::Tuple(v) => v.length(),
             Value::Dict(v) => v.length(),
             Value::Set(v) => v.length(),
+            Value::Deque(v) => v.length(),
             Value::Obj(v) => i64::from_value(&v.call("__len__", Vec::new())?)?,
             _ => return Err(Exc::new("TypeError", &format!("object of type '{}' has no len()", self.type_name()))),
         })
@@ -2740,8 +2989,27 @@ impl Value {
             Value::Tuple(v) => Box::new(v.iter()),
             Value::Dict(v) => Box::new(v.iter()),
             Value::Set(v) => Box::new(v.iter()),
+            Value::Deque(v) => Box::new(v.iter()),
+            // taken in full here, so that what stops a generator is raised
+            Value::Iter(v) => Box::new(v.rest()?.into_iter()),
             Value::Obj(v) if self.type_name() == "TextIOWrapper" => v.call("__iter__", Vec::new())?.iter()?,
             _ => return Err(Exc::new("TypeError", &format!("'{}' object is not iterable", self.type_name()))),
+        })
+    }
+    /// What a `for` loop walks over: a generator runs only as far as asked
+    pub fn lazy(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
+        match self {
+            Value::Iter(_) | Value::Dict(_) | Value::Set(_) => Ok(Box::new(self.walker()?)),
+            _ => self.iter(),
+        }
+    }
+    /// `iter(x)`
+    pub fn walker(&self) -> Res<Iter<Value>> {
+        Ok(match self {
+            Value::Iter(v) => v.clone(),
+            Value::Dict(v) => v.walk(),
+            Value::Set(v) => v.walk(),
+            _ => Iter::over(self.iter()?),
         })
     }
     pub fn has(&self, item: &Value) -> Res<bool> {
@@ -2757,6 +3025,13 @@ impl Value {
             },
             (Value::Dict(dict), _) => dict.has(item),
             (Value::Set(set), _) => set.has(item),
+            (Value::Iter(source), _) => loop {
+                match source.step()? {
+                    Some(x) if x.py_eq(item) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            },
             (Value::Str(_), _) => {
                 let text = format!("'in <string>' requires string as left operand, not {}", item.type_name());
                 return Err(Exc::new("TypeError", &text));
@@ -2768,6 +3043,7 @@ impl Value {
         match (self, index.whole()) {
             (Value::Dict(dict), _) => dict.at(index),
             (Value::List(v), Some(i)) => v.at(i),
+            (Value::Deque(v), Some(i)) => v.at(i),
             (Value::Tuple(v), Some(i)) => v.at(i),
             (Value::Str(v), Some(i)) => v.at(i).map(Value::Str),
             (Value::Bytes(v), Some(i)) => v.at(i).map(Value::Int),
@@ -2791,6 +3067,7 @@ impl Value {
                 Ok(())
             }
             (Value::List(v), Some(i)) => v.put(i, value),
+            (Value::Deque(v), Some(i)) => v.put(i, value),
             _ => {
                 let text = format!("'{}' object does not support item assignment", self.type_name());
                 Err(Exc::new("TypeError", &text))
@@ -2842,6 +3119,8 @@ impl Py for Value {
             Value::Tuple(v) => v.repr(),
             Value::Dict(v) => v.repr(),
             Value::Set(v) => v.repr(),
+            Value::Deque(v) => v.repr(),
+            Value::Iter(v) => v.repr(),
             Value::Func(_) => "<function>".to_string(),
             Value::Obj(v) => v.repr(),
         }
@@ -2865,7 +3144,8 @@ impl Py for Value {
             Value::Tuple(v) => !v.is_empty(),
             Value::Dict(v) => !v.is_empty(),
             Value::Set(v) => !v.is_empty(),
-            Value::Func(_) => true,
+            Value::Deque(v) => !v.is_empty(),
+            Value::Iter(_) | Value::Func(_) => true,
             Value::Obj(v) => v.truthy(),
         }
     }
@@ -2878,6 +3158,8 @@ impl Py for Value {
             (Value::Tuple(a), Value::Tuple(b)) => a.py_eq(b),
             (Value::Dict(a), Value::Dict(b)) => a.py_eq(b),
             (Value::Set(a), Value::Set(b)) => a.py_eq(b),
+            (Value::Deque(a), Value::Deque(b)) => a.py_eq(b),
+            (Value::Iter(a), Value::Iter(b)) => a.py_eq(b),
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
             (Value::Obj(a), Value::Obj(b)) => a.eq(&**b),
             _ => match (self.whole(), other.whole()) {
@@ -2891,6 +3173,8 @@ impl Py for Value {
             (Value::List(a), Value::List(b)) => a.same(b),
             (Value::Dict(a), Value::Dict(b)) => a.same(b),
             (Value::Set(a), Value::Set(b)) => a.same(b),
+            (Value::Deque(a), Value::Deque(b)) => a.same(b),
+            (Value::Iter(a), Value::Iter(b)) => a.py_eq(b),
             (Value::Obj(a), Value::Obj(b)) => a.address() == b.address(),
             _ => self.type_name() == other.type_name() && self.py_eq(other),
         }
@@ -2942,6 +3226,7 @@ impl Py for Value {
             (Value::Bytes(a), Value::Bytes(b)) => a.py_cmp(b),
             (Value::List(a), Value::List(b)) => a.py_cmp(b),
             (Value::Tuple(a), Value::Tuple(b)) => a.py_cmp(b),
+            (Value::Deque(a), Value::Deque(b)) => seq_cmp(&a.to_vec(), &b.to_vec()),
             _ => match (self.whole(), other.whole(), self.number(), other.number()) {
                 (Some(a), Some(b), _, _) => Ok(a.cmp(&b)),
                 (_, _, Some(a), Some(b)) => a.py_cmp(&b),
@@ -2970,6 +3255,8 @@ impl Py for Value {
             Value::Tuple(_) => "tuple",
             Value::Dict(_) => "dict",
             Value::Set(_) => "set",
+            Value::Deque(_) => "collections.deque",
+            Value::Iter(_) => "generator",
             Value::Func(_) => "function",
             Value::Obj(v) => v.class_name(),
         }
@@ -3021,6 +3308,7 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("*", _, List(b)) if left.whole().is_some() => return Ok(List(b.times(left.whole().unwrap_or(0)))),
         ("*", Tuple(a), _) if right.whole().is_some() => return Ok(Tuple(a.times(right.whole().unwrap_or(0)))),
         ("*", _, Tuple(b)) if left.whole().is_some() => return Ok(Tuple(b.times(left.whole().unwrap_or(0)))),
+        ("+" | "*", Deque(_), _) => cannot("adding or repeating deques of a type only known at run time"),
         ("-", Set(a), Set(b)) => return Ok(Set(a.difference(b))),
         ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
         ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
@@ -3073,6 +3361,25 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         }));
     }
     Err(bad_operands(op, left, right))
+}
+
+/// `left <op>= right`: a list, set, dict or deque is changed where it is, so
+/// every name it goes by sees the change. The result is stored back in `left`
+pub fn augmented(op: &str, left: &Value, right: &Value) -> Res<Value> {
+    match (op, left, right) {
+        ("+", Value::List(a), _) => a.extend(right.iter()?),
+        ("+", Value::Deque(a), _) => a.extend(right.iter()?),
+        ("*", Value::List(a), _) if right.whole().is_some() => a.repeat(right.whole().unwrap_or(0)),
+        ("*", Value::Deque(_), _) => cannot("*= on a deque of a type only known at run time"),
+        ("|", Value::Set(a), Value::Set(b)) => a.update(b.iter()),
+        ("&", Value::Set(a), Value::Set(b)) => a.intersection_update(b),
+        ("-", Value::Set(a), Value::Set(b)) => a.difference_update(b),
+        ("^", Value::Set(a), Value::Set(b)) => a.symmetric_difference_update(b),
+        ("|", Value::Dict(a), Value::Dict(b)) => a.update(b.items()),
+        ("|", Value::Dict(_), _) => cannot("|= with something other than a dict on a value of unknown type"),
+        _ => return binary(op, left, right),
+    }
+    Ok(left.clone())
 }
 
 /// `template % value`: a tuple gives several values, anything else is one
@@ -3143,6 +3450,15 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::Set(v), "add") => v.add(arg(0)?).to_value(),
         (Value::Set(v), "discard") => v.discard(&arg(0)?).to_value(),
         (Value::Set(v), "remove") => v.remove(&arg(0)?)?.to_value(),
+        (Value::Deque(v), "append") => v.append(arg(0)?).to_value(),
+        (Value::Deque(v), "appendleft") => v.appendleft(arg(0)?).to_value(),
+        (Value::Deque(v), "extend") => v.extend(arg(0)?.iter()?).to_value(),
+        (Value::Deque(v), "pop") => v.pop()?,
+        (Value::Deque(v), "popleft") => v.popleft()?,
+        (Value::Deque(v), "rotate") => v.rotate(args.first().map_or(Ok(1), i64::from_value)?).to_value(),
+        (Value::Deque(v), "reverse") => v.reverse().to_value(),
+        (Value::Deque(v), "clear") => v.clear().to_value(),
+        (Value::Deque(v), "copy") => Value::Deque(v.copy()),
         _ => return Err(missing_method(&value.type_name(), name)),
     })
 }
@@ -3182,6 +3498,8 @@ fn most_arguments(value: &Value, name: &str) -> Option<usize> {
         (Value::Dict(_), "update") => 1,
         (Value::Dict(_), "get" | "pop" | "setdefault") => 2,
         (Value::Set(_), "add" | "discard" | "remove") => 1,
+        (Value::Deque(_), "pop" | "popleft" | "reverse" | "clear" | "copy") => 0,
+        (Value::Deque(_), "append" | "appendleft" | "extend" | "rotate") => 1,
         _ => return None,
     })
 }
@@ -3192,6 +3510,7 @@ fn missing_method(type_name: &str, name: &str) -> Exc {
     let has = match type_name {
         "str" => "format_map isascii isprintable istitle maketrans translate",
         "list" => "",
+        "collections.deque" => "count extendleft index insert remove",
         "dict" => "fromkeys",
         "set" => "clear copy difference difference_update intersection intersection_update isdisjoint issubset issuperset pop symmetric_difference symmetric_difference_update union update",
         "int" | "bool" => "as_integer_ratio bit_count bit_length conjugate from_bytes is_integer to_bytes",
@@ -3253,10 +3572,10 @@ fn str_call(v: &Str, name: &str, args: &[Value]) -> Res<Value> {
         }
         "join" => v.join(arg(0)?.iter()?.map(|x| Str::from_value(&x)).collect::<Res<Vec<Str>>>()?.into_iter()).to_value(),
         "zfill" => v.zfill(int(0, 0)?).to_value(),
-        "splitlines" => v.splitlines(args.first().is_some_and(Value::truthy)).to_value(),
+        "splitlines" => v.splitlines(args.first().is_some_and(Value::truthy)).into_value(),
         "expandtabs" => v.expandtabs(int(0, 8)?).to_value(),
-        "split" => v.split(maybe(0)?.as_ref(), int(1, -1)?)?.to_value(),
-        "rsplit" => v.rsplit(maybe(0)?.as_ref(), int(1, -1)?)?.to_value(),
+        "split" => v.split(maybe(0)?.as_ref(), int(1, -1)?)?.into_value(),
+        "rsplit" => v.rsplit(maybe(0)?.as_ref(), int(1, -1)?)?.into_value(),
         "ljust" => v.ljust(i64::from_value(arg(0)?)?, &fill()?).to_value(),
         "rjust" => v.rjust(i64::from_value(arg(0)?)?, &fill()?).to_value(),
         "center" => v.center(i64::from_value(arg(0)?)?, &fill()?).to_value(),
@@ -3472,6 +3791,29 @@ pub fn round_to(x: f64, digits: i64) -> f64 {
     }
     let scale = 10f64.powi(-digits as i32);
     (x / scale).round_ties_even() * scale
+}
+
+/// `round(x)` where only the running program knows what `x` is
+pub fn round_whole(x: &Value) -> Res<i64> {
+    match x.whole() {
+        Some(n) => Ok(n),
+        None => round(cast::<f64>(x)?),
+    }
+}
+/// `round(x, digits)` of the same: an int gives an int
+pub fn round_value(x: &Value, digits: i64) -> Res<Value> {
+    let Some(n) = x.whole() else { return Ok(Value::Float(round_to(cast::<f64>(x)?, digits))) };
+    if digits >= 0 {
+        return Ok(Value::Int(n));
+    }
+    // to the nearest ten, hundred and so on, halves going to the even one
+    let scale = 10i128.pow(digits.unsigned_abs().min(30) as u32);
+    let (mut tens, rest) = ((n as i128).div_euclid(scale), (n as i128).rem_euclid(scale));
+    if 2 * rest > scale || (2 * rest == scale && tens % 2 != 0) {
+        tens += 1;
+    }
+    let made = i64::try_from(tens * scale).map_err(|_| Exc::new("OverflowError", "the rounded number does not fit in 64 bits"))?;
+    Ok(Value::Int(made))
 }
 
 /// Python's shortest exact text for a float
