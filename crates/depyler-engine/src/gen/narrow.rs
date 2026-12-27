@@ -176,6 +176,7 @@ impl Gen {
         let second = self.path(class).and_then(|p| super::net::exception_name(&p));
         let short = second.unwrap_or_else(|| name.rsplit('.').next().unwrap_or("")).to_string();
         let short = if short == "deque" { "collections.deque".to_string() } else { short };
+        let short = if id.is_some() { crate::link::identity(&short) } else { short };
         let seen = self.t.see(&e.ty);
         Ok(match (&seen, id) {
             (Ty::Unknown, _) => "true && true".to_string(),

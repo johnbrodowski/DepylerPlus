@@ -314,6 +314,13 @@ impl Gen {
                 let r = self.coerce(r, &Ty::Any)?;
                 Ok(E::atom(self.up(&format!("py::modulo_text({}, {})", l.by_ref(), r.by_ref())), Ty::Str))
             }
+            (Ty::Bytes, _) if op == "%" => {
+                if !self.prints_as_python(&rt) {
+                    return self.no(offset, format!("bytes % {}", self.show(&rt)));
+                }
+                let r = self.coerce(r, &Ty::Any)?;
+                Ok(E::atom(self.up(&format!("py::modulo_bytes({}, {})", l.by_ref(), r.by_ref())), Ty::Bytes))
+            }
             (Ty::Str, Ty::Str) if op == "+" => Ok(E::atom(format!("{}.add({})", l.head(), r.by_ref()), Ty::Str)),
             (Ty::Str, Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), Ty::Str)),
             (Ty::Int, Ty::Str) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), Ty::Str)),
@@ -635,6 +642,11 @@ impl Gen {
         let e = self.value(&c.args[0])?;
         let renamed = self.path(right).and_then(|path| super::net::shown_name(&path));
         let name = renamed.map_or_else(|| dotted(right).unwrap_or_default(), str::to_string);
+        // the test goes by the written name, which two modules may share
+        let written = crate::link::restore_name(&name);
+        if self.m.classes.iter().any(|c| c.name != name && crate::link::restore_name(&c.name) == written) {
+            return self.no(at(right), format!("type(x) with {written}, a name two classes have"));
+        }
         Ok(Some(format!("py::type_name({}) == {name:?}", typed_ref(&e))))
     }
 

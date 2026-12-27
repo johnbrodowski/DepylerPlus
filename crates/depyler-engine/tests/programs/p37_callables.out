@@ -1,0 +1,22 @@
+7 10 2
+6
+True False
+13
+40
+['alice localhost:6667', 'alice other:7000', 'alice third:6667']
+102
+[2, 20]
+apple
+gone: 'Box' object has no attribute 'item'
+twice: 'Box' object has no attribute 'item'
+False 2
+pear True
+'Box' object has no attribute 'count'
+b'msg 42'
+b'bob joined #room'
+b'00042|7   |ff|FF|10|+3'
+b"3.14 b'bob' Az %"
+b'k=1'
+b'[       bob][bob       ]'
+b':a PRIVMSG b :hi \xc3\xa9\r\n'
+%b requires a bytes-like object, or an object that implements __bytes__, not 'str'
