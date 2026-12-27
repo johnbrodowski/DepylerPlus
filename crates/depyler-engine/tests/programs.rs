@@ -65,7 +65,8 @@ programs! {
     p11_generators p12_generator_errors p13_class_values p14_override_defaults
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
     p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
-    p25_plain_library p26_bytes_untyped p27_stdlib_wider
+    p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
+    p30_socket_review p31_os_errors
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -172,6 +173,37 @@ fn calls_into_a_stand_in_library() {
     assert!(manifest.contains("toy = { path = ") && manifest.contains("overflow-checks = true"), "{manifest}");
 }
 
+/// The networking code links a system library, so only a program that uses
+/// sockets gets it
+#[test]
+fn a_program_without_sockets_has_no_networking_code() {
+    let made = depyler_engine::convert("print(1)\n", None).expect("converts");
+    assert!(!made.code.contains("ws2_32") && !made.code.contains("mod net"), "networking code in a program without sockets");
+    let made = depyler_engine::convert("import socket\nprint(socket.AF_INET)\n", None).expect("converts");
+    assert!(made.code.contains("mod net"));
+}
+
+#[test]
+fn says_which_uses_of_sockets_it_does_not_support() {
+    let cases = [
+        ("import socket\nsocket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n", "socket.SOCK_DGRAM"),
+        ("import socket\nsocket.socket(socket.AF_INET6)\n", "socket.AF_INET6"),
+        ("import socket\ns = socket.socket()\ns.sendto(b\"a\", (\"127.0.0.1\", 9))\n", "sendto"),
+        ("import socket\ns = socket.socket()\nprint(s.recv(1, 2))\n", "socket.recv"),
+        ("import socket\ns = socket.socket()\nprint(s.makefile())\n", "makefile"),
+        ("import socket\nsocket.setdefaulttimeout(1.0)\n", "socket.setdefaulttimeout"),
+        ("import socket\nprint(socket.gethostbyname(hostname=\"a\"))\n", "socket.gethostbyname"),
+        ("import select\nprint(select.select([0], [], [], 0))\n", "select() on"),
+        ("import select\nprint(select.poll())\n", "select.poll"),
+        ("print(OSError(0, \"x\", None, 5))\n", "OSError with a winerror argument"),
+        ("pair = (2, \"x\")\nprint(OSError(*pair))\n", "OSError made from *arguments"),
+    ];
+    for (source, about) in cases {
+        let said = refusal(source);
+        assert!(said.contains(about), "{source}: {said}");
+    }
+}
+
 fn refusal(source: &str) -> String {
     match depyler_engine::convert(source, None) {
         Ok(_) => panic!("converted: {source}"),
@@ -227,6 +259,7 @@ fn stops_where_only_the_running_program_shows_what_it_cannot_do() {
         ("method", "x: list = [\"a\", 1]\nprint(x[0].translate({}))\n"),
         ("mode", "def f(mode: str) -> None:\n    open(\"o\", mode)\nf(\"wb\")\n"),
         ("codec", "def f(name: str) -> None:\n    print(b\"a\".decode(name))\nf(\"utf-16\")\n"),
+        ("datagrams", "import socket\ndef f(kind: int) -> None:\n    socket.socket(socket.AF_INET, kind)\nf(2)\n"),
     ];
     for (name, source) in cases {
         let made = depyler_engine::convert(source, None).unwrap_or_else(|e| panic!("{name}: {e:?}"));

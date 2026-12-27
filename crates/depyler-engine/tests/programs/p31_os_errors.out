@@ -1,0 +1,42 @@
+caught
+PermissionError [Errno 1] why
+(1, 'why') 1 why None None
+FileNotFoundError [Errno 2] why
+(2, 'why') 2 why None None
+ProcessLookupError [Errno 3] why
+(3, 'why') 3 why None None
+InterruptedError [Errno 4] why
+(4, 'why') 4 why None None
+ChildProcessError [Errno 10] why
+(10, 'why') 10 why None None
+PermissionError [Errno 13] why
+(13, 'why') 13 why None None
+FileExistsError [Errno 17] why
+(17, 'why') 17 why None None
+NotADirectoryError [Errno 20] why
+(20, 'why') 20 why None None
+IsADirectoryError [Errno 21] why
+(21, 'why') 21 why None None
+BrokenPipeError [Errno 32] why
+(32, 'why') 32 why None None
+OSError [Errno 999] why
+(999, 'why') 999 why None None
+OSError 
+() None None None None
+OSError one
+('one',) None None None None
+FileNotFoundError [Errno 2] no such: 'x.txt'
+(2, 'no such') 2 no such x.txt None
+PermissionError [Errno 13] no
+(13, 'no', None) 13 no None None
+PermissionError [Errno 2] kept
+(2, 'kept') 2 kept None None
+FileNotFoundError [Errno 2] no such: 'y.txt'
+(2, 'no such') 2 no such y.txt None
+FileNotFoundError [Errno 2] No such file or directory: 'definitely_not_here.txt'
+(2, 'No such file or directory') 2 No such file or directory definitely_not_here.txt None
+ProcessLookupError('none')
+FileNotFoundError(2, 'first')
+second
+FileNotFoundError [Errno 2] first: 'z'
+(2, 'first') 2 first z None

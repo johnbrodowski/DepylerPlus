@@ -529,6 +529,10 @@ pub trait Py: Clone + 'static {
     fn to_value(&self) -> Value;
     fn from_value(value: &Value) -> Res<Self>;
     fn type_name(&self) -> String;
+    /// What `print(type(x))` shows, which may name a module
+    fn type_repr(&self) -> String {
+        self.type_name()
+    }
     fn py_format(&self, spec: &str) -> Res<String> {
         if spec.is_empty() {
             return Ok(self.py_str());
@@ -720,6 +724,9 @@ pub fn value<T: Py>(value: &T) -> Value {
 }
 pub fn type_name<T: Py>(value: &T) -> Str {
     Str::from(value.type_name())
+}
+pub fn type_repr<T: Py>(value: &T) -> Str {
+    Str::from(value.type_repr())
 }
 pub fn hash<T: Py>(value: &T) -> i64 {
     (value.py_hash() >> 1) as i64
@@ -2020,6 +2027,9 @@ impl<T: Py> Py for Set<T> {
 /// What the converted classes supply; `Py` follows from it
 pub trait Object: Clone + 'static {
     fn class_name(&self) -> &'static str;
+    fn qualified_name(&self) -> &'static str {
+        self.class_name()
+    }
     /// The class and everything it is based on
     fn classes(&self) -> &'static [&'static str];
     fn address(&self) -> usize;
@@ -2151,6 +2161,9 @@ impl<T: Object> Py for T {
     fn type_name(&self) -> String {
         self.class_name().to_string()
     }
+    fn type_repr(&self) -> String {
+        self.qualified_name().to_string()
+    }
     fn py_format(&self, spec: &str) -> Res<String> {
         self.obj_format(spec)
     }
@@ -2162,6 +2175,7 @@ struct Boxed<T>(T);
 pub trait AnyObject {
     fn any(&self) -> &dyn std::any::Any;
     fn class_name(&self) -> &'static str;
+    fn qualified_name(&self) -> &'static str;
     fn classes(&self) -> &'static [&'static str];
     fn address(&self) -> usize;
     fn repr(&self) -> String;
@@ -2182,6 +2196,9 @@ impl<T: Object> AnyObject for Boxed<T> {
     }
     fn class_name(&self) -> &'static str {
         self.0.class_name()
+    }
+    fn qualified_name(&self) -> &'static str {
+        self.0.qualified_name()
     }
     fn classes(&self) -> &'static [&'static str] {
         self.0.classes()
@@ -2309,6 +2326,8 @@ struct ExcObj {
     user: Option<(&'static [&'static str], Value)>,
     /// What `raise ... from` named
     cause: Option<Exc>,
+    /// `filename` and `filename2` of an `OSError`
+    file: Option<(Value, Value)>,
 }
 
 /// Built-in exceptions and what each is based on
@@ -2333,8 +2352,19 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("FileNotFoundError", "OSError"),
     ("FileExistsError", "OSError"),
     ("PermissionError", "OSError"),
+    ("ProcessLookupError", "OSError"),
+    ("ChildProcessError", "OSError"),
     ("IsADirectoryError", "OSError"),
     ("NotADirectoryError", "OSError"),
+    ("BlockingIOError", "OSError"),
+    ("InterruptedError", "OSError"),
+    ("TimeoutError", "OSError"),
+    ("ConnectionError", "OSError"),
+    ("BrokenPipeError", "ConnectionError"),
+    ("ConnectionAbortedError", "ConnectionError"),
+    ("ConnectionRefusedError", "ConnectionError"),
+    ("ConnectionResetError", "ConnectionError"),
+    ("socket.gaierror", "OSError"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -2365,17 +2395,37 @@ impl Exc {
     pub fn new(class: &'static str, text: &str) -> Exc {
         Exc::with_args(class, vec![Value::Str(Str::from(text))])
     }
-    pub fn with_args(class: &'static str, args: Vec<Value>) -> Exc {
-        Exc(Rc::new(ExcObj { class, args, user: None, cause: None }))
+    /// As CPython makes it: `OSError(number, words)` is the subclass the
+    /// number stands for, and a file name is kept apart from `args`
+    pub fn with_args(mut class: &'static str, mut args: Vec<Value>) -> Exc {
+        let mut file = None;
+        if matches!(args.len(), 2..=5) && builtin_exc_is(class, "OSError") {
+            if let (true, Value::Int(number)) = (class == "OSError", &args[0]) {
+                class = os_subclass(*number).unwrap_or(class);
+            }
+            // the third argument of a `BlockingIOError` may be a count
+            let counted = class == "BlockingIOError" && matches!(args.get(2), Some(Value::Int(_)));
+            if let Some(name) = args.get(2).filter(|name| !counted && !matches!(name, Value::None)) {
+                file = Some((name.clone(), args.get(4).cloned().unwrap_or(Value::None)));
+                args.truncate(2);
+            }
+        }
+        Exc(Rc::new(ExcObj { class, args, user: None, cause: None, file }))
+    }
+    /// A failure on a file whose error number is not known here
+    pub fn unnumbered(message: &str, name: &str) -> Exc {
+        let args = vec![Value::Str(Str::from(message))];
+        let file = Some((Value::Str(Str::from(name)), Value::None));
+        Exc(Rc::new(ExcObj { class: "OSError", args, user: None, cause: None, file }))
     }
     /// Wrap an object of a class the program defined
     pub fn user<T: Object>(obj: &T) -> Exc {
         let user = Some((obj.classes(), obj.to_value()));
-        Exc(Rc::new(ExcObj { class: obj.class_name(), args: Vec::new(), user, cause: None }))
+        Exc(Rc::new(ExcObj { class: obj.class_name(), args: Vec::new(), user, cause: None, file: None }))
     }
     pub fn caused_by(&self, cause: Exc) -> Exc {
         let (class, args, user) = (self.0.class, self.0.args.clone(), self.0.user.clone());
-        Exc(Rc::new(ExcObj { class, args, user, cause: Some(cause) }))
+        Exc(Rc::new(ExcObj { class, args, user, cause: Some(cause), file: self.0.file.clone() }))
     }
     pub fn cause(&self) -> Option<Exc> {
         self.0.cause.clone()
@@ -2423,16 +2473,58 @@ fn builtin_exc_is(mut class: &str, wanted: &str) -> bool {
     }
 }
 
+/// The `OSError` subclass CPython picks for an error number
+fn os_subclass(number: i64) -> Option<&'static str> {
+    // EAGAIN, EWOULDBLOCK, EALREADY, EINPROGRESS, ESHUTDOWN, ECONNABORTED,
+    // ECONNREFUSED, ECONNRESET and ETIMEDOUT differ between systems
+    let system = if cfg!(windows) {
+        [11, 10035, 10037, 10036, 10058, 10053, 10061, 10054, 10060]
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        [11, 11, 114, 115, 108, 103, 111, 104, 110]
+    } else {
+        [35, 35, 37, 36, 58, 53, 61, 54, 60]
+    };
+    let [again, block, already, progress, shutdown, aborted, refused, reset, late] = system;
+    Some(match number {
+        1 | 13 => "PermissionError",
+        2 => "FileNotFoundError",
+        3 => "ProcessLookupError",
+        4 => "InterruptedError",
+        10 => "ChildProcessError",
+        17 => "FileExistsError",
+        20 => "NotADirectoryError",
+        21 => "IsADirectoryError",
+        n if n == 32 || n == shutdown => "BrokenPipeError",
+        n if [again, block, already, progress].contains(&n) => "BlockingIOError",
+        n if n == aborted => "ConnectionAbortedError",
+        n if n == refused => "ConnectionRefusedError",
+        n if n == reset => "ConnectionResetError",
+        n if n == late => "TimeoutError",
+        _ => return None,
+    })
+}
+
 /// `str(exception)` from what it was made with
 pub fn exc_text(class: &str, args: &[Value]) -> String {
     match args {
         [] => String::new(),
         [one] if class == "KeyError" => one.repr(),
         [one] => one.py_str(),
+        many if builtin_exc_is(class, "OSError") && os_error_text(many).is_some() => os_error_text(many).unwrap_or_default(),
         many => {
             let unicode = matches!(class, "UnicodeDecodeError" | "UnicodeEncodeError").then(|| unicode_text(many));
             unicode.flatten().unwrap_or_else(|| Tup::new(many.to_vec()).repr())
         }
+    }
+}
+
+/// `str()` of an `OSError` made from an error number and its words
+fn os_error_text(args: &[Value]) -> Option<String> {
+    match args {
+        // a third argument that names no file changes nothing
+        [number, words] | [number, words, Value::None] => Some(format!("[Errno {}] {}", number.py_str(), words.py_str())),
+        [_, words, Value::None, Value::Int(code), Value::None] => Some(format!("[WinError {code}] {}", words.py_str())),
+        _ => None,
     }
 }
 
@@ -2457,8 +2549,21 @@ impl Object for Exc {
     fn obj_str(&self) -> String {
         match &self.0.user {
             Some((_, obj)) => obj.py_str(),
-            None => exc_text(self.0.class, &self.0.args),
+            None => {
+                let mut text = exc_text(self.0.class, &self.0.args);
+                // one made with a number and words names its file after them
+                if let (Some((name, second)), 2) = (&self.0.file, self.0.args.len()) {
+                    text.push_str(&format!(": {}", name.repr()));
+                    if !matches!(second, Value::None) {
+                        text.push_str(&format!(" -> {}", second.repr()));
+                    }
+                }
+                text
+            }
         }
+    }
+    fn qualified_name(&self) -> &'static str {
+        self.0.class
     }
     fn attr(&self, name: &str) -> Res<Value> {
         match (&self.0.user, name) {
@@ -2467,6 +2572,22 @@ impl Object for Exc {
             (None, "encoding" | "object" | "start" | "end" | "reason") if self.is("UnicodeError") && self.0.args.len() == 5 => {
                 let at = ["encoding", "object", "start", "end", "reason"].iter().position(|n| *n == name);
                 Ok(self.0.args[at.unwrap_or(0)].clone())
+            }
+            (None, "filename" | "filename2") if self.is("OSError") => {
+                let names = self.0.file.as_ref();
+                Ok(names.map_or(Value::None, |(first, second)| if name == "filename" { first } else { second }.clone()))
+            }
+            (None, "errno" | "strerror" | "winerror") if self.is("OSError") && (cfg!(windows) || name != "winerror") => {
+                if self.0.args.len() == 1 && self.0.file.is_some() {
+                    cannot("the error number of this file error");
+                }
+                let at = match name {
+                    "errno" => 0,
+                    "strerror" => 1,
+                    _ => 3,
+                };
+                let numbered = matches!(self.0.args.len(), 2..=5);
+                Ok(self.0.args.get(at).filter(|_| numbered).cloned().unwrap_or(Value::None))
             }
             _ => Err(no_attribute(self.0.class, name)),
         }
@@ -2853,6 +2974,12 @@ impl Py for Value {
             Value::Obj(v) => v.class_name(),
         }
         .to_string()
+    }
+    fn type_repr(&self) -> String {
+        match self {
+            Value::Obj(v) => v.qualified_name().to_string(),
+            _ => self.type_name(),
+        }
     }
     fn py_format(&self, spec: &str) -> Res<String> {
         match self {

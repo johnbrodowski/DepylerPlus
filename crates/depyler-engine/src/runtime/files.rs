@@ -9,9 +9,25 @@ pub fn os_error(err: &std::io::Error, name: &str) -> Exc {
         NotFound => ("FileNotFoundError", 2, "No such file or directory".to_string()),
         AlreadyExists => ("FileExistsError", 17, "File exists".to_string()),
         PermissionDenied => ("PermissionError", 13, "Permission denied".to_string()),
-        _ => ("OSError", err.raw_os_error().unwrap_or(0), err.to_string()),
+        // elsewhere than Windows the system's number is Python's
+        _ if cfg!(unix) && err.raw_os_error().is_some() => {
+            let text = err.to_string();
+            let text = text.rsplit_once(" (os error ").map_or(text.as_str(), |(words, _)| words).to_string();
+            ("OSError", err.raw_os_error().unwrap_or(0), text)
+        }
+        // ERROR_INVALID_NAME
+        _ if err.raw_os_error() == Some(123) => ("OSError", 22, "Invalid argument".to_string()),
+        _ => {
+            let code = err.raw_os_error().unwrap_or(0);
+            return Exc::unnumbered(&format!("[Errno {code}] {err}: {}", str_repr(name)), name);
+        }
     };
-    Exc::new(class, &format!("[Errno {code}] {text}: {}", str_repr(name)))
+    named(class, code, &text, name)
+}
+
+fn named(class: &'static str, code: i32, text: &str, name: &str) -> Exc {
+    let text = Value::Str(Str::from(text));
+    Exc::with_args(class, vec![Value::Int(code.into()), text, Value::Str(Str::from(name))])
 }
 
 enum Mode {
@@ -50,7 +66,7 @@ pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res
     let opened = match mode.chars().find(|c| "rwax".contains(*c)).unwrap_or('r') {
         'r' => {
             if path.is_dir() {
-                return Err(Exc::new("PermissionError", &format!("[Errno 13] Permission denied: {}", str_repr(&shown))));
+                return Err(named("PermissionError", 13, "Permission denied", &shown));
             }
             let mut data = std::fs::read(path).map_err(fail)?;
             if !binary {

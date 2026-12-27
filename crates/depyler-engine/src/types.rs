@@ -64,6 +64,7 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("namespace", "py::extra::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
     ("logger", "py::logging::Logger"),
+    ("socket", "py::net::Socket"),
 ];
 
 impl Ty {

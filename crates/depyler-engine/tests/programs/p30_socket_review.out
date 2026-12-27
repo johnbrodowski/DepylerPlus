@@ -1,0 +1,25 @@
+b''
+b''
+b''
+b'2'
+b''
+b'ok'
+True
+2.0 True
+127.0.0.1 True
+0
+True <class 'socket.socket'>
+True False True
+True False <class 'TimeoutError'>
+None None None
+True <class 'socket.gaierror'> gaierror
+ConnectionRefusedError None
+True
+end
+OSError
+OSError
+0 400 0
+b''
+b''
+b''
+kept 1

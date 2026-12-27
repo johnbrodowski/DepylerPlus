@@ -1,0 +1,21 @@
+True True
+accepted from 127.0.0.1
+accepted from 127.0.0.1
+sent 12
+b'HELLO alice\r\n'
+b'HELLO bob\r\n'
+alice: hello bob
+bob: héllo alice
+waiting: []
+writable: 2
+bob left
+b''
+alice left
+0 0
+timed out: timed out
+nothing to read yet
+b'0123456789'
+refused
+still refused
+closed socket
+127.0.0.1 True

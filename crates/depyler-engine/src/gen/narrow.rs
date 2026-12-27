@@ -173,7 +173,8 @@ impl Gen {
     fn instance_of(&mut self, e: &E, class: X) -> R<String> {
         let name = dotted(class).unwrap_or_default();
         let id = self.m.class_ids.get(&name).copied();
-        let short = name.rsplit('.').next().unwrap_or("").to_string();
+        let second = self.path(class).and_then(|p| super::net::exception_name(&p));
+        let short = second.unwrap_or_else(|| name.rsplit('.').next().unwrap_or("")).to_string();
         let short = if short == "deque" { "collections.deque".to_string() } else { short };
         let seen = self.t.see(&e.ty);
         Ok(match (&seen, id) {
