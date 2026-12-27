@@ -1060,7 +1060,7 @@ impl Gen {
             let name = dotted(e).unwrap_or_default();
             if let Some(id) = self.m.class_ids.get(&name).copied() {
                 class = Some(id);
-                tests.push(format!("{exc}.is({name:?})"));
+                tests.push(format!("{exc}.is({:?})", crate::link::identity(&name)));
                 continue;
             }
             let full = self.path(e).unwrap_or_default();
@@ -1331,10 +1331,39 @@ impl Gen {
         )))
     }
 
+    /// `del obj.name`: the object's own value goes; a class's value still shows
+    fn delete_attribute(&mut self, a: &'static ast::ExprAttribute, offset: u32) -> R<String> {
+        let obj = self.value(&a.value)?;
+        let obj = self.unopt(obj);
+        let name = a.attr.as_str();
+        let class = match self.t.see(&obj.ty) {
+            Ty::Class(c) => c,
+            Ty::Unknown => return Ok(String::new()),
+            _ => return self.no(offset, format!("`del` of the attribute {name} on this value")),
+        };
+        let Some(owner) = self.field(class, name).filter(|_| self.method(class, name).is_none()) else {
+            return self.no(offset, format!("`del` of {name}, which is not an attribute the object is given"));
+        };
+        if self.is_data(owner) {
+            return self.no(offset, format!("`del` of a field of the data class {}", self.class(owner).name));
+        }
+        if self.late.insert((owner, name.to_string())) {
+            self.t.changed = true;
+        }
+        let cell = self.field_cell(&obj, owner, name);
+        // the object may be held directly or by reference
+        let held = self.rust(&Ty::Class(class));
+        Ok(self.up(&format!("{cell}.unset(py::Object::class_name(std::borrow::Borrow::<{held}>::borrow(&{})), {name:?})", obj.head())) + ";\n")
+    }
+
     fn delete(&mut self, x: &'static ast::StmtDelete) -> R<String> {
         let mut out = String::new();
         for target in &x.targets {
-            let Expr::Subscript(s) = target else { return self.no(at(target), "`del` of anything but an item") };
+            if let Expr::Attribute(a) = target {
+                out.push_str(&self.delete_attribute(a, at(target))?);
+                continue;
+            }
+            let Expr::Subscript(s) = target else { return self.no(at(target), "`del` of anything but an item or an attribute") };
             let obj = self.value(&s.value)?;
             let obj = self.unopt(obj);
             let code = match self.t.see(&obj.ty) {

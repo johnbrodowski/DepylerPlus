@@ -76,8 +76,38 @@ fn number(spec: &Conversion, value: &Value) -> Res<(bool, &'static str, String)>
     Ok((x.is_sign_negative() && !x.is_nan(), "", digits))
 }
 
-fn convert(spec: &Conversion, value: &Value) -> Res<String> {
+/// Each byte as the character of the same number, and back
+fn latin1(data: &[u8]) -> String {
+    data.iter().map(|b| char::from(*b)).collect()
+}
+
+/// `%s`, `%b` and `%c` in a bytes template take bytes, not text
+fn convert_bytes(spec: &Conversion, value: &Value) -> Res<Option<String>> {
+    Ok(match spec.kind {
+        's' | 'b' => Some(match value {
+            Value::Bytes(data) => latin1(data),
+            Value::Obj(_) => cannot("bytes % an object"),
+            _ => return Err(type_error(&format!("%b requires a bytes-like object, or an object that implements __bytes__, not '{}'", value.type_name()))),
+        }),
+        'r' | 'a' => Some(ascii_repr(value)),
+        'c' => {
+            let range = "%c requires an integer in range(256) or a single byte";
+            Some(match value {
+                Value::Bytes(data) if data.len() == 1 => latin1(data),
+                _ => {
+                    let n = value.whole().ok_or_else(|| type_error(range))?;
+                    let byte = u8::try_from(n).map_err(|_| Exc::new("OverflowError", "%c arg not in range(256)"))?;
+                    latin1(&[byte])
+                }
+            })
+        }
+        _ => None,
+    })
+}
+
+fn convert(spec: &Conversion, value: &Value, bytes: bool) -> Res<String> {
     let text = match spec.kind {
+        _ if bytes => convert_bytes(spec, value)?,
         's' => Some(value.py_str()),
         'r' => Some(value.repr()),
         'a' => Some(ascii_repr(value)),
@@ -113,11 +143,17 @@ pub fn percent(format: &str, args: &[Value]) -> Res<String> {
         [Value::Dict(d)] if !d.is_empty() => Some(d),
         _ => None,
     };
-    render(format, args, mapping, mapping.is_some())
+    render(format, args, mapping, mapping.is_some(), false)
+}
+
+/// `template % value` for a bytes template
+pub fn percent_bytes(template: &[u8], args: &[Value], spare: bool) -> Res<Vec<u8>> {
+    let made = render(&latin1(template), args, None, spare, true)?;
+    Ok(made.chars().map(|c| c as u8).collect())
 }
 
 /// Fill the conversions of `format`; `spare` says unused values are allowed
-pub fn render(format: &str, args: &[Value], mapping: Option<&Dict<Value, Value>>, spare: bool) -> Res<String> {
+pub fn render(format: &str, args: &[Value], mapping: Option<&Dict<Value, Value>>, spare: bool, bytes: bool) -> Res<String> {
     let chars: Vec<char> = format.chars().collect();
     let (mut out, mut i, mut next) = (String::new(), 0, 0);
     let take = |next: &mut usize| -> Res<Value> {
@@ -134,6 +170,9 @@ pub fn render(format: &str, args: &[Value], mapping: Option<&Dict<Value, Value>>
         }
         let mut mapped = None;
         if chars.get(i) == Some(&'(') {
+            if bytes {
+                cannot("bytes % with names");
+            }
             let found = mapping.ok_or_else(|| type_error("format requires a mapping"))?;
             let (start, mut depth) = (i + 1, 0);
             loop {
@@ -190,7 +229,7 @@ pub fn render(format: &str, args: &[Value], mapping: Option<&Dict<Value, Value>>
             out.push('%');
             continue;
         }
-        if !"sracdiuxXoeEfFgG".contains(spec.kind) {
+        if !"sracdiuxXoeEfFgG".contains(spec.kind) && !(bytes && spec.kind == 'b') {
             let text = format!("unsupported format character '{}' (0x{:x}) at index {}", spec.kind, u32::from(spec.kind), i - 1);
             return Err(Exc::new("ValueError", &text));
         }
@@ -198,7 +237,7 @@ pub fn render(format: &str, args: &[Value], mapping: Option<&Dict<Value, Value>>
             Some(value) => value,
             None => take(&mut next)?,
         };
-        out.push_str(&convert(&spec, &value)?);
+        out.push_str(&convert(&spec, &value, bytes)?);
     }
     if next < args.len() && !spare {
         return Err(type_error("not all arguments converted during string formatting"));

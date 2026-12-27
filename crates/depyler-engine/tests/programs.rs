@@ -66,7 +66,7 @@ programs! {
     p15_base_calls_subclass p16_small_things p17_class_values_by_subclass
     p18_lazy p19_lazy_values p20_class_formatting p21_heapq p22_iterators_kept p23_big_shifts p24_bytes
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
-    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges
+    p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -124,7 +124,6 @@ fn a_shared_value_is_never_copied() {
 #[test]
 fn says_which_uses_of_bytes_it_does_not_support() {
     let cases = [
-        ("print(b\"%d\" % 5)\n", "bytes % int"),
         ("x = bytearray(b\"ab\")\nprint(x)\n", "bytearray"),
         ("x = b\"ab\"\nx[0] = 1\nprint(x)\n", "assigning into bytes"),
         ("print(\"a\" + b\"b\")\n", "str + bytes"),
@@ -303,4 +302,43 @@ fn a_whole_number_too_long_to_read_stops_the_program() {
     let made = depyler_engine::convert(source, None).expect("converts");
     let out = build(&work("long_text"), &made.code, &[]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("OverflowError"), "{out:?}");
+}
+
+/// Several modules: the same names in two of them, packages, `import *`, and
+/// code nothing reaches, which is left out
+#[test]
+fn modules_keep_their_own_names() {
+    let base = tests().join("modules").join("shop");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).expect("converts");
+    assert_eq!(run(&work("modules_shop"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+/// A name an import gives a second meaning changes where Python changes it
+#[test]
+fn imports_take_effect_in_order() {
+    let base = tests().join("modules").join("rebind");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).expect("converts");
+    assert_eq!(run(&work("modules_rebind"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+#[test]
+fn what_cannot_be_kept_across_modules_is_refused() {
+    let cases = [
+        ("as_value", "import other\nprint(other)\n", "x = 1\n", "used as a value"),
+        ("set_attribute", "import other\nother.x = 2\nprint(other.x)\n", "x = 1\n", "setting"),
+        ("late_effect", "def f():\n    import other\n    return other.x\nprint(f())\n", "x = 1\nprint(x)\n", "inside a function"),
+        ("eval", "import other\nprint(other.f())\n", "def f():\n    return eval('1')\n", "eval"),
+        ("missing", "import other\nprint(other.nothing)\n", "x = 1\n", "has no name"),
+        ("all_appended", "from other import *\nprint(f())\n", "__all__ = []\n__all__.append('f')\ndef f():\n    return 1\n", "__all__"),
+        ("defined_and_imported", "def x():\n    return 2\nprint(x())\nfrom other import x\nprint(x)\n", "x = 1\n", "both imported and defined"),
+        // runs at import, so it cannot be left out
+        ("effect", "import other\nprint(1)\n", "import subprocess\nran = subprocess.Popen(['x'])\n", "other.py"),
+    ];
+    for (name, main, other, says) in cases {
+        let dir = work(&format!("refused_{name}"));
+        std::fs::write(dir.join("main.py"), main).expect("main written");
+        std::fs::write(dir.join("other.py"), other).expect("module written");
+        let problem = depyler_engine::convert_file(&dir.join("main.py"), None).err().unwrap_or_else(|| panic!("{name} converted"));
+        assert!(problem.what.contains(says), "{name}: {problem}");
+    }
 }

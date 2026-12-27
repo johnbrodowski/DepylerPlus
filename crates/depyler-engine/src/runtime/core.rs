@@ -619,7 +619,7 @@ impl Cmp {
 /// `a < b` and the like between objects: the left one is asked, then the right
 /// one the other way round. A subclass on the right is asked first
 pub fn rich<T: Object>(a: &T, op: Cmp, b: &T) -> Res<bool> {
-    let right_first = a.class_name() != b.class_name() && b.classes().contains(&a.class_name());
+    let right_first = a.class_name() != b.class_name() && b.classes().contains(&a.classes()[0]);
     if right_first {
         if let Some(answer) = b.obj_rich(op.mirrored(), a) {
             return answer;
@@ -2510,6 +2510,14 @@ impl<T: Clone> Field<T> {
     pub fn is_set(&self) -> bool {
         self.0.borrow().is_some()
     }
+    /// `del obj.name`
+    pub fn unset(&self, class: &str, name: &str) -> Res<()> {
+        let old = self.0.borrow_mut().take();
+        match old {
+            Some(_) => Ok(()),
+            None => Err(no_attribute(class, name)),
+        }
+    }
     pub fn peek(&self) -> Option<T> {
         self.0.borrow().clone()
     }
@@ -3328,10 +3336,10 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
     use Value::*;
     match (op, left, right) {
         ("+", Str(a), Str(b)) => return Ok(Str(a.add(b))),
+        ("%", Bytes(a), b) => return modulo_bytes(a, b).map(Bytes),
         ("+", Bytes(a), Bytes(b)) => return Ok(Bytes(a.add(b))),
         ("*", Bytes(a), _) if right.whole().is_some() => return Ok(Bytes(a.times(right.whole().unwrap_or(0)))),
         ("*", _, Bytes(b)) if left.whole().is_some() => return Ok(Bytes(b.times(left.whole().unwrap_or(0)))),
-        ("%", Bytes(_), _) => cannot("% formatting of bytes"),
         ("+", List(a), List(b)) => return Ok(List(a.plus(b))),
         ("+", Tuple(a), Tuple(b)) => return Ok(Tuple(a.plus(b))),
         ("*", Str(a), _) if right.whole().is_some() => return Ok(Str(a.times(right.whole().unwrap_or(0)))),
@@ -3423,7 +3431,17 @@ pub fn modulo_text(template: &str, value: &Value) -> Res<Str> {
         Value::List(_) | Value::Bytes(_) => (vec![value.clone()], None, true),
         _ => (vec![value.clone()], None, false),
     };
-    logging::render(template, &values, mapping, spare).map(Str::from)
+    logging::render(template, &values, mapping, spare, false).map(Str::from)
+}
+
+/// `template % value` for bytes
+pub fn modulo_bytes(template: &Bytes, value: &Value) -> Res<Bytes> {
+    let (values, spare) = match value {
+        Value::Tuple(items) => (items.iter().collect::<Vec<Value>>(), false),
+        Value::Dict(_) | Value::List(_) | Value::Bytes(_) => (vec![value.clone()], true),
+        _ => (vec![value.clone()], false),
+    };
+    logging::percent_bytes(template, &values, spare).map(Bytes::from)
 }
 
 fn bad_operands(op: &str, left: &Value, right: &Value) -> Exc {

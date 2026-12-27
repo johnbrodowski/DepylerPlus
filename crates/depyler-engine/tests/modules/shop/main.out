@@ -1,0 +1,14 @@
+shop package loads
+stock loads shop.stock
+main apple
+stock Item(name='apple', price=3)
+till apple
+7
+0 100
+2 100 2
+not a class here basic extra
+stock Error empty shelf False
+till Error Error('no change')
+Item ok
+['first'] shop.till __main__
+HI!

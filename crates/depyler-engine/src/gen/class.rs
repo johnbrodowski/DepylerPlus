@@ -90,7 +90,7 @@ impl Gen {
         class
     }
 
-    fn is_data(&self, class: usize) -> bool {
+    pub fn is_data(&self, class: usize) -> bool {
         self.lineage(class).into_iter().any(|c| self.class(c).data.is_some())
     }
 
@@ -550,7 +550,7 @@ impl Gen {
         let name = self.rust(&Ty::Class(root));
         let class_name = by_class(family, |c| format!("{:?}", self.class(c).name));
         let classes = by_class(family, |c| {
-            let mut names: Vec<String> = self.lineage(c).into_iter().map(|b| format!("{:?}", self.class(b).name)).collect();
+            let mut names: Vec<String> = self.lineage(c).into_iter().map(|b| format!("{:?}", crate::link::identity(&self.class(b).name))).collect();
             if let Some(base) = &self.class(c).exc_base {
                 names.push(format!("{base:?}"));
             }
@@ -720,6 +720,7 @@ impl Gen {
     pub fn enum_code(&mut self, class: usize) -> R<String> {
         let name = self.rust(&Ty::Class(class));
         let shown = self.class(class).name.clone();
+        let kind = crate::link::identity(&shown);
         let members = self.enum_values(class)?;
         let variants: Vec<String> = members.iter().map(|(n, _)| ident(n)).collect();
         let value = self.rust(&self.fact(&(Slot::Attr, class, "value".to_string())));
@@ -757,7 +758,7 @@ impl Gen {
             "#[allow(non_camel_case_types)]\n#[derive(Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n{},\n}}\nimpl {name} {{\n{inherent}}}\n\
              impl py::Object for {name} {{\n\
              fn class_name(&self) -> &'static str {{\n{shown:?}\n}}\n\
-             fn classes(&self) -> &'static [&'static str] {{\n&[{shown:?}]\n}}\n\
+             fn classes(&self) -> &'static [&'static str] {{\n&[{kind:?}]\n}}\n\
              fn address(&self) -> usize {{\n*self as usize + 1\n}}\n\
              fn obj_repr(&self) -> String {{\n{repr}\n}}\n\
              fn obj_str(&self) -> String {{\n{text}\n}}\n\

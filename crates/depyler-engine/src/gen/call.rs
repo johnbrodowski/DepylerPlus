@@ -77,6 +77,7 @@ impl Gen {
                     return self.call_user(id, &f.head(), args, offset);
                 }
                 let f = self.read(name, offset)?;
+                self.widen_parameters(name, &f, &args)?;
                 return self.call_value(f, args, offset);
             }
             if let Some(settings) = self.m.server_classes.get(name).copied() {
@@ -112,6 +113,32 @@ impl Gen {
     }
 
     /// Call something held in a variable
+    /// Functions that expect different things can share one name. A value of
+    /// unknown type passed through it means each has to take any value
+    fn widen_parameters(&mut self, name: &str, f: &E, args: &[Arg]) -> R<()> {
+        let Ty::Func(params, ret) = self.t.see(&f.ty) else { return Ok(()) };
+        let Some(func) = self.owner(name) else { return Ok(()) };
+        if params.len() != args.len() || args.iter().any(|a| a.star || a.spread || a.name.is_some()) {
+            return Ok(());
+        }
+        let mut wider = params.clone();
+        for (a, p) in args.iter().zip(wider.iter_mut()) {
+            let holds = matches!(self.t.see(p), Ty::List(_) | Ty::Dict(..) | Ty::Set(_) | Ty::Deque(_));
+            if !holds {
+                continue;
+            }
+            let given = self.arg(a, &Ty::Unknown)?.ty;
+            if self.t.see(&given) == Ty::Any {
+                *p = Ty::Any;
+            }
+        }
+        if wider != params {
+            let key = if func == 0 { Self::global_key(name) } else { local(func, name) };
+            self.feed(&key, &Ty::Func(wider, ret));
+        }
+        Ok(())
+    }
+
     pub fn call_value(&mut self, f: E, args: Vec<Arg>, offset: u32) -> R<E> {
         match self.t.see(&f.ty) {
             Ty::Unknown => Ok(E::unknown()),
@@ -863,17 +890,36 @@ impl Gen {
             Ty::Opt(inner) => self.t.see(&inner),
             other => other,
         };
-        let (params, ret) = match wanted {
+        let (mut params, ret) = match wanted {
             Ty::Func(p, r) => (p, *r),
             _ => self.signature(e)?,
         };
+        // a function whose annotations say something else than the others that
+        // share the place: what is passed there can then be anything
+        let named = name_of(e).filter(|n| !self.is_variable(n)).and_then(|n| self.m.top_funcs.get(n).copied());
+        if let Some(id) = named {
+            let own: Vec<(String, bool)> = self.m.funcs[id].params.iter().map(|p| (p.name.clone(), p.ann.is_some())).collect();
+            for ((name, annotated), wanted) in own.iter().zip(params.iter_mut()) {
+                let has = self.fact(&local(id, name));
+                if *annotated && !matches!(self.t.see(wanted), Ty::Unknown | Ty::Any) && !self.fits(&has, wanted) {
+                    *wanted = Ty::Any;
+                }
+            }
+        }
         let ty = Ty::Func(params.clone(), Box::new(ret.clone()));
         let names = names_in(e);
-        let (made, clones) = self.capture(&names, |g| {
+        let written = self.capture(&names, |g| {
             let (head, body) = g.in_closure(|g| g.closure_body(e, &params, &g.t.see(&ret)))?;
             let body = g.in_closure(|g| g.put_made(body, &ret))?;
             Ok((head, typed(&body)))
-        })?;
+        });
+        let (made, clones) = match written {
+            Ok(written) => written,
+            // while types are still being learned this must not stop what
+            // comes after it, which may be what shows its type
+            Err(_) if !self.strict => return Ok(E::atom("()", ty)),
+            Err(e) => return Err(e),
+        };
         let mut first = clones;
         if let Expr::Lambda(l) = e {
             for p in crate::model::params(&l.args).iter().skip(params.len()) {

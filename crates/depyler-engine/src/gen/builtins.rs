@@ -857,7 +857,8 @@ impl Gen {
             }
             "callable" => {
                 let e = first(self)?;
-                E::atom(matches!(self.t.see(&e.ty), Ty::Func(..) | Ty::Type(_)).to_string(), Ty::Bool)
+                let instance = matches!(self.t.see(&e.ty), Ty::Class(c) if self.method(c, "__call__").is_some());
+                E::atom((instance || matches!(self.t.see(&e.ty), Ty::Func(..) | Ty::Type(_))).to_string(), Ty::Bool)
             }
             "type" => {
                 let e = first(self)?;

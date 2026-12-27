@@ -178,7 +178,7 @@ pub fn is_none(e: &Expr) -> bool {
 }
 
 /// The direct parts of an expression, except those of lambdas and comprehensions
-fn parts(e: X) -> Vec<X> {
+pub fn parts(e: X) -> Vec<X> {
     let some = |o: &'static Option<Box<Expr>>| o.as_deref().into_iter().collect::<Vec<X>>();
     match e {
         Expr::BoolOp(x) => x.values.iter().collect(),
@@ -693,7 +693,10 @@ impl Model {
         self.by_node.insert(def as *const Stmt as usize, id);
         self.classes.push(class);
         for s in &c.body {
-            self.member(id, s)?;
+            match method_alias(s, &c.body) {
+                Some((alias, f)) => self.alias_method(id, alias, f, s.range().start().into())?,
+                None => self.member(id, s)?,
+            }
         }
         self.library_rules(id, c)?;
         if total_order {
@@ -839,24 +842,41 @@ impl Model {
         Ok(DataOpts { frozen: on("frozen", true), order: on("order", true), no_eq: on("eq", false) })
     }
 
+    fn method_def(&mut self, class: usize, name: &str, f: &'static ast::StmtFunctionDef) -> R<()> {
+        let mut kind = FnKind::Method;
+        for d in &f.decorator_list {
+            kind = match dotted(d).unwrap_or_default().rsplit('.').next().unwrap_or("") {
+                "staticmethod" => FnKind::Static,
+                "classmethod" => FnKind::ClassMethod,
+                "property" | "cached_property" => FnKind::Property,
+                "setter" => FnKind::Setter,
+                "abstractmethod" | "override" => kind,
+                _ => kind,
+            };
+        }
+        let start = f.range.start().into();
+        let id = self.func(kind, name, Some(class), None, Some(&f.args), &f.body, f.returns.as_deref(), start)?;
+        let key = if kind == FnKind::Setter { format!("{name}=") } else { name.to_string() };
+        self.classes[class].methods.push((key, id));
+        Ok(())
+    }
+
+    /// `other = method` in a class body. It is written again under its new
+    /// name, so that overriding either name leaves the other as it was
+    fn alias_method(&mut self, class: usize, alias: &str, f: &'static ast::StmtFunctionDef, offset: u32) -> R<()> {
+        let args = params(&f.args);
+        let kept = args.iter().filter_map(|p| p.default).any(|d| !matches!(d, Expr::Constant(_)));
+        let nested = f.body.iter().any(|s| matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)));
+        if kept || nested || f.decorator_list.iter().any(|d| dotted(d).is_none_or(|n| n.ends_with(".setter"))) {
+            return no(offset, format!("another name for the method {}", f.name));
+        }
+        self.method_def(class, alias, f)
+    }
+
     fn member(&mut self, class: usize, s: &'static Stmt) -> R<()> {
         match s {
             Stmt::FunctionDef(f) => {
-                let mut kind = FnKind::Method;
-                for d in &f.decorator_list {
-                    kind = match dotted(d).unwrap_or_default().rsplit('.').next().unwrap_or("") {
-                        "staticmethod" => FnKind::Static,
-                        "classmethod" => FnKind::ClassMethod,
-                        "property" | "cached_property" => FnKind::Property,
-                        "setter" => FnKind::Setter,
-                        "abstractmethod" | "override" => kind,
-                        _ => kind,
-                    };
-                }
-                let start = f.range.start().into();
-                let id = self.func(kind, f.name.as_str(), Some(class), None, Some(&f.args), &f.body, f.returns.as_deref(), start)?;
-                let key = if kind == FnKind::Setter { format!("{}=", f.name) } else { f.name.to_string() };
-                self.classes[class].methods.push((key, id));
+                self.method_def(class, f.name.as_str(), f)?;
             }
             Stmt::AnnAssign(a) => {
                 let Some(name) = name_of(&a.target) else { return no(at(&a.target), "this class-level statement") };
@@ -889,6 +909,19 @@ impl Model {
         }
         Ok(())
     }
+}
+
+/// `alias = name` where `name` is a method the class body defined above
+fn method_alias(s: &'static Stmt, body: Body) -> Option<(&'static str, &'static ast::StmtFunctionDef)> {
+    let Stmt::Assign(a) = s else { return None };
+    let [Expr::Name(alias)] = a.targets.as_slice() else { return None };
+    let name = name_of(&a.value)?;
+    let above = body.iter().take_while(|other| !std::ptr::eq(*other, s));
+    let found = above.filter_map(|other| match other {
+        Stmt::FunctionDef(f) if f.name.as_str() == name => Some(f),
+        _ => None,
+    });
+    found.last().map(|f| (alias.id.as_str(), f))
 }
 
 /// `with suppress(...)` and `with self.assertRaises(...)` carry on after an

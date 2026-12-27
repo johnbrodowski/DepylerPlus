@@ -1,0 +1,21 @@
+{
+  "ticket": "DEPYLER-ENGINE-LIBSHAPE",
+  "title": "General features a library needs: callable instances, del self.attr, bytes %, only the code that is used, per-module names",
+  "requires": [
+    "A program defines __call__ (also as a method alias such as __call__ = connect), uses del self.attr or bytes % values, or imports local modules and packages"
+  ],
+  "ensures": [
+    "Calling an instance runs its __call__; a method alias in a class body behaves as that method",
+    "After del self.attr, reading the attribute raises AttributeError until it is set again",
+    "b'..' % values gives the bytes Python gives",
+    "From an imported module, a def or effect-free statement is converted only when something converted can reach it",
+    "Every statement of an imported module that could have an effect at import time runs, in Python's import order",
+    "Two modules may define the same global name; each use reaches the one Python would reach, and printed names are the written ones",
+    "A value whose type differs between the functions that reach one call keeps its own type"
+  ],
+  "invariants": [
+    "No silent wrong output",
+    "What cannot be kept faithful (module used as a value, setting a module attribute, globals()/eval/exec in an imported module, an effectful module imported inside a function) is refused at conversion time",
+    "A program that is one file converts as before"
+  ]
+}
