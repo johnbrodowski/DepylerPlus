@@ -1,0 +1,27 @@
+Base base 1 Base ['Base']
+False False True
+Base
+Base base 2 Left>Base ['Base', 'Left']
+True False True
+Left
+Right right 1 Right>Base ['Base', 'Right']
+False True True
+Right
+Right right 2 Both>Left>Right>Base ['Base', 'Right', 'Left', 'Both']
+True True True
+Both
+True True False True
+named x 2 Named 0
+count 3 Named
+log>stored stored
+net cannot reach example example retry 3 True True
+lookup 'k' True True
+value BadKey('again') ('again',)
+only args ('only args',)
+q SHOUT
+AB
+A
+B
+A
+B
+first second first first second

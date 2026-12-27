@@ -59,7 +59,16 @@ impl Gen {
         let done = |code: String| Ok(E::atom(code, to.clone()));
         match (&from, &to) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(E { ty: to.clone(), ..e }),
-            (_, Ty::Any) => Ok(self.to_any(e, &from)),
+            // a class kept where its type is not followed: it can be named and
+            // compared, and stops the program if more is asked of it
+            (Ty::Type(c), Ty::Any) => done(self.class_value_code(*c)),
+            (_, Ty::Any) => {
+                if let Ty::Class(c) = self.t.see(&from) {
+                    let family = self.family(c);
+                    self.untyped.extend(family);
+                }
+                Ok(self.to_any(e, &from))
+            }
             (Ty::Any, _) => {
                 let ty = self.rust(&to);
                 done(self.up(&format!("py::cast::<{ty}>({})", e.by_ref())))
@@ -184,6 +193,17 @@ impl Gen {
             Ty::List(t) if **t == Ty::Any => format!("py::Value::List({})", e.own()),
             Ty::VTuple(t) if **t == Ty::Any => format!("py::Value::Tuple({})", e.own()),
             Ty::Dict(k, v) if **k == Ty::Any && **v == Ty::Any => format!("py::Value::Dict({})", e.own()),
+            // the types say which classes they are
+            Ty::Tuple(items) if !items.is_empty() && items.iter().all(|t| matches!(self.t.see(t), Ty::Type(_))) => {
+                let classes: Vec<String> = items
+                    .iter()
+                    .filter_map(|t| match self.t.see(t) {
+                        Ty::Type(c) => Some(self.class_value_code(c)),
+                        _ => None,
+                    })
+                    .collect();
+                format!("{{ let _ = {}; py::Value::Tuple(py::Tup::new(vec![{}])) }}", e.own(), classes.join(", "))
+            }
             // handed over: a container that only this holds can be rebuilt
             _ if holds_mutable(from) => format!("py::give({})", owned(&e)),
             _ => format!("py::value({})", e.by_ref()),

@@ -428,6 +428,7 @@ impl Gen {
         let steps = steps?;
         let (setup, handle, finish) = (&steps[0], &steps[1], &steps[2]);
         let kind = self.rust(&Ty::Class(class));
+        self.constructed.insert(class);
         let reuse = settings.reuse_address.map_or("py::server::reuse_default()".to_string(), |r| r.to_string());
         let code = format!(
             "py::server::Server::open({to}, py::server::Settings {{ threading: {}, daemon_threads: {}, block_on_close: {}, reuse_address: {reuse}, queue_size: {} }}, |request, client, server| -> py::Res<()> {{\n\

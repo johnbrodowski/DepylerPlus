@@ -2275,6 +2275,10 @@ impl<T: Py> Py for Set<T> {
 /// What the converted classes supply; `Py` follows from it
 pub trait Object: Clone + 'static {
     fn class_name(&self) -> &'static str;
+    /// The abstract base classes its class satisfies; None where not known
+    fn kinds(&self) -> Option<&'static [&'static str]> {
+        None
+    }
     fn qualified_name(&self) -> &'static str {
         self.class_name()
     }
@@ -2374,6 +2378,44 @@ pub fn no_attribute(class: &str, name: &str) -> Exc {
     Exc::new("AttributeError", &format!("'{class}' object has no attribute '{name}'"))
 }
 
+/// A class of the program held as a value of unknown type: which one, and its
+/// name
+#[derive(Clone)]
+pub struct ClassValue(pub usize, pub &'static str, pub &'static str);
+
+impl Object for ClassValue {
+    fn class_name(&self) -> &'static str {
+        "type"
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["type"]
+    }
+    fn address(&self) -> usize {
+        self.0 + 1
+    }
+    fn obj_repr(&self) -> String {
+        format!("<class '__main__.{}'>", self.1)
+    }
+    fn kinds(&self) -> Option<&'static [&'static str]> {
+        Some(&["Callable", "Hashable"])
+    }
+    fn obj_eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+    fn obj_hash(&self) -> u64 {
+        self.0 as u64
+    }
+    fn attr(&self, name: &str) -> Res<Value> {
+        match name {
+            "__name__" => Ok(value(&s(self.1))),
+            _ => cannot("this attribute of a class that was kept as a value"),
+        }
+    }
+    fn call(&self, _name: &str, _args: Vec<Value>) -> Res<Value> {
+        cannot("a method of a class that was kept as a value")
+    }
+}
+
 impl<T: Object> Py for T {
     fn repr(&self) -> String {
         self.obj_repr()
@@ -2426,6 +2468,7 @@ struct Boxed<T>(T);
 /// An object whose class is only known while the program runs
 pub trait AnyObject {
     fn any(&self) -> &dyn std::any::Any;
+    fn kinds(&self) -> Option<&'static [&'static str]>;
     fn class_name(&self) -> &'static str;
     fn qualified_name(&self) -> &'static str;
     fn classes(&self) -> &'static [&'static str];
@@ -2443,6 +2486,9 @@ pub trait AnyObject {
 }
 
 impl<T: Object> AnyObject for Boxed<T> {
+    fn kinds(&self) -> Option<&'static [&'static str]> {
+        self.0.kinds()
+    }
     fn any(&self) -> &dyn std::any::Any {
         &self.0
     }
@@ -2587,6 +2633,10 @@ impl<T: 'static> Place<T> for std::thread::LocalKey<Global<T>> {
 pub fn global<T: Clone>(slot: &'static impl Place<T>, name: &str) -> Res<T> {
     let value = slot.with_global(|g| g.0.borrow().clone());
     value.ok_or_else(|| Exc::new("NameError", &format!("name '{name}' is not defined")))
+}
+/// The variable's value, if it has been given one
+pub fn peek_global<T: Clone>(slot: &'static impl Place<T>) -> Option<T> {
+    slot.with_global(|g| g.0.borrow().clone())
 }
 pub fn set_global<T: Clone>(slot: &'static impl Place<T>, value: T) {
     slot.keep();
@@ -2810,6 +2860,9 @@ fn os_error_text(args: &[Value]) -> Option<String> {
 }
 
 impl Object for Exc {
+    fn kinds(&self) -> Option<&'static [&'static str]> {
+        Some(&["Hashable"])
+    }
     fn class_name(&self) -> &'static str {
         // `struct.error` is called `error` everywhere but in a traceback
         self.0.class.rsplit('.').next().unwrap_or(self.0.class)
@@ -2931,6 +2984,24 @@ fn check_build() {
     }
 }
 
+thread_local! {
+    /// What `atexit.register` was given
+    static AT_EXIT: RefCell<Vec<Box<dyn Fn() -> Res<()>>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn at_exit(call: Box<dyn Fn() -> Res<()>>) {
+    AT_EXIT.with(|list| list.borrow_mut().push(call));
+}
+
+/// The newest first, also those registered while they run
+fn run_at_exit() {
+    while let Some(call) = AT_EXIT.with(|list| list.borrow_mut().pop()) {
+        if let Err(exc) = call() {
+            eprintln!("Exception ignored in atexit callback: {}: {}", exc.class(), exc.py_str());
+        }
+    }
+}
+
 /// Run the program and end the process the way Python would
 pub fn run(program: fn() -> Res<()>) {
     check_build();
@@ -2952,11 +3023,34 @@ pub fn run(program: fn() -> Res<()>) {
             }
         };
         thread::finish();
+        run_at_exit();
         flush();
         code
     });
     let code = thread.expect("could not start the program").join().unwrap_or(101);
     std::process::exit(code);
+}
+
+/// The abstract base classes a built-in type satisfies
+pub fn data_kinds(name: &str) -> &'static [&'static str] {
+    match name {
+        "list" | "deque" => &["Iterable", "Sequence", "MutableSequence", "Sized", "Container", "Reversible", "Collection"],
+        "tuple" | "str" => &["Iterable", "Sequence", "Sized", "Container", "Reversible", "Collection", "Hashable"],
+        "dict" => &["Iterable", "Mapping", "MutableMapping", "Sized", "Container", "Reversible", "Collection"],
+        "set" => &["Iterable", "Set", "MutableSet", "Sized", "Container", "Collection"],
+        "int" => &["Number", "Integral", "Real", "Complex", "Rational", "Hashable"],
+        "float" => &["Number", "Real", "Complex", "Hashable"],
+        "None" => &["Hashable"],
+        "function" => &["Callable", "Hashable"],
+        _ => &[],
+    }
+}
+
+/// Stop where going on would differ from Python. No `except` can catch this.
+pub fn unsupported(what: &str) -> ! {
+    flush();
+    eprintln!("not supported: {what}");
+    std::process::exit(1)
 }
 
 // ----------------------------------------------------- any-type values ----
@@ -2991,6 +3085,41 @@ impl Value {
             (Value::Bool(_), "bool" | "int") => true,
             (Value::Obj(obj), _) => obj.classes().contains(&class),
             _ => self.type_name() == class,
+        }
+    }
+    /// `isinstance(self, <abstract base class>)`
+    pub fn is_kind(&self, kind: &str) -> bool {
+        let of = |name: &str| data_kinds(name).contains(&kind);
+        let unsure = || unsupported(&format!("isinstance of a {} with {kind}", self.type_name()));
+        match self {
+            Value::None => kind == "NoneType" || of("None"),
+            Value::Bool(_) | Value::Int(_) => of("int"),
+            Value::Float(_) => of("float"),
+            Value::Str(_) | Value::Bytes(_) => of("str"),
+            Value::List(_) => of("list"),
+            Value::Tuple(_) => of("tuple"),
+            Value::Dict(_) => of("dict"),
+            Value::Set(_) => of("set"),
+            Value::Deque(_) => of("deque"),
+            Value::Func(_) if matches!(kind, "FunctionType" | "MethodType") => unsure(),
+            Value::Func(_) => of("function"),
+            Value::Iter(_) if matches!(kind, "Iterable") => true,
+            Value::Iter(_) => unsure(),
+            Value::Obj(o) => match o.kinds() {
+                Some(kinds) => kinds.contains(&kind),
+                None => unsure(),
+            },
+        }
+    }
+    /// `isinstance(self, kind)` with a class, or classes, held as a value
+    pub fn is_instance(&self, kind: &Value) -> bool {
+        match kind {
+            Value::Tuple(items) => items.iter().any(|k| self.is_instance(&k)),
+            Value::Obj(o) => match o.any().downcast_ref::<ClassValue>() {
+                Some(class) => self.is_a(class.2),
+                None => unsupported("isinstance with a class that is only known while running"),
+            },
+            _ => unsupported("isinstance with a class that is only known while running"),
         }
     }
     fn number(&self) -> Option<f64> {

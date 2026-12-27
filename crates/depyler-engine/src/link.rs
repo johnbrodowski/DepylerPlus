@@ -349,8 +349,9 @@ impl Linker {
             let part = &name[..end];
             let id = match self.ids.get(part) {
                 Some(id) => *id,
-                None => match self.file_of(part) {
-                    Some((file, package)) => self.load(part, file.as_deref(), package)?,
+                None => match self.standin(part).map(Ok).or_else(|| self.file_of(part).map(Err)) {
+                    Some(Ok((source, package))) => self.load_text(part, format!("the stand-in for {part}"), source, package)?,
+                    Some(Err((file, package))) => self.load(part, file.as_deref(), package)?,
                     None if out.is_empty() => return Ok(None),
                     None => return Err(at_file("", 1, format!("the module {part} is not among the program's files"))),
                 },
@@ -369,6 +370,28 @@ impl Linker {
             Some(f) => std::fs::read_to_string(f).map_err(|e| at_file(&label, 0, format!("{}: {e}", f.display())))?,
             None => String::new(),
         };
+        self.load_text(name, label, &source, package)
+    }
+
+    /// The built-in module to use for `name`: for a library the engine stands
+    /// in for, unless the program has a module of its own by that name
+    fn standin(&self, name: &str) -> Option<(&'static str, bool)> {
+        let (top, source, package) = match name {
+            "typing_extensions" => ("typing_extensions", include_str!("standins/typing_extensions.py"), false),
+            "dateutil" => ("dateutil", include_str!("standins/dateutil.py"), true),
+            "dateutil.tz" => ("dateutil", include_str!("standins/dateutil_tz.py"), true),
+            "dateutil.parser" => ("dateutil", include_str!("standins/dateutil_parser.py"), true),
+            _ => return None,
+        };
+        let real = match self.file_of(top) {
+            None => true,
+            Some(_) if top == "dateutil" => ["tz/tz.py", "parser/_parser.py", "relativedelta.py", "rrule.py"].iter().all(|f| self.root.join(top).join(f).is_file()),
+            Some((file, _)) => file.and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|t| t.contains("Super-special typing primitives")),
+        };
+        real.then_some((source, package))
+    }
+
+    fn load_text(&mut self, name: &str, label: String, source: &str, package: bool) -> Result<usize, Problem> {
         let source: &'static str = Box::leak(source.trim_start_matches('\u{feff}').to_string().into_boxed_str());
         let tree = ast::Suite::parse(source, "<module>").map_err(|e| at_file(&label, line_of(source, e.offset.into()), e.error.to_string()))?;
         let body: Body = Box::leak(tree.into_boxed_slice());
@@ -611,8 +634,8 @@ impl Linker {
                     let mut loads = loads.clone();
                     let sub = if full.is_empty() { name.clone() } else { format!("{full}.{name}") };
                     let has = source.is_some_and(|s| self.modules[s].names.contains_key(&name));
-                    let target = match (has, self.file_of(&sub)) {
-                        (false, Some(_)) => {
+                    let target = match (has, self.standin(&sub).map(|_| ()).or_else(|| self.file_of(&sub).map(|_| ()))) {
+                        (false, Some(())) => {
                             let chain = self.chain(&sub)?.unwrap_or_default();
                             let id = *chain.last().unwrap_or(&0);
                             loads = chain;
@@ -726,6 +749,11 @@ impl Linker {
             }
             Expr::Call(c) => {
                 let called = self.full_name(m, &c.func).unwrap_or_default();
+                // of values written out, these run none of the program's code
+                if matches!(called.as_str(), "range" | "hash" | "re.compile") {
+                    let written = |a: X| matches!(a, Expr::Constant(_)) || matches!(a, Expr::Attribute(x) if self.full_name(m, &x.value).as_deref() == Some("re")) || matches!(a, Expr::Call(c) if self.full_name(m, &c.func).as_deref() == Some("range")) && self.pure(m, a);
+                    return c.keywords.is_empty() && c.args.iter().all(written);
+                }
                 let harmless = matches!(
                     called.as_str(),
                     "typing.TypeVar" | "typing.NewType" | "logging.getLogger" | "collections.namedtuple" | "object" | "set" | "dict" | "list" | "tuple" | "frozenset" | "property" | "staticmethod" | "classmethod"

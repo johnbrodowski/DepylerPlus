@@ -1,4 +1,5 @@
 //! What a test tells about the types of the names in it
+use crate::mro::Entry;
 use super::*;
 use rustpython_parser::ast::{self, BoolOp, CmpOp, Constant, UnaryOp};
 
@@ -116,7 +117,7 @@ impl Gen {
     fn path_type(&mut self, e: X) -> R<Option<(String, Ty)>> {
         let Some(path) = self.narrow_path(e) else { return Ok(None) };
         let e = if let Expr::NamedExpr(n) = e { &*n.target } else { e };
-        if self.path(e).is_some() {
+        if self.path(e).is_some() || name_of(e).is_some_and(|n| self.only_tested(n)) {
             return Ok(None);
         }
         let made = self.value(e)?;
@@ -172,9 +173,59 @@ impl Gen {
 
     fn instance_of(&mut self, e: &E, class: X) -> R<String> {
         let name = dotted(class).unwrap_or_default();
-        let id = self.m.class_ids.get(&name).copied();
+        if self.m.protocols.contains(&name) {
+            return self.no(at(class), format!("isinstance with the protocol {name}"));
+        }
+        // the abstract classes are not names of types, so comparing names would
+        // answer `False` for what Python says is one
+        let mut alias = None;
+        if let Some(path) = self.path(class) {
+            if let Some((module, kind)) = path.rsplit_once('.') {
+                if matches!(module, "collections.abc" | "typing" | "numbers" | "types") {
+                    alias = match (module, kind) {
+                        ("typing", "List") => Some("list"),
+                        ("typing", "Dict") => Some("dict"),
+                        ("typing", "Set") => Some("set"),
+                        ("typing", "Tuple") => Some("tuple"),
+                        ("typing", "Deque") => Some("collections.deque"),
+                        _ => None,
+                    };
+                    if alias.is_none() {
+                        return match self.abstract_test(e, kind) {
+                            Some(test) => Ok(test),
+                            None => self.no(at(class), format!("isinstance of this value with {path}")),
+                        };
+                    }
+                }
+            }
+        }
+        let mut id = self.m.class_ids.get(&name).copied();
+        // a class, or several, held in a variable
+        if name.split('.').next().is_some_and(|first| !first.is_empty() && self.is_variable(first)) {
+            let held = self.value(class)?;
+            match self.t.see(&held.ty) {
+                Ty::Unknown => return Ok("true && true".to_string()),
+                Ty::Type(c) => id = Some(c),
+                _ => {
+                    let held = self.coerce(held, &Ty::Any)?;
+                    let object = self.coerce(e.clone(), &Ty::Any)?;
+                    return Ok(format!("{}.is_instance({})", object.head(), held.by_ref()));
+                }
+            }
+        }
+        if id.is_some_and(|c| self.class(c).local) {
+            return self.no(at(class), format!("isinstance with {name}, a class that each call of its function makes anew"));
+        }
+        if let Some(want) = id.filter(|c| self.class(*c).hooked) {
+            // the hook only adds to what is based on the class
+            let based = matches!(self.t.see(&e.ty), Ty::Class(have) if self.t.is_sub(have, want));
+            return match based && self.class(want).hook_only_adds {
+                true => Ok("true".to_string()),
+                false => self.no(at(class), format!("isinstance with {name}, which decides by its own __subclasshook__")),
+            };
+        }
         let second = self.path(class).and_then(|p| super::net::exception_name(&p));
-        let short = second.unwrap_or_else(|| name.rsplit('.').next().unwrap_or("")).to_string();
+        let short = second.unwrap_or_else(|| alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(""))).to_string();
         let short = if short == "deque" { "collections.deque".to_string() } else { short };
         let short = if id.is_some() { crate::link::identity(&short) } else { short };
         let seen = self.t.see(&e.ty);
@@ -192,15 +243,24 @@ impl Gen {
             }
             (Ty::Any, _) => format!("{}.is_a({short:?})", e.head()),
             (Ty::Exc, _) => format!("{}.is({short:?})", e.head()),
+            // the object may be of a subclass, which can have more parents
+            (Ty::Class(have), _) => {
+                let family = self.family(*have);
+                let based: Vec<usize> = family.iter().copied().filter(|c| self.has_builtin(*c, &short)).collect();
+                if based.len() == family.len() {
+                    "true".to_string()
+                } else if based.is_empty() {
+                    "false".to_string()
+                } else {
+                    let ids: Vec<String> = based.iter().map(usize::to_string).collect();
+                    format!("matches!({}.class_id(), {})", e.head(), ids.join(" | "))
+                }
+            }
             (known, _) => {
                 let same = match (known, short.as_str()) {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,
                     (Ty::List(_), "list") | (Ty::Dict(..), "dict") | (Ty::Set(_), "set") => true,
                     (Ty::Tuple(_) | Ty::VTuple(_), "tuple") | (Ty::Deque(_), "collections.deque") => true,
-                    (Ty::Class(c), _) => {
-                        (self.class(*c).exc_base.is_some() && self.based_on(*c, &short))
-                            || self.class(*c).builtin_base.as_deref() == Some(short.as_str())
-                    }
                     (Ty::Native(n), _) => *n == short.to_lowercase(),
                     _ => false,
                 };
@@ -208,18 +268,156 @@ impl Gen {
             }
         })
     }
-    pub fn based_on(&self, class: usize, exc: &str) -> bool {
-        self.class(class).exc_base.as_deref().is_some_and(|b| crate::runtime::exception_is(b, exc))
+    /// `isinstance` with an abstract base class; `None` where the type does
+    /// not tell
+    fn abstract_test(&mut self, e: &E, kind: &str) -> Option<String> {
+        let data = |name: &str| crate::runtime::data_kinds(name).contains(&kind);
+        let unsure = matches!(kind, "FunctionType" | "MethodType");
+        let yes = match self.t.see(&e.ty) {
+            Ty::Unknown => return Some("true && true".to_string()),
+            Ty::Any => return Some(format!("{}.is_kind({kind:?})", e.head())),
+            Ty::Opt(inner) => {
+                let v = self.temp("v");
+                let test = self.abstract_test(&E::new(v.clone(), (*inner).clone(), Kind::Ref), kind)?;
+                let none = kind == "NoneType" || kind == "Hashable";
+                return Some(match (test.as_str(), none) {
+                    ("false", false) => test,
+                    ("false", true) => format!("{}.is_none()", e.head()),
+                    ("true", false) => format!("{}.is_some()", e.head()),
+                    ("true", true) => test,
+                    (_, false) => format!("{}.as_ref().is_some_and(|{v}| {test})", e.head()),
+                    (_, true) => format!("{}.as_ref().is_none_or(|{v}| {test})", e.head()),
+                });
+            }
+            Ty::List(_) => data("list"),
+            Ty::Tuple(_) | Ty::VTuple(_) => data("tuple"),
+            Ty::Str | Ty::Bytes => data("str"),
+            Ty::Deque(_) => data("deque"),
+            Ty::Dict(..) => data("dict"),
+            Ty::Set(_) => data("set"),
+            Ty::Int | Ty::Bool => data("int"),
+            Ty::Float => data("float"),
+            Ty::None => kind == "NoneType" || data("None"),
+            Ty::Func(..) if !unsure => data("function"),
+            Ty::Type(_) => matches!(kind, "Callable" | "Hashable"),
+            Ty::Class(have) => {
+                let family = self.family(have);
+                let is: Vec<usize> = family.iter().copied().filter(|c| self.kinds_of(*c).contains(&kind)).collect();
+                if !is.is_empty() && is.len() < family.len() {
+                    let ids: Vec<String> = is.iter().map(usize::to_string).collect();
+                    return Some(format!("matches!({}.class_id(), {})", e.head(), ids.join(" | ")));
+                }
+                !is.is_empty()
+            }
+            _ => return None,
+        };
+        Some(yes.to_string())
+    }
+
+    /// The abstract base classes objects of a class of the program satisfy
+    pub fn kinds_of(&self, class: usize) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for entry in &self.class(class).order {
+            if let Entry::Builtin(b) = entry {
+                out.extend(crate::runtime::data_kinds(b).iter().filter(|k| **k != "Hashable"));
+            }
+        }
+        let has = |name: &str| self.method(class, name).is_some();
+        if has("__iter__") {
+            out.push("Iterable");
+            if has("__next__") {
+                out.push("Iterator");
+            }
+        }
+        if has("__len__") {
+            out.push("Sized");
+        }
+        if has("__contains__") {
+            out.push("Container");
+        }
+        if has("__call__") {
+            out.push("Callable");
+        }
+        if has("__reversed__") && has("__iter__") {
+            out.push("Reversible");
+        }
+        if has("__len__") && has("__iter__") && has("__contains__") {
+            out.push("Collection");
+        }
+        if !self.unhashable(class) {
+            out.push("Hashable");
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether a built-in class is among those `class` is based on
+    fn has_builtin(&self, class: usize, name: &str) -> bool {
+        name == "object" || self.class(class).order.iter().any(|e| matches!(e, Entry::Builtin(b) if b == name))
+    }
+
+    /// `issubclass` of classes that are written by name
+    pub fn subclass_test(&mut self, c: &'static ast::ExprCall) -> R<String> {
+        let [first, second] = c.args.as_slice() else { return self.no(c.range.start().into(), "issubclass with these arguments") };
+        let wanted: Vec<X> = match second {
+            Expr::Tuple(t) => t.elts.iter().collect(),
+            Expr::BinOp(b) => vec![&b.left, &b.right],
+            one => vec![one],
+        };
+        if let Some(name) = name_of(first).filter(|n| self.only_tested(n)) {
+            let held = self.read(name, at(first))?;
+            let exc = self.temp("exc");
+            let mut tests = Vec::new();
+            for class in wanted {
+                tests.push(self.handler_test(Some(class), &exc, at(class))?.0);
+            }
+            let test = tests.join(" || ");
+            let error = self.throw("py::Exc::new(\"TypeError\", \"issubclass() arg 1 must be a class\")");
+            return Ok(match self.t.see(&held.ty) {
+                Ty::Opt(_) => format!("match &{} {{ Some({exc}) => {test}, None => {error} }}", held.head()),
+                _ => format!("{{ let {exc} = &{}; {test} }}", held.head()),
+            });
+        }
+        let (from, order) = match name_of(first).and_then(|n| self.m.class_ids.get(n).copied()) {
+            Some(id) => (Some(id), self.class(id).order.clone()),
+            None => match name_of(first).filter(|n| crate::runtime::is_exception(n)) {
+                Some(n) => (None, crate::mro::builtin(n)),
+                None => return self.no(at(first), "issubclass of a class that is not written by name"),
+            },
+        };
+        let mut found = false;
+        for class in wanted {
+            let name = dotted(class).unwrap_or_default();
+            if self.m.class_ids.get(&name).is_some_and(|c| self.class(*c).local) {
+                return self.no(at(class), format!("issubclass with {name}, a class that each call of its function makes anew"));
+            }
+            if self.m.class_ids.get(&name).is_some_and(|c| self.class(*c).hooked && !(self.class(*c).hook_only_adds && order.contains(&Entry::User(*c)))) {
+                return self.no(at(class), format!("issubclass with {name}, which decides by its own __subclasshook__"));
+            }
+            let want = match self.m.class_ids.get(&name) {
+                Some(id) => Entry::User(*id),
+                None if name == "object" => return Ok("true".to_string()),
+                None if crate::runtime::is_exception(&name) || matches!(name.as_str(), "str" | "int" | "dict" | "list" | "tuple") => {
+                    Entry::Builtin(name)
+                }
+                None => return self.no(at(class), format!("issubclass with {name}")),
+            };
+            found |= order.contains(&want) || from.is_some_and(|id| want == Entry::User(id));
+        }
+        Ok(found.to_string())
     }
 
     fn class_test(&mut self, e: &E, have: usize, want: usize) -> String {
         if self.t.is_sub(have, want) {
             return "true".to_string();
         }
-        if !self.t.is_sub(want, have) {
+        // a class with both among its parents is an instance of both
+        let both: Vec<String> = self.family(want).into_iter().filter(|c| self.t.is_sub(*c, have)).map(|c| c.to_string()).collect();
+        if both.is_empty() {
             return "false".to_string();
         }
-        let ids: Vec<String> = self.family(want).iter().map(|c| c.to_string()).collect();
+        let ids = both;
         format!("matches!({}.class_id(), {})", e.head(), ids.join(" | "))
     }
 }

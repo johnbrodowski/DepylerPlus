@@ -1,0 +1,23 @@
+{
+  "ticket": "DEPYLER-ENGINE-CLASSES",
+  "crate": "crates/depyler-engine",
+  "goal": "Classes work in general: several parents, more class forms, the standard library's own Python",
+  "preconditions": [
+    "working tree holds the tested, uncommitted DEPYLER-ENGINE-CHAT work; it is kept"
+  ],
+  "postconditions": [
+    "method resolution is Python's C3 order over user and built-in bases; super() continues from the writing class in the order of the object's class",
+    "a hierarchy Python rejects (inconsistent order, duplicate base, instance layout conflict) is refused",
+    "isinstance, issubclass and except answer as Python does for classes with several parents",
+    "single-inheritance programs that converted before behave as before, except where they differed from Python",
+    "anything that cannot be kept as Python does it is refused with a message naming it"
+  ],
+  "invariants": [
+    "no rule names a particular program or third-party library",
+    "types stay static where they are known"
+  ],
+  "verification": {
+    "level": "L3",
+    "tests": "tests/programs/p41.. with output from CPython 3.12, refusals in tests/programs.rs, the engine test suite once"
+  }
+}

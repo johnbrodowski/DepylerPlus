@@ -1,5 +1,6 @@
 //! Statements and function bodies
 use super::call::Arg;
+use crate::model::never_true;
 use super::expr::{op_text, too_big, typed};
 use super::names::ident;
 use super::*;
@@ -376,6 +377,9 @@ impl Gen {
                 self.assign_attr(E::atom(some, *inner), name, value, offset)
             }
             Ty::Class(c) => {
+                if let Some(code) = self.assign_by_class(&obj, c, name, &value, offset)? {
+                    return Ok(code);
+                }
                 if let Some(id) = self.method(c, &format!("{name}=")) {
                     let made = self.call_method(obj, c, name, id, vec![Arg::done(value)], offset)?;
                     return Ok(format!("{};", made.code));
@@ -400,14 +404,59 @@ impl Gen {
             }
             Ty::Type(c) => {
                 let Some(owner) = self.attr_owner(c, name) else { return self.no(offset, format!("a new class attribute {name}")) };
+                // Python gives the subclass an attribute of its own, and the
+                // other class keeps its value
+                if owner != c && self.shadows.insert((c, name.to_string())) {
+                    self.t.changed = true;
+                }
                 let key = (Slot::Attr, owner, name.to_string());
                 let made = self.store(&key, value)?;
-                Ok(format!("py::set_global(&{}, {});", self.attr_static(owner, name), made.own()))
+                Ok(format!("py::set_global(&{}, {});", self.attr_static(c, name), made.own()))
             }
             Ty::Ext(path) => self.layer_set(obj, &path, name, value, offset),
             Ty::Native(kind @ ("thread" | "server")) => self.set_threading(&obj.head(), kind, name, value, offset),
             other => self.no(offset, format!("setting an attribute on {}", self.show(&other))),
         }
+    }
+
+    /// Setting a name that is a property on some of the classes the object
+    /// may be of and a plain attribute on others
+    fn assign_by_class(&mut self, obj: &E, c: usize, name: &str, value: &E, offset: u32) -> R<Option<String>> {
+        let setter = format!("{name}=");
+        let how = |g: &Gen, d: usize| match g.method(d, &setter) {
+            Some(id) => (Some(g.canon(id)), false),
+            None => (None, matches!(g.member_shape(d, name), Shape::Property(_))),
+        };
+        let mut groups: Vec<((Option<usize>, bool), Vec<usize>)> = Vec::new();
+        for d in self.family(c) {
+            let way = how(self, d);
+            match groups.iter_mut().find(|(w, _)| *w == way) {
+                Some((_, classes)) => classes.push(d),
+                None => groups.push((way, vec![d])),
+            }
+        }
+        if groups.len() < 2 || groups.iter().all(|((s, _), _)| s.is_some()) {
+            return Ok(None);
+        }
+        let held = self.temp("v");
+        let first = format!("let {held} = {};\n", value.own());
+        let value = E::place(held, value.ty.clone());
+        let groups = groups.into_iter().map(|(_, classes)| classes).collect();
+        let made = self.by_class_of(obj.clone(), groups, |gen, one, d| {
+            let code = if let Some(id) = gen.method(d, &setter) {
+                format!("{{ {}; }}", gen.call_method(one, d, name, id, vec![Arg::done(value.clone())], offset)?.code)
+            } else if matches!(gen.member_shape(d, name), Shape::Property(_)) {
+                let message = format!("property '{name}' of '{}' object has no setter", gen.class(d).name);
+                let throw = gen.throw(&format!("py::Exc::new(\"AttributeError\", {message:?})"));
+                format!("{{ {throw}; }}")
+            } else {
+                let owner = gen.declare_field(d, name);
+                let made = gen.store(&(Slot::Field, owner, name.to_string()), value.clone())?;
+                format!("{{ {}.set({}); }}", gen.field_cell(&one, owner, name), made.own())
+            };
+            Ok(E::atom(code, Ty::None))
+        })?;
+        Ok(Some(format!("{first}{}", made.code)))
     }
 
     pub fn assign_item(&mut self, obj: E, slice: X, value: E) -> R<String> {
@@ -652,6 +701,23 @@ impl Gen {
     /// value of unknown type may turn out to be a list or a set, which Python
     /// changes where it is rather than making another
     fn augmented(&mut self, op: &str, cur: E, other: E, offset: u32) -> R<E> {
+        let target = match self.t.see(&cur.ty) {
+            Ty::Opt(inner) => self.t.see(&inner),
+            ty => ty,
+        };
+        if let (Ty::Class(c), Some(own)) = (target, super::class::in_place_name(op)) {
+            if self.method(c, own).is_some() {
+                let cur = self.unopt(cur);
+                let whole = vec![Arg::done(other)];
+                return match self.method(c, own) {
+                    Some(id) => self.call_method(cur, c, own, id, whole, offset),
+                    None => self.no(offset, format!("`{op}=` on {}", self.class(c).name)),
+                };
+            }
+        }
+        if self.t.see(&cur.ty) == Ty::Any {
+            self.dynamic_in_place.insert(op.to_string());
+        }
         if self.t.see(&cur.ty) != Ty::Any {
             return self.binop(op, cur, other, offset);
         }
@@ -1048,7 +1114,7 @@ impl Gen {
     }
 
     /// The test and the variable's type for one `except` clause
-    fn handler_test(&mut self, kind: Option<X>, exc: &str, offset: u32) -> R<(String, Ty)> {
+    pub fn handler_test(&mut self, kind: Option<X>, exc: &str, offset: u32) -> R<(String, Ty)> {
         let Some(kind) = kind else { return Ok(("true".to_string(), Ty::Exc)) };
         let list: Vec<X> = match kind {
             Expr::Tuple(t) => t.elts.iter().collect(),
@@ -1059,8 +1125,17 @@ impl Gen {
         for e in &list {
             let name = dotted(e).unwrap_or_default();
             if let Some(id) = self.m.class_ids.get(&name).copied() {
+                if self.class(id).local {
+                    return self.no(offset, format!("catching {name}, a class that each call of its function makes anew"));
+                }
+                if self.class(id).exc_base.is_none() {
+                    let message = "catching classes that do not inherit from BaseException is not allowed";
+                    let throw = self.throw(&format!("py::Exc::new(\"TypeError\", {message:?})"));
+                    tests.push(format!("{{ if true {{ {throw}; }} false }}"));
+                    continue;
+                }
                 class = Some(id);
-                tests.push(format!("{exc}.is({:?})", crate::link::identity(&name)));
+                tests.push(format!("{exc}.is({:?})", crate::link::identity(&self.class(id).name)));
                 continue;
             }
             let full = self.path(e).unwrap_or_default();
@@ -1240,8 +1315,24 @@ impl Gen {
             return Ok(made);
         }
         let mut out = String::new();
-        for item in &x.items {
+        let mut first = None;
+        if let [item] = x.items.as_slice() {
             let made = self.value(&item.context_expr)?;
+            if let Ty::Class(c) = self.t.see(&made.ty) {
+                // a class meant to be mixed in may leave both to its subclasses
+                let enter = self.method(c, "__enter__").or_else(|| self.stub_method(c, "__enter__"));
+                let exit = self.method(c, "__exit__").or_else(|| self.stub_method(c, "__exit__"));
+                if let (Some(enter), Some(exit)) = (enter, exit) {
+                    return self.with_object(x, made, c, enter, exit);
+                }
+            }
+            first = Some(made);
+        }
+        for item in &x.items {
+            let made = match first.take() {
+                Some(made) => made,
+                None => self.value(&item.context_expr)?,
+            };
             match self.t.see(&made.ty) {
                 Ty::Native(kind @ ("file" | "binary file")) => {
                     let (file, closer) = (self.temp("file"), self.temp("_closer"));
@@ -1285,6 +1376,88 @@ impl Gen {
             }
         }
         Ok(out + &self.block(&x.body)?)
+    }
+
+    /// `with` on an object with `__enter__` and `__exit__`: the second runs
+    /// however the block is left, and may stop an exception
+    fn with_object(&mut self, x: &'static ast::StmtWith, made: E, class: usize, enter: usize, exit: usize) -> R<String> {
+        let item = &x.items[0];
+        let offset = at(&item.context_expr);
+        for f in self.overrides(exit) {
+            if self.managed.insert(f) {
+                self.t.changed = true;
+            }
+        }
+        let swallows = self.overrides(exit).into_iter().any(|f| !never_true(self.m.funcs[f].body));
+        if swallows && diverges(&x.body) {
+            return self.no(offset, "a block that always leaves, under an __exit__ that may stop its exception");
+        }
+        let params = &self.m.funcs[exit].params;
+        let takes = params.iter().filter(|p| p.kind == ParamKind::Normal).count();
+        let rest = params.iter().any(|p| p.kind == ParamKind::Rest);
+        if takes < 3 && !rest {
+            return self.no(offset, "an __exit__ that does not take three arguments");
+        }
+        let (held, exc, flow, handling) = (self.temp("manager"), self.temp("exc"), self.temp("flow"), self.temp("handling"));
+        let manager = E::place(held.clone(), made.ty.clone());
+        let mut out = format!("let {held} = {};\n", made.own());
+        let entered = self.call_method(manager.clone(), class, "__enter__", enter, Vec::new(), offset)?;
+        match &item.optional_vars {
+            Some(var) => out.push_str(&self.assign_to(var, entered)?),
+            None => out.push_str(&format!("let _ = {};", entered.code)),
+        }
+        out.push('\n');
+        let label = self.push(FrameKind::Finally, "leaving");
+        let mut names = Vec::new();
+        changed_names(&x.body, &mut names);
+        let before = self.cx.assigned.clone();
+        let body = self.block(&x.body);
+        let used = self.cx.frames.pop().map_or([false; 3], |f| f.used);
+        let body = body?;
+        let after = self.cx.assigned.clone();
+        if swallows {
+            self.forget(&names);
+            self.cx.assigned = before.clone();
+        }
+        let given = |code: String| Arg::done(E::atom(code, Ty::Opt(Box::new(Ty::Exc))));
+        let with = |args: Vec<Arg>| args.into_iter().take(takes.min(3)).collect::<Vec<_>>();
+        let failed = with((0..3).map(|_| given(format!("Some({exc}.clone())"))).collect());
+        let passed = with((0..3).map(|_| Arg::done(E::atom("()", Ty::None))).collect());
+        let failed = self.call_method(manager.clone(), class, "__exit__", exit, failed, offset)?;
+        let passed = self.call_method(manager, class, "__exit__", exit, passed, offset)?;
+        let stops = match self.full(&failed.ty) {
+            Ty::None => format!("{{ {}; false }}", failed.code),
+            _ => self.truth(&failed),
+        };
+        let mut arms = String::new();
+        if used[0] {
+            let v = self.temp("v");
+            arms.push_str(&format!("Ok(py::Flow::Return({v})) => {{ {} }}\n", self.leave_return(&v)));
+        }
+        for (i, leave) in [(1, true), (2, false)] {
+            if used[i] {
+                let how = if leave { "Break" } else { "Continue" };
+                let code = self.jump(leave, offset)?;
+                arms.push_str(&format!("Ok(py::Flow::{how}) => {{ {code} }}\n"));
+            }
+        }
+        let throw = self.throw(&exc);
+        let ret = self.fact(&self.return_key());
+        let ret = if self.cx.yields.is_none() && self.cx.func == 0 { "()".to_string() } else { self.rust(&ret) };
+        out.push_str(&format!(
+            "let {flow}: py::Res<py::Flow<{ret}>> = '{label}: {{\n{body}Ok(py::Flow::Next)\n}};\n\
+             let {flow} = match {flow} {{\n\
+             Err({exc}) => {{ let {handling} = py::Handling::new(&{exc}); let stopped = {stops}; drop({handling}); if stopped {{ Ok(py::Flow::Next) }} else {{ Err({exc}) }} }}\n\
+             Ok(left) => {{ let _ = {}; Ok(left) }}\n}};\n\
+             match {flow} {{\n{arms}Ok(_) => {{}}\nErr({exc}) => {{ {throw}; }}\n}}\n",
+            passed.code
+        ));
+        self.cx.assigned = if swallows { before } else { after };
+        if !swallows && diverges(&x.body) {
+            out.push_str("unreachable!();\n");
+            self.cx.assigned = None;
+        }
+        Ok(out)
     }
 
     /// `with contextlib.suppress(...):` is `try` with handlers that do nothing
@@ -1333,6 +1506,7 @@ impl Gen {
 
     /// `del obj.name`: the object's own value goes; a class's value still shows
     fn delete_attribute(&mut self, a: &'static ast::ExprAttribute, offset: u32) -> R<String> {
+        self.deletes_attributes = true;
         let obj = self.value(&a.value)?;
         let obj = self.unopt(obj);
         let name = a.attr.as_str();
@@ -1411,15 +1585,23 @@ impl Gen {
     fn class_stmt(&mut self, s: &'static Stmt) -> R<String> {
         let Some(class) = self.m.by_node.get(&(s as *const Stmt as usize)).copied() else { return Ok(String::new()) };
         let mut out = String::new();
+        // a class written in the body is made where it stands among the values
+        let mut inner: Vec<&'static Stmt> = self.class(class).nested.clone();
         if !self.class(class).is_enum {
             let attrs: Vec<(String, X)> = self.class(class).attrs.iter().map(|(n, v, _)| (n.clone(), *v)).collect();
             for (name, value) in attrs {
+                while inner.first().is_some_and(|s| u32::from(rustpython_parser::ast::Ranged::start(*s)) < at(value)) {
+                    out.push_str(&self.class_stmt(inner.remove(0))?);
+                }
                 let key = (Slot::Attr, class, name.clone());
                 let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
                 let made = self.expr(value, &hint)?;
                 let made = self.store(&key, made)?;
                 out.push_str(&format!("py::set_global(&{}, {});\n", self.attr_static(class, &name), made.own()));
             }
+        }
+        for s in inner {
+            out.push_str(&self.class_stmt(s)?);
         }
         let methods: Vec<usize> = self.class(class).methods.iter().map(|(_, id)| *id).collect();
         for id in methods {
@@ -1432,14 +1614,52 @@ impl Gen {
     fn def_stmt(&mut self, s: &'static Stmt) -> R<String> {
         let Stmt::FunctionDef(f) = s else { return Ok(String::new()) };
         let Some(id) = self.m.by_node.get(&(s as *const Stmt as usize)).copied() else { return Ok(String::new()) };
-        if self.cx.func == 0 {
-            return self.defaults(id);
+        if self.cx.func == 0 && self.m.top_funcs.get(f.name.as_str()) == Some(&id) {
+            // the name stays the function; what else a decorator does, happens
+            let mut out = self.defaults(id)?;
+            for dec in f.decorator_list.iter().rev() {
+                // `lru_cache(maxsize=None)` is known by what is called
+                let callee = match dec {
+                    Expr::Call(c) => &*c.func,
+                    other => other,
+                };
+                let path = self.path(callee).unwrap_or_default();
+                let short = path.rsplit('.').next().unwrap_or("");
+                if self.m.decorator_does_nothing(dec) || matches!(short, "wraps" | "lru_cache" | "cache" | "overload" | "final" | "override" | "abstractmethod" | "no_type_check") {
+                    continue;
+                }
+                let exit = path == "atexit.register";
+                if exit && crate::model::params(&f.args).iter().any(|p| p.default.is_none()) {
+                    return self.no(at(dec), "atexit.register with a function that needs arguments");
+                }
+                let params = self.m.funcs[id].params.iter().map(|p| self.fact(&local(id, &p.name))).collect();
+                // registered without arguments: its defaults apply
+                let params: Vec<Ty> = if exit { vec![] } else { params };
+                let ret = Box::new(self.fact(&(Slot::Return, id, String::new())));
+                let made = self.func_value(Box::leak(Box::new(Expr::Name(ast::ExprName { range: f.range, id: f.name.clone(), ctx: ast::ExprContext::Load }))), &Ty::Func(params, ret))?;
+                if exit {
+                    out.push_str(&format!("{{ let registered = {}; py::at_exit(Box::new(move || registered().map(|_| ()))); }}\n", made.own()));
+                    continue;
+                }
+                let args = vec![Arg::done(made)];
+                let done = if name_of(dec).is_some_and(|n| self.m.top_funcs.contains_key(n)) {
+                    self.call_with(dec, dec, args, &Ty::Unknown)?
+                } else {
+                    let dec_val = self.value(dec)?;
+                    self.call_value(dec_val, args, at(dec))?
+                };
+                out.push_str(&format!("let _ = {};\n", done.code));
+            }
+            return Ok(out);
         }
         let name = f.name.to_string();
         let params: Vec<Ty> = self.m.funcs[id].params.iter().map(|p| self.fact(&local(id, &p.name))).collect();
         let ret = self.fact(&(Slot::Return, id, String::new()));
         let ty = Ty::Func(params, Box::new(ret));
-        self.feed(&local(self.cx.func, &name), &ty);
+        // a decorated name holds whatever the decorator returns, not this
+        if f.decorator_list.is_empty() {
+            self.feed(&local(self.cx.func, &name), &ty);
+        }
         let used = names_used(&f.args, &f.body);
         let (mut closure, clones) = self.capture(&used, |g| g.nested_body(id))?;
         if self.m.funcs[id].generator {
@@ -1457,11 +1677,17 @@ impl Gen {
                 other => dotted(other).unwrap_or_default(),
             };
             let short = dname.rsplit('.').next().unwrap_or("");
-            if matches!(short, "wraps" | "lru_cache" | "cache" | "overload" | "abstractmethod" | "override") {
+            if matches!(short, "wraps" | "lru_cache" | "cache" | "overload" | "abstractmethod" | "override" | "final" | "no_type_check") {
                 continue;
             }
-            let dec_val = self.value(dec)?;
-            made = self.call_value(dec_val, vec![Arg::done(made)], at(dec))?;
+            let args = vec![Arg::done(made)];
+            // a function called by name learns the types of what it is given
+            made = if self.path(dec).is_some() || name_of(dec).is_some_and(|n| self.m.top_funcs.contains_key(n)) {
+                self.call_with(dec, dec, args, &Ty::Unknown)?
+            } else {
+                let dec_val = self.value(dec)?;
+                self.call_value(dec_val, args, at(dec))?
+            };
         }
         self.assign_name(&name, made, start(s), false)
     }

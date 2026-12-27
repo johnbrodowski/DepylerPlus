@@ -717,7 +717,10 @@ impl Gen {
             },
             "repr" => {
                 let e = first(self)?;
-                E::atom(format!("py::repr({})", typed_ref(&e)), Ty::Str)
+                match self.t.see(&e.ty) {
+                    Ty::Type(_) => self.class_text(e),
+                    _ => E::atom(format!("py::repr({})", typed_ref(&e)), Ty::Str),
+                }
             }
             "int" => self.to_int(g)?,
             "float" => self.to_float(g)?,
@@ -789,6 +792,10 @@ impl Gen {
                 let Expr::Call(c) = whole else { return self.no(g.offset, "isinstance here") };
                 E::low(self.instance_test(c)?, Ty::Bool)
             }
+            "issubclass" => {
+                let Expr::Call(c) = whole else { return self.no(g.offset, "issubclass here") };
+                E::low(self.subclass_test(c)?, Ty::Bool)
+            }
             "hasattr" => {
                 let (obj, owner, name) = self.named_field(&g)?;
                 if owner == usize::MAX {
@@ -846,6 +853,11 @@ impl Gen {
             "exit" | "quit" | "sys.exit" => {
                 let args = g.at.iter().map(|a| Ok(self.arg_as(a, &Ty::Any)?.own())).collect::<R<Vec<String>>>()?;
                 E::atom(self.throw(&format!("py::Exc::with_args(\"SystemExit\", vec![{}])", args.join(", "))), Ty::Never)
+            }
+            // only the built-in stand-ins call this
+            "__depyler_stop__" => {
+                let what = self.arg_as(g.need(0)?, &Ty::Str)?;
+                E::atom(format!("py::unsupported(&{}.to_string())", what.head()), Ty::Never)
             }
             "open" => self.open(g)?,
             "id" => {

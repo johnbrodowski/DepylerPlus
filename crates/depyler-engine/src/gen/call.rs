@@ -1,5 +1,7 @@
 //! Calls: functions, methods, constructors, and functions used as values
-use super::expr::typed;
+use crate::model::SUPER_COPY;
+use crate::mro::Entry;
+use super::expr::{typed, typed_ref};
 use super::names::ident;
 use super::*;
 use rustpython_parser::ast;
@@ -9,6 +11,24 @@ pub enum ArgValue {
     Written(X),
     Done(E),
 }
+/// What `super()` finds next
+#[derive(Clone, Copy, PartialEq)]
+enum Above {
+    Method(usize),
+    /// The `__init__` a dataclass was given
+    Data(usize),
+    Library,
+    Exception,
+    /// The `str` of an exception
+    Text,
+    /// The `__init__` of `object` or of a built-in type
+    Plain,
+    /// No class has it
+    Missing,
+    /// A built-in type's own, which is not offered
+    Refused,
+}
+
 #[derive(Clone)]
 pub struct Arg {
     pub value: ArgValue,
@@ -69,6 +89,9 @@ impl Gen {
 
     pub fn call_with(&mut self, func: X, whole: X, args: Vec<Arg>, want: &Ty) -> R<E> {
         let offset = at(whole);
+        if let Some(class) = self.written_class(func).filter(|_| matches!(func, Expr::Attribute(_))) {
+            return self.construct(class, args, offset);
+        }
         if let Expr::Name(n) = func {
             let name = n.id.as_str();
             if self.is_variable(name) {
@@ -102,8 +125,10 @@ impl Gen {
         }
         if let Expr::Attribute(a) = func {
             let name = a.attr.as_str();
-            if matches!(&*a.value, Expr::Call(c) if name_of(&c.func) == Some("super")) {
-                return self.call_super(name, args, offset);
+            if let Expr::Call(c) = &*a.value {
+                if name_of(&c.func) == Some("super") {
+                    return self.call_super(c, name, args, offset);
+                }
             }
             let obj = self.value(&a.value)?;
             return self.call_attribute(obj, name, args, whole, want);
@@ -359,10 +384,33 @@ impl Gen {
     pub fn canon(&self, id: usize) -> usize {
         let f = &self.m.funcs[id];
         let Some(class) = f.class.filter(|_| f.name != "__init__" && f.kind != FnKind::Setter) else { return id };
+        if self.tangled(class) {
+            return self.joined_canon(class, id);
+        }
         let defs = self.lineage(class).into_iter().filter_map(|c| {
             self.class(c).methods.iter().rev().find(|(n, i)| *n == f.name && self.m.funcs[*i].kind == f.kind).map(|(_, i)| *i)
         });
         defs.last().unwrap_or(id)
+    }
+    /// With several parents, the definitions that one object can reach by the
+    /// name, through whichever parent, share a signature
+    fn joined_canon(&self, class: usize, id: usize) -> usize {
+        let (name, kind) = (&self.m.funcs[id].name, self.m.funcs[id].kind);
+        let own = |c: usize| self.own_method(c, name).filter(|f| self.m.funcs[*f].kind == kind);
+        let mut set = std::collections::BTreeSet::from([class]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for c in self.component(class) {
+                let mro = &self.class(c).mro;
+                if mro.iter().any(|d| set.contains(d)) {
+                    for d in mro.iter().filter(|d| own(**d).is_some()) {
+                        grew |= set.insert(*d);
+                    }
+                }
+            }
+        }
+        set.into_iter().find_map(own).unwrap_or(id)
     }
     /// Every definition of the method, the shared one included
     pub fn overrides(&self, id: usize) -> Vec<usize> {
@@ -375,16 +423,19 @@ impl Gen {
         let f = &self.m.funcs[canon];
         let class = f.class.unwrap_or(0);
         let suffix = if f.kind == FnKind::Setter { "set_" } else { "" };
-        let clash = self.family(self.root(class)).iter().any(|c| {
+        let clash = self.component(class).iter().any(|c| {
             let other = |(n, i): &(String, usize)| *n == f.name && self.canon(*i) != canon && self.m.funcs[*i].kind != FnKind::Setter;
             self.class(*c).methods.iter().any(other) || self.fields.contains_key(&(*c, f.name.clone()))
         });
-        let clash = clash && f.kind != FnKind::Setter || f.name == "__init__" && self.family(self.root(class)).len() > 1;
+        let clash = clash && f.kind != FnKind::Setter || f.name == "__init__" && self.component(class).len() > 1;
         if clash { format!("{}_{}", self.class(class).name, f.name) } else { ident(&format!("{suffix}{}", f.name)) }
     }
     /// The Rust function holding this one definition
     pub fn impl_fn(&self, id: usize) -> String {
         let f = &self.m.funcs[id];
+        if self.m.copies.contains_key(&id) {
+            self.used_copies.borrow_mut().insert(id);
+        }
         if self.overrides(id).len() > 1 && f.name != "__init__" && f.kind != FnKind::Setter {
             return format!("{}__{}", self.class(f.class.unwrap_or(0)).name, f.name);
         }
@@ -396,9 +447,18 @@ impl Gen {
             self.calls.insert((self.cx.func, other));
         }
         let kind = self.m.funcs[id].kind;
-        if matches!(kind, FnKind::Static | FnKind::ClassMethod) {
+        // on an object, which static or class method runs goes by the
+        // object's class
+        let unbound = matches!(kind, FnKind::Static | FnKind::ClassMethod);
+        let on_object = matches!(self.t.see(&obj.ty), Ty::Class(_));
+        if unbound {
             let code = format!("{}::{}", self.rust(&Ty::Class(class)), self.impl_fn(id));
-            return self.call_user(id, &code, args, offset);
+            let made = self.call_user(id, &code, args, offset)?;
+            // the object is still worked out, for what that does
+            if on_object && !(obj.kind == Kind::Ref || (obj.kind == Kind::Place && !obj.code.contains('('))) {
+                return Ok(E::atom(format!("{{ let _ = {}; {} }}", obj.own(), made.code), made.ty));
+            }
+            return Ok(made);
         }
         let (mut hold, mut obj) = (String::new(), obj);
         let own = self.own_defaults(class, name, id, &args);
@@ -464,6 +524,125 @@ impl Gen {
         Ok(Arg { name: Some(name), ..Arg::done(E::atom(code, self.fact(&key))) })
     }
 
+    /// `access` once for each group of classes, chosen by the object's own
+    pub fn by_class_of(&mut self, obj: E, groups: Vec<Vec<usize>>, mut access: impl FnMut(&mut Gen, E, usize) -> R<E>) -> R<E> {
+        let simple = obj.kind == Kind::Ref || (obj.kind == Kind::Place && !obj.code.contains('('));
+        let (hold, held) = if simple {
+            (String::new(), obj)
+        } else {
+            let o = self.temp("o");
+            (format!("let {o} = {};\n", obj.own()), E::place(o, obj.ty))
+        };
+        let mut made = Vec::new();
+        for classes in groups {
+            let one = E { ty: Ty::Class(classes[0]), ..held.clone() };
+            made.push((access(self, one, classes[0])?, classes));
+        }
+        let ty = made.iter().fold(Ty::Never, |ty, (e, _)| self.t.join(&ty, &e.ty));
+        let last = made.len() - 1;
+        let mut arms = String::new();
+        for (i, (e, classes)) in made.into_iter().enumerate() {
+            let e = if e.ty == Ty::Never || ty == Ty::Never { e } else { self.coerce(e, &ty)? };
+            let ids = classes.iter().map(usize::to_string).collect::<Vec<_>>().join(" | ");
+            arms.push_str(&format!("{} => {},\n", if i == last { "_" } else { &ids }, e.own()));
+        }
+        Ok(E::atom(format!("{{ {hold}match {}.class_id() {{\n{arms}}} }}", held.head()), ty))
+    }
+
+    /// `obj.name(...)` on objects of one class
+    fn call_on_object(&mut self, obj: E, c: usize, name: &str, args: Vec<Arg>, whole: X, want: &Ty) -> R<E> {
+        let offset = at(whole);
+        match self.member_shape(c, name) {
+            Shape::Value => {
+                let f = self.member_of(obj, c, name, whole, &Ty::Unknown)?;
+                return match self.t.see(&f.ty) {
+                    Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::None | Ty::List(_) | Ty::Dict(..) | Ty::Set(_) | Ty::Tuple(_) => Ok(self.not_callable(f)),
+                    _ => self.call_value(f, args, offset),
+                };
+            }
+            Shape::Hidden(_) => return self.call_hidden(obj, c, name, args, offset),
+            _ => {}
+        }
+        if self.class(c).is_testcase && self.method(c, name).is_none() {
+            if let Some(made) = self.testcase_method(name, &args, offset)? {
+                return Ok(made);
+            }
+        }
+        if self.method(c, name).is_none() && self.class(c).library == Some("thread") {
+            if name == "start" && args.is_empty() {
+                return self.start_subclass(&obj, c, offset);
+            }
+            if matches!(name, "join" | "is_alive") {
+                let g = super::builtins::Given::new(args, offset);
+                let base = E::atom(format!("{}.__library()", obj.head()), Ty::Native("thread"));
+                return match self.threading_method(&base, "thread", name, &g)? {
+                    Some(made) => Ok(made),
+                    None => self.no(offset, format!("the method {name} of a thread")),
+                };
+            }
+        }
+        if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
+            if let Some(base) = self.class(c).builtin_base.clone() {
+                let inner = format!("{}.{}()", obj.head(), self.inner_fn(c, &base));
+                let (inner_code, inner_ty) = match base.as_str() {
+                    "str" => (format!("{inner}.get()"), Ty::Str),
+                    "int" => (format!("{inner}.get()"), Ty::Int),
+                    "dict" => (format!("{inner}.clone()"), dict(Ty::Any, Ty::Any)),
+                    _ => (format!("{inner}.clone()"), list(Ty::Any)),
+                };
+                return self.library_method(E::atom(inner_code, inner_ty.clone()), inner_ty, name, args, whole, want);
+            }
+            self.stub_method(c, name);
+        }
+        if let Some(id) = self.method(c, name).filter(|i| self.m.funcs[*i].kind != FnKind::Property) {
+            return self.call_method(obj, c, name, id, args, offset);
+        }
+        let f = self.member_of(obj, c, name, whole, &Ty::Unknown)?;
+        self.call_value(f, args, offset)
+    }
+
+    /// Calling a value that cannot be called raises
+    fn not_callable(&mut self, value: E) -> E {
+        let message = format!("&format!(\"'{{}}' object is not callable\", py::type_name({}))", typed_ref(&value));
+        let throw = self.throw(&format!("py::Exc::new(\"TypeError\", {message})"));
+        E::atom(format!("{{ {throw} }}"), Ty::Never)
+    }
+
+    /// A method the object may have hidden with an attribute of its own
+    fn call_hidden(&mut self, obj: E, c: usize, name: &str, args: Vec<Arg>, offset: u32) -> R<E> {
+        let (Some(owner), Some(id)) = (self.field(c, name), self.method(c, name)) else {
+            return self.no(offset, format!("the method {name} of {}", self.class(c).name));
+        };
+        let simple = obj.kind == Kind::Ref || (obj.kind == Kind::Place && !obj.code.contains('('));
+        let (hold, obj) = if simple {
+            (String::new(), obj)
+        } else {
+            let o = self.temp("o");
+            (format!("let {o} = {};\n", obj.own()), E::place(o, obj.ty))
+        };
+        let cell = self.field_cell(&obj, owner, name);
+        let held = self.fact(&(Slot::Field, owner, name.to_string()));
+        let value = E::atom(format!("{cell}.get()"), held.clone());
+        let mine = match self.t.see(&held) {
+            Ty::Func(..) | Ty::Any | Ty::Unknown => self.call_value(value, args.clone(), offset)?,
+            _ => self.not_callable(value),
+        };
+        let method = self.call_method(obj, c, name, id, args, offset)?;
+        let ty = self.t.join(&method.ty, &mine.ty);
+        let method = self.coerce(method, &ty)?;
+        let mine = if mine.ty == Ty::Never { mine } else { self.coerce(mine, &ty)? };
+        Ok(E::atom(format!("{{ {hold}if {cell}.is_set() {{ {} }} else {{ {} }} }}", mine.own(), method.own()), ty))
+    }
+
+    /// The copy of a class method for `cls` being `class`
+    fn class_method_for(&self, class: usize, id: usize) -> usize {
+        let f = &self.m.funcs[id];
+        let written = self.m.copies.get(&id).copied().or(f.class);
+        let base = |n: &str| n.split(SUPER_COPY).next().unwrap_or("").to_string();
+        let found = self.class(class).methods.iter().find(|(n, i)| self.m.copies.get(i).copied() == written && base(n) == base(&f.name));
+        found.map_or(id, |(_, i)| *i)
+    }
+
     pub fn call_attribute(&mut self, obj: E, name: &str, args: Vec<Arg>, whole: X, want: &Ty) -> R<E> {
         let offset = at(whole);
         match self.t.see(&obj.ty) {
@@ -477,43 +656,18 @@ impl Gen {
                 let some = self.up(&format!("py::of_none({}, {name:?})", obj.own()));
                 self.call_attribute(E::atom(some, *inner), name, args, whole, want)
             }
-            Ty::Class(c) => {
-                if self.class(c).is_testcase && self.method(c, name).is_none() {
-                    if let Some(made) = self.testcase_method(name, &args, offset)? {
-                        return Ok(made);
-                    }
-                }
-                if self.method(c, name).is_none() && self.class(c).library == Some("thread") {
-                    if name == "start" && args.is_empty() {
-                        return self.start_subclass(&obj, c, offset);
-                    }
-                    if matches!(name, "join" | "is_alive") {
-                        let g = super::builtins::Given::new(args, offset);
-                        let base = E::atom(format!("{}.__library()", obj.head()), Ty::Native("thread"));
-                        return match self.threading_method(&base, "thread", name, &g)? {
-                            Some(made) => Ok(made),
-                            None => self.no(offset, format!("the method {name} of a thread")),
-                        };
-                    }
-                }
-                if self.method(c, name).is_none() && self.field(c, name).is_none() && self.attr_owner(c, name).is_none() {
-                    if let Some(base) = self.class(c).builtin_base.clone() {
-                        let (inner_code, inner_ty) = match base.as_str() {
-                            "str" => (format!("{}.__inner().get()", obj.head()), Ty::Str),
-                            "int" => (format!("{}.__inner().get()", obj.head()), Ty::Int),
-                            "dict" => (format!("{}.__inner().clone()", obj.head()), dict(Ty::Any, Ty::Any)),
-                            _ => (format!("{}.__inner().clone()", obj.head()), list(Ty::Any)),
-                        };
-                        return self.library_method(E::atom(inner_code, inner_ty.clone()), inner_ty, name, args, whole, want);
-                    }
-                    self.stub_method(c, name);
-                }
-                if let Some(id) = self.method(c, name).filter(|i| self.m.funcs[*i].kind != FnKind::Property) {
-                    return self.call_method(obj, c, name, id, args, offset);
-                }
-                let f = self.attribute_of(obj, name, whole, &Ty::Unknown)?;
-                self.call_value(f, args, offset)
+            Ty::Class(c) if self.behind_data_type(c, name).is_some() => {
+                let kind = self.behind_data_type(c, name).unwrap_or_default();
+                self.no(offset, format!("{name} through {}, where {kind} has its own", self.class(c).name))
             }
+            Ty::Class(c) => match self.shapes(c, name) {
+                Some(groups) => {
+                    let groups = groups.into_iter().map(|(_, classes)| classes).collect();
+                    let want = want.clone();
+                    self.by_class_of(obj, groups, |gen, one, c| gen.call_on_object(one, c, name, args.clone(), whole, &want))
+                }
+                None => self.call_on_object(obj, c, name, args, whole, want),
+            },
             Ty::Type(c) => self.call_on_class(c, name, args, offset),
             Ty::Any | Ty::Exc => {
                 self.dyn_calls.insert(name.to_string());
@@ -619,63 +773,257 @@ impl Gen {
         self.call_user(id, &code, args, offset)
     }
 
-    /// `super().name` without a call: a property of the base class
-    pub fn super_attribute(&mut self, name: &str, offset: u32) -> R<E> {
-        let base = self.m.funcs[self.cx.func].class.and_then(|c| self.class(c).base);
-        match base.and_then(|b| self.method(b, name)) {
-            Some(id) if self.m.funcs[id].kind == FnKind::Property => self.call_super(name, Vec::new(), offset),
-            _ => self.no(offset, format!("super().{name} without a call")),
+    /// `super().name` without a call: a property of a base class
+    pub fn super_attribute(&mut self, written: &'static ast::ExprCall, name: &str, offset: u32) -> R<E> {
+        let from = self.super_from(written, offset)?;
+        let property = |c: usize| match self.super_target(c, from, name) {
+            Above::Method(id) => self.m.funcs[id].kind == FnKind::Property,
+            Above::Missing => true,
+            _ => false,
+        };
+        let objects = self.super_objects(from);
+        if objects.iter().all(|c| property(*c)) {
+            return self.call_super(written, name, Vec::new(), offset);
+        }
+        self.no(offset, format!("super().{name} without a call"))
+    }
+
+    /// The class `super` starts after: the one writing it, or the one it names
+    fn super_from(&mut self, written: &'static ast::ExprCall, offset: u32) -> R<usize> {
+        let func = &self.m.funcs[self.cx.func];
+        let written_in = self.m.copies.get(&self.cx.func).copied().or(func.class);
+        let (Some(own), me) = (written_in, func.self_name.clone()) else { return self.no(offset, "super() here") };
+        let kind = func.kind;
+        let is_me = |e: &Expr| me.is_some() && name_of(e) == me.as_deref();
+        match written.args.as_slice() {
+            [] => Ok(own),
+            // `super(B, B)` in a static method of `B`
+            [class, object] if is_me(object) || kind == FnKind::Static && name_of(object) == Some(self.class(own).name.as_str()) => {
+                let named = match class {
+                    Expr::Name(n) if n.id.as_str() == "__class__" => Some(own),
+                    // the class of `self`, which is this one when nothing is based on it
+                    Expr::Call(c) if name_of(&c.func) == Some("type") && c.args.len() == 1 && is_me(&c.args[0]) => {
+                        Some(own).filter(|c| self.family(*c).len() == 1)
+                    }
+                    Expr::Attribute(a) if a.attr.as_str() == "__class__" && is_me(&a.value) => Some(own).filter(|c| self.family(*c).len() == 1),
+                    _ => name_of(class).and_then(|n| self.m.class_ids.get(n).copied()).or_else(|| self.written_class(class)),
+                };
+                match named.filter(|c| self.class(own).mro.contains(c)) {
+                    Some(c) => Ok(c),
+                    None => self.no(offset, "super() with a class that is not a parent"),
+                }
+            }
+            _ => self.no(offset, "super() with these arguments"),
         }
     }
 
-    fn call_super(&mut self, name: &str, args: Vec<Arg>, offset: u32) -> R<E> {
-        let Some(class) = self.m.funcs[self.cx.func].class else { return self.no(offset, "super() here") };
-        let base = self.class(class).base;
-        let me = self.read_self()?;
-        if let Some(id) = base.and_then(|b| self.method(b, name)) {
-            let assoc = matches!(self.m.funcs[id].kind, FnKind::Static | FnKind::ClassMethod);
-            let head = if assoc { format!("{}::", self.rust(&Ty::Class(class))) } else { format!("{}.", me.head()) };
-            let code = format!("{head}{}", self.impl_fn(id));
-            return self.call_user(id, &code, args, offset);
+    /// The classes whose objects can run the method being written
+    fn super_objects(&self, from: usize) -> Vec<usize> {
+        let func = &self.m.funcs[self.cx.func];
+        let own = func.class.unwrap_or(from);
+        // `cls` in a class method is one class: each that inherits the method
+        // has its own copy
+        if matches!(func.kind, FnKind::ClassMethod | FnKind::Static) {
+            return vec![own];
         }
-        if let Some(library) = self.class(class).library {
-            let g = super::builtins::Given::new(args, offset);
-            return match (library, name) {
-                ("thread", "__init__") => self.thread_set_up(&me, &g),
-                ("thread", "start") => self.start_subclass(&me, class, offset),
-                ("thread", "join" | "is_alive") => {
-                    let base = E::atom(format!("{}.__library()", me.head()), Ty::Native("thread"));
-                    match self.threading_method(&base, "thread", name, &g)? {
-                        Some(made) => Ok(made),
-                        None => self.no(offset, format!("super().{name}")),
+        self.family(own)
+    }
+
+    /// The next definition after `from` in the order of an object of `class`
+    pub fn super_method(&self, class: usize, from: usize, name: &str) -> Option<usize> {
+        match self.super_target(class, from, name) {
+            Above::Method(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// What `super()` in a method of `from` finds on an object of `class`
+    fn super_target(&self, class: usize, from: usize, name: &str) -> Above {
+        let start = self.class(class).order.iter().position(|e| *e == Entry::User(from)).map_or(0, |i| i + 1);
+        let init = name == "__init__";
+        for entry in &self.class(class).order[start..] {
+            match entry {
+                Entry::User(c) => {
+                    if let Some(id) = self.own_method(*c, name).filter(|f| !self.m.funcs[*f].stub) {
+                        return Above::Method(id);
+                    }
+                    if init && self.class(*c).data.is_some() {
+                        return Above::Data(*c);
+                    }
+                    if self.supplies(entry, name) {
+                        return Above::Refused;
                     }
                 }
-                // what the library's own versions do is nothing
-                ("thread", "run") | ("handler" | "stream", "setup" | "handle" | "finish") => Ok(E::atom("()", Ty::None)),
-                _ => self.no(offset, format!("super().{name}")),
-            };
+                Entry::Builtin(b) => match b.as_str() {
+                    "str" | "int" | "dict" | "list" | "tuple" => return if init { Above::Plain } else { Above::Refused },
+                    "Thread" | "BaseRequestHandler" | "StreamRequestHandler" if crate::mro::defines(b, name) => return Above::Library,
+                    _ if crate::runtime::is_exception(b) => match name {
+                        "__init__" => return Above::Exception,
+                        "__str__" => return Above::Text,
+                        _ if name.starts_with("__") => return Above::Refused,
+                        _ => {}
+                    },
+                    _ => {}
+                },
+            }
         }
-        if name == "__init__" {
-            if let Some(b) = base.filter(|b| self.data_fields(*b).is_some()) {
+        if init {
+            Above::Plain
+        } else if name.starts_with("__") {
+            Above::Refused
+        } else {
+            Above::Missing
+        }
+    }
+
+    /// `super().name(...)`. Which definition is next depends on the class of
+    /// the object, so there may be one call for each
+    fn call_super(&mut self, written: &'static ast::ExprCall, name: &str, args: Vec<Arg>, offset: u32) -> R<E> {
+        let from = self.super_from(written, offset)?;
+        let mut arms: Vec<(Above, Vec<usize>)> = Vec::new();
+        for c in self.super_objects(from) {
+            let found = match self.super_target(c, from, name) {
+                // the next class method is to see the same `cls`
+                Above::Method(id) if self.m.uses_cls(id) => Above::Method(self.class_method_for(c, id)),
+                found => found,
+            };
+            match arms.iter_mut().find(|(t, _)| *t == found) {
+                Some((_, classes)) => classes.push(c),
+                None => arms.push((found, vec![c])),
+            }
+        }
+        if arms.len() == 1 {
+            return self.one_super(arms[0].0, arms[0].1[0], name, args, offset);
+        }
+        let kind = self.m.funcs[self.cx.func].kind;
+        if matches!(kind, FnKind::Static | FnKind::ClassMethod) {
+            return self.no(offset, format!("super().{name} in a class method, where the next one depends on the class"));
+        }
+        let plain = args.iter().all(|a| a.written().is_some_and(|e| matches!(e, Expr::Name(_) | Expr::Constant(_))));
+        let real = |t: &Above| !matches!(t, Above::Missing | Above::Refused) && (*t != Above::Plain || args.is_empty());
+        if !arms.iter().any(|(t, _)| real(t)) {
+            return self.no(offset, format!("super().{name}"));
+        }
+        let mut made = Vec::new();
+        for (target, classes) in &arms {
+            // where Python would raise, so does the program
+            let error = match target {
+                Above::Missing => Some(("AttributeError", format!("'super' object has no attribute '{name}'"))),
+                Above::Plain if !args.is_empty() && self.class(classes[0]).builtin_base.is_none() => {
+                    Some(("TypeError", "object.__init__() takes exactly one argument (the instance to initialize)".to_string()))
+                }
+                _ => None,
+            };
+            let e = match error {
+                Some((exc, message)) if plain => {
+                    let throw = self.throw(&format!("py::Exc::new({exc:?}, {message:?})"));
+                    E::atom(format!("{{ {throw} }}"), Ty::Never)
+                }
+                Some(_) => return self.no(offset, format!("super().{name} with arguments that some classes would not take")),
+                None => self.one_super(*target, classes[0], name, args.clone(), offset)?,
+            };
+            made.push((e, classes.clone()));
+        }
+        let ty = made.iter().fold(Ty::Never, |ty, (e, _)| self.t.join(&ty, &e.ty));
+        let last = made.len() - 1;
+        let mut code = String::new();
+        for (i, (e, classes)) in made.into_iter().enumerate() {
+            let e = if e.ty == Ty::Never { e } else { self.coerce(e, &ty)? };
+            let ids = classes.iter().map(usize::to_string).collect::<Vec<_>>().join(" | ");
+            code.push_str(&format!("{} => {},\n", if i == last { "_" } else { &ids }, e.own()));
+        }
+        let me = self.read_self()?;
+        Ok(E::atom(format!("match {}.class_id() {{\n{code}}}", me.head()), ty))
+    }
+
+    /// The one call `super()` stands for on objects of `class`
+    fn one_super(&mut self, target: Above, class: usize, name: &str, args: Vec<Arg>, offset: u32) -> R<E> {
+        if let Above::Method(id) = target {
+            if matches!(self.m.funcs[id].kind, FnKind::Static | FnKind::ClassMethod) {
+                let own = self.m.funcs[self.cx.func].class.unwrap_or(class);
+                let code = format!("{}::{}", self.rust(&Ty::Class(own)), self.impl_fn(id));
+                return self.call_user(id, &code, args, offset);
+            }
+        }
+        let me = self.read_self()?;
+        match target {
+            Above::Method(id) => {
+                let own = self.m.funcs[self.cx.func].class.unwrap_or(class);
+                let assoc = matches!(self.m.funcs[id].kind, FnKind::Static | FnKind::ClassMethod);
+                let head = if assoc { format!("{}::", self.rust(&Ty::Class(own))) } else { format!("{}.", me.head()) };
+                let code = format!("{head}{}", self.impl_fn(id));
+                self.call_user(id, &code, args, offset)
+            }
+            Above::Data(b) => {
                 let wanted = self.data_wanted(b);
                 let (lets, codes) = self.fill(0, &wanted, args, offset)?;
-                return Ok(E::atom(format!("{{ {lets}{}.{}_data({}) }}", me.head(), self.class(b).name, codes.join(", ")), Ty::None));
+                Ok(E::atom(format!("{{ {lets}{}.{}_data({}) }}", me.head(), self.class(b).name, codes.join(", ")), Ty::None))
             }
-            if self.class(class).exc_base.is_some() {
+            Above::Library => {
+                let library = self.class(class).library.unwrap_or_default();
+                let g = super::builtins::Given::new(args, offset);
+                match (library, name) {
+                    ("thread", "__init__") => self.thread_set_up(&me, &g),
+                    ("thread", "start") => self.start_subclass(&me, class, offset),
+                    ("thread", "join" | "is_alive") => {
+                        let base = E::atom(format!("{}.__library()", me.head()), Ty::Native("thread"));
+                        match self.threading_method(&base, "thread", name, &g)? {
+                            Some(made) => Ok(made),
+                            None => self.no(offset, format!("super().{name}")),
+                        }
+                    }
+                    // what the library's own versions do is nothing
+                    ("thread", "run") | ("handler" | "stream", "setup" | "handle" | "finish") => Ok(E::atom("()", Ty::None)),
+                    _ => self.no(offset, format!("super().{name}")),
+                }
+            }
+            Above::Exception => {
                 let values = args.iter().map(|a| Ok(self.arg_as(a, &Ty::Any)?.own())).collect::<R<Vec<String>>>()?;
                 let code = format!("{}.exc_args().set(py::Tup::new(vec![{}]))", me.head(), values.join(", "));
-                return Ok(E::atom(code, Ty::None));
+                Ok(E::atom(code, Ty::None))
             }
-            return Ok(E::atom("()", Ty::None));
+            Above::Text => {
+                let kind = self.class(class).exc_base.clone().unwrap_or_default();
+                Ok(E::atom(format!("py::Str::from(py::exc_text({kind:?}, &{}.exc_args().get().0))", me.head()), Ty::Str))
+            }
+            Above::Plain if args.is_empty() => Ok(E::atom("()", Ty::None)),
+            Above::Plain => self.no(offset, "super().__init__ with arguments that no parent takes"),
+            Above::Missing | Above::Refused => self.no(offset, format!("super().{name}")),
         }
-        if name == "__str__" && self.class(class).exc_base.is_some() {
-            let kind = self.class(class).exc_base.clone().unwrap_or_default();
-            return Ok(E::atom(format!("py::Str::from(py::exc_text({kind:?}, &{}.exc_args().get().0))", me.head()), Ty::Str));
-        }
-        self.no(offset, format!("super().{name}"))
     }
 
     // --------------------------------------------------- constructors ----
+
+    /// The methods `class` still has only as abstract ones
+    fn abstract_left(&self, class: usize) -> Vec<String> {
+        if !self.class(class).abc {
+            return Vec::new();
+        }
+        let names = self.class(class).mro.iter().flat_map(|c| self.class(*c).methods.iter().map(|(n, _)| n.clone()));
+        let names: std::collections::BTreeSet<String> = names.collect();
+        let abstract_one = |name: &String| {
+            for entry in &self.class(class).order {
+                let Entry::User(c) = entry else {
+                    if self.supplies(entry, name) {
+                        return false;
+                    }
+                    continue;
+                };
+                let found = self.class(*c);
+                if found.attrs.iter().any(|(n, _, _)| n == name) || found.fields.iter().any(|f| &f.name == name) {
+                    return false;
+                }
+                if let Some(f) = self.own_method(*c, name) {
+                    return self.m.abstract_methods.contains(&f);
+                }
+                if self.supplies(entry, name) {
+                    return false;
+                }
+            }
+            false
+        };
+        names.into_iter().filter(|n| abstract_one(n)).collect()
+    }
 
     /// The fields a dataclass constructor takes, base class first
     pub fn data_fields(&self, class: usize) -> Option<Vec<(usize, usize)>> {
@@ -704,7 +1052,7 @@ impl Gen {
         fields.into_iter().map(one).collect()
     }
     pub fn new_fn(&self, class: usize) -> String {
-        let family = self.family(self.root(class));
+        let family = self.component(class);
         let taken = family.iter().any(|c| self.method(*c, "new").is_some() || self.field(*c, "new").is_some());
         if family.len() == 1 && !taken { "new".to_string() } else { format!("new_{}", self.class(class).name) }
     }
@@ -717,6 +1065,21 @@ impl Gen {
             let made = self.arg_as(a, &value)?;
             return Ok(E::atom(self.up(&format!("{}::by_value({})", self.rust(&ty), made.by_ref())), ty));
         }
+        let left = self.abstract_left(class);
+        if !left.is_empty() {
+            // the arguments are still worked out, and then Python raises
+            let mut lets = String::new();
+            for a in &args {
+                lets.push_str(&format!("let _ = {}; ", self.arg_as(a, &Ty::Any)?.own()));
+            }
+            let methods = left.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", ");
+            let plural = if left.len() > 1 { "s" } else { "" };
+            let message = format!("Can't instantiate abstract class {} without an implementation for abstract method{plural} {methods}", self.class(class).name);
+            let throw = self.throw(&format!("py::Exc::new(\"TypeError\", {message:?})"));
+            let made = self.rust(&ty);
+            return Ok(E::atom(format!("{{ {lets}if true {{ {throw}; }} let never: {made} = unreachable!(); never }}"), ty));
+        }
+        self.constructed.insert(class);
         let name = format!("{}::{}", self.rust(&ty), self.new_fn(class));
         if let Some(id) = self.method(class, "__init__") {
             let made = self.call_user(id, &name, args, offset)?;

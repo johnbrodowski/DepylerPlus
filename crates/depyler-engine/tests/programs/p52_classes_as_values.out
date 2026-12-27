@@ -1,0 +1,21 @@
+20 2 BA CA DA BA
+I am User! I am Admin! I am Admin 2
+([3, 2, 1], 'Model') 0 2
+<class '__main__.A'>
+<class '__main__.B'> <class '__main__.A'> <class '__main__.A'> <class '__main__.B'>
+<class '__main__.B'>
+[<class '__main__.A'>, <class '__main__.B'>]
+False False False True False False
+True True False False False True
+True True False False True True
+True True False False False False
+True True True False False False
+False False False False False False
+True True False False False False
+True False True False
+hi hi
+hi 2 Item(n=3)
+2
+False False True
+False True True
+False False True

@@ -1,0 +1,28 @@
+enter a
+body a
+exit a True False
+lower
+enter low
+body low
+exit low True False
+enter f
+exit f True False
+enter f
+fell
+exit f True False
+4 0
+silent done
+kept 1 7
+silent done
+silent done
+went on 1
+caught not quiet 2
+enter outer
+enter inner
+exit inner False True
+saw deep
+exit outer False True
+saw deep
+got deep
+silent done
+from outer

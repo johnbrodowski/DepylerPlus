@@ -1,0 +1,26 @@
+{
+  "ticket": "DEPYLER-ENGINE-REGRESS",
+  "baseline": "43028545",
+  "goal": "Every correct program the baseline converted, built and ran like CPython still does so",
+  "invariants": [
+    "A new refusal fires only where analysis shows the converted program could differ from Python",
+    "No case goes back to silently wrong output",
+    "Where Python raises, the converted program raises or stops with a message"
+  ],
+  "cases": [
+    "abstract class creation raises TypeError instead of refusing",
+    "__del__/__get__/__getattr__/__setattr__ and the like are refused only when Python would run them",
+    "in-place operator methods are called",
+    "one name as different kinds is resolved by the object's class",
+    "an object attribute hiding a method is chosen at run time",
+    "setting an inherited class attribute through a subclass gives the subclass its own",
+    "class method copies are converted only when used; super() reaches them",
+    "super(type(self), self), super(__class__, self), super(B, B)",
+    "showing a class; isinstance with held classes and abstract base classes",
+    "decorators that return the function unchanged keep it a function",
+    "dataclass unsafe_hash; dataclass methods before a parent's",
+    "__exit__ limits apply only to classes used by with",
+    "except with a non-exception raises TypeError only when reached"
+  ],
+  "verification": "Each case is a test program with output from CPython 3.12; engine test suite once at the end"
+}

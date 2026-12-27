@@ -1,6 +1,7 @@
 //! Classes. A class and everything based on it is one Rust type, so a list of
 //! the base class can hold any of them, and they share the same object.
 use super::names::ident;
+use rustpython_parser::ast::{self, Stmt};
 use super::*;
 
 fn chain(parts: Vec<(usize, String)>, other: String) -> String {
@@ -75,19 +76,220 @@ impl Gen {
         self.t.changed = true;
         // A class based on this one may have been seen first: move its field up
         for c in self.family(class).into_iter().filter(|c| *c != class) {
-            if self.fields.remove(&(c, name.to_string())).is_some() {
-                let old = (Slot::Field, c, name.to_string());
-                let new = (Slot::Field, class, name.to_string());
-                if self.fixed.remove(&old) {
-                    if let Some(ty) = self.facts.remove(&old) {
-                        self.fix(new, ty);
+            if self.fields.get(&(c, name.to_string())) == Some(&c) {
+                self.fields.remove(&(c, name.to_string()));
+                self.move_field(c, class, name);
+            }
+        }
+        self.share_field(class, name)
+    }
+
+    /// What was learned about a field now belongs to the class that holds it
+    fn move_field(&mut self, from: usize, to: usize, name: &str) {
+        let old = (Slot::Field, from, name.to_string());
+        let new = (Slot::Field, to, name.to_string());
+        if self.fixed.remove(&old) {
+            if let Some(ty) = self.facts.remove(&old) {
+                self.fix(new, ty);
+            }
+        } else if let Some(ty) = self.facts.remove(&old) {
+            self.feed(&new, &ty);
+        }
+    }
+
+    /// Where one object gets the same attribute from two of its parents, both
+    /// use one field, though neither parent is based on the other
+    fn share_field(&mut self, class: usize, name: &str) -> usize {
+        if !self.tangled(class) {
+            return class;
+        }
+        let component = self.component(class);
+        // a class with a value of this name reads the field too, since an object
+        // of both may have set it
+        let has_value = |c: usize| self.class(c).attrs.iter().any(|(n, _, _)| n == name);
+        let declares: Vec<usize> =
+            component.iter().copied().filter(|c| self.fields.contains_key(&(*c, name.to_string())) || has_value(*c)).collect();
+        let mut set = std::collections::BTreeSet::from([class]);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for c in &component {
+                let mro = &self.class(*c).mro;
+                if mro.iter().any(|d| set.contains(d)) {
+                    for d in mro.iter().filter(|d| declares.contains(d)) {
+                        grew |= set.insert(*d);
                     }
-                } else if let Some(ty) = self.facts.remove(&old) {
-                    self.feed(&new, &ty);
                 }
             }
         }
-        class
+        let owner = set.iter().find_map(|c| self.fields.get(&(*c, name.to_string())).copied().filter(|o| o != &class)).unwrap_or(class);
+        for c in set {
+            if let Some(had) = self.fields.insert((c, name.to_string()), owner) {
+                if had != owner {
+                    self.move_field(had, owner, name);
+                }
+            }
+        }
+        owner
+    }
+
+    /// An attribute set on an object hides the class's method of that name.
+    /// Calls written on a typed object check for that; a call made on a value
+    /// of unknown type does not
+    pub fn fields_hiding_methods(&self) -> R<()> {
+        for class in &self.m.classes {
+            let set = |name: &str| class.mro.iter().any(|c| self.fields.contains_key(&(*c, name.to_string())));
+            for (name, id) in class.mro.iter().flat_map(|c| &self.class(*c).methods) {
+                let f = &self.m.funcs[*id];
+                if f.stub || f.kind == FnKind::Setter || f.kind == FnKind::Property || !set(name) || !self.dyn_calls.contains(name) {
+                    continue;
+                }
+                return no(f.offset, format!("{name} of {}, which is both a method and an attribute set on objects, called on a value of unknown type", class.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Methods Python runs on its own are refused only where it would
+    pub fn run_unasked(&self) -> R<()> {
+        for (class, name, id) in &self.m.unasked {
+            let (class, id) = (*class, *id);
+            // the classes whose objects get this very definition
+            let users: Vec<usize> = self.family(class).into_iter().filter(|c| self.method(*c, name) == Some(id)).collect();
+            let live = users.iter().any(|c| self.constructed.contains(c) || self.class(*c).is_enum);
+            let fields = users.iter().any(|c| self.lineage(*c).iter().any(|b| self.fields.keys().any(|(k, _)| k == b)));
+            let body = self.m.funcs[id].body;
+            let runs = match name.as_str() {
+                "__del__" => live && users.iter().any(|c| self.constructed.contains(c) && !self.traceless(*c, id, body, &mut vec![id])),
+                // only a class holding one asks it for anything
+                "__get__" | "__set__" | "__delete__" | "__set_name__" => self.m.classes.iter().enumerate().any(|(holder, c)| {
+                    c.attrs.iter().any(|(n, _, _)| self.holds_one(&self.fact(&(Slot::Attr, holder, n.clone())), &users))
+                }),
+                "__init_subclass__" => self.family(class).len() > 1,
+                "__getattr__" => {
+                    let late = users.iter().any(|c| self.lineage(*c).iter().any(|b| self.late.iter().any(|(k, _)| k == b)));
+                    let stubs = users.iter().any(|c| self.lineage(*c).iter().any(|b| self.class(*b).methods.iter().any(|(_, f)| self.m.funcs[*f].stub)));
+                    live && (late || stubs || users.iter().any(|c| self.untyped.contains(c)))
+                }
+                "__setattr__" => live && fields,
+                "__delattr__" => live && self.deletes_attributes,
+                "__new__" | "__getattribute__" => live,
+                _ => false,
+            };
+            if runs {
+                return no(self.m.funcs[id].offset, format!("{name}, which Python would run on its own and the converted program would not"));
+            }
+        }
+        // an operator used in place on a value of unknown type does not look
+        // for the class's own
+        for class in &self.untyped {
+            for op in &self.dynamic_in_place {
+                if let Some(id) = in_place_name(op).and_then(|n| self.method(*class, n)) {
+                    return no(self.m.funcs[id].offset, format!("`{op}=` on a value of unknown type that may be a {}, which has its own", self.class(*class).name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nothing else can see these statements of a `__del__`: they
+    /// note things on the dying object, and close the files and sockets it
+    /// holds, which happens anyway when the object goes. `open` has the
+    /// methods being looked into
+    fn traceless(&self, class: usize, id: usize, body: crate::model::Body, open: &mut Vec<usize>) -> bool {
+        let me = self.m.funcs[id].self_name.as_deref().unwrap_or_default();
+        body.iter().all(|s| match s {
+            Stmt::Pass(_) => true,
+            Stmt::Return(r) => r.value.as_deref().is_none_or(|v| matches!(v, Expr::Constant(_))),
+            Stmt::Assign(a) => a.targets.iter().all(|t| self.own_field(class, me, t).is_some()) && matches!(&*a.value, Expr::Constant(_)),
+            Stmt::If(x) => self.only_reads(class, me, &x.test) && self.traceless(class, id, &x.body, open) && self.traceless(class, id, &x.orelse, open),
+            Stmt::Try(t) => {
+                let handled = t.handlers.iter().all(|ast::ExceptHandler::ExceptHandler(h)| self.traceless(class, id, &h.body, open));
+                handled && [&t.body, &t.orelse, &t.finalbody].into_iter().all(|b| self.traceless(class, id, b, open))
+            }
+            Stmt::Expr(e) => match &*e.value {
+                Expr::Constant(_) => true,
+                Expr::Call(c) => self.traceless_call(class, id, c, open),
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+
+    fn traceless_call(&self, class: usize, id: usize, c: &ast::ExprCall, open: &mut Vec<usize>) -> bool {
+        let me = self.m.funcs[id].self_name.as_deref().unwrap_or_default();
+        let Expr::Attribute(f) = &*c.func else { return false };
+        if !c.keywords.is_empty() || !c.args.iter().all(|a| matches!(a, Expr::Constant(_))) {
+            return false;
+        }
+        let called = match &*f.value {
+            Expr::Name(n) if n.id.as_str() == me => self.method(class, f.attr.as_str()),
+            // the definition that comes after the one this is written in
+            Expr::Call(s) if s.args.is_empty() && matches!(&*s.func, Expr::Name(n) if n.id.as_str() == "super") => {
+                let written = self.m.funcs[id].class;
+                let after = self.lineage(class).into_iter().skip_while(|k| Some(*k) != written).skip(1);
+                after.into_iter().find_map(|k| self.own_method(k, f.attr.as_str()))
+            }
+            held => {
+                let closes = |ty: &Ty| matches!(ty, Ty::Native("file" | "binary file" | "socket"));
+                let ty = self.own_field(class, me, held).map(|name| self.field_type(class, name));
+                return f.attr.as_str() == "close" && c.args.is_empty() && ty.is_some_and(|ty| match &ty {
+                    Ty::Opt(inner) => closes(inner),
+                    other => closes(other),
+                });
+            }
+        };
+        let Some(next) = called.filter(|n| !open.contains(n) && self.m.funcs[*n].kind == FnKind::Method) else { return false };
+        open.push(next);
+        let quiet = self.traceless(class, next, self.m.funcs[next].body, open);
+        open.pop();
+        quiet
+    }
+
+    /// `self.name`, where no method or property of that name would run
+    fn own_field<'a>(&self, class: usize, me: &str, e: &'a Expr) -> Option<&'a str> {
+        let Expr::Attribute(x) = e else { return None };
+        let name = x.attr.as_str();
+        let plain = self.method(class, name).is_none() && self.method(class, &format!("{name}=")).is_none();
+        (plain && matches!(&*x.value, Expr::Name(n) if n.id.as_str() == me)).then_some(name)
+    }
+
+    fn field_type(&self, class: usize, name: &str) -> Ty {
+        let owner = self.lineage(class).into_iter().find_map(|c| self.fields.get(&(c, name.to_string())).copied());
+        owner.map_or(Ty::Unknown, |o| self.t.see(&self.fact(&(Slot::Field, o, name.to_string()))))
+    }
+
+    /// A test that runs none of the program's code
+    fn only_reads(&self, class: usize, me: &str, e: &Expr) -> bool {
+        // an object of the program's own may answer for itself
+        let plain = |e: &Expr| {
+            self.own_field(class, me, e).is_some_and(|name| match self.field_type(class, name) {
+                Ty::Class(_) | Ty::Any | Ty::Unknown => false,
+                Ty::Opt(inner) => !matches!(*inner, Ty::Class(_) | Ty::Any),
+                _ => true,
+            })
+        };
+        match e {
+            Expr::Constant(_) => true,
+            Expr::UnaryOp(u) => u.op == ast::UnaryOp::Not && self.only_reads(class, me, &u.operand),
+            Expr::BoolOp(b) => b.values.iter().all(|v| self.only_reads(class, me, v)),
+            Expr::Compare(c) => {
+                let identity = c.ops.iter().all(|o| matches!(o, ast::CmpOp::Is | ast::CmpOp::IsNot));
+                let mut sides = std::iter::once(&*c.left).chain(&c.comparators);
+                sides.all(|s| matches!(s, Expr::Constant(_)) || plain(s) || identity && self.own_field(class, me, s).is_some())
+            }
+            Expr::Call(c) => matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "hasattr") && matches!(c.args.as_slice(), [Expr::Name(n), Expr::Constant(_)] if n.id.as_str() == me),
+            _ => plain(e),
+        }
+    }
+
+    fn holds_one(&self, ty: &Ty, classes: &[usize]) -> bool {
+        match self.t.see(ty) {
+            Ty::Class(c) => self.family(c).iter().any(|d| classes.contains(d)),
+            Ty::Opt(inner) => self.holds_one(&inner, classes),
+            Ty::Any => classes.iter().any(|c| self.untyped.contains(c)),
+            _ => false,
+        }
     }
 
     pub fn is_data(&self, class: usize) -> bool {
@@ -147,19 +349,29 @@ impl Gen {
 
     /// Whether a field may be read before anything has set it
     pub fn find_late_fields(&mut self) {
-        let fields: Vec<(usize, String)> = self.fields.keys().cloned().collect();
+        let fields: Vec<(usize, String)> = self.fields.iter().filter(|((c, _), owner)| c == *owner).map(|(key, _)| key.clone()).collect();
         for (class, name) in fields {
             if self.is_data(class) && self.class(class).fields.iter().any(|f| f.name == name) {
                 continue;
             }
-            let set = self.method(class, "__init__").is_some_and(|id| {
-                let me = self.m.funcs[id].self_name.clone().unwrap_or_default();
-                always_sets(self.m.funcs[id].body, &format!("{me}.{name}"))
-            });
-            if !set {
+            // the object's own class decides which `__init__` methods run
+            if !self.family(class).into_iter().all(|c| self.sets_field(c, self.method(c, "__init__"), &name)) {
                 self.late.insert((class, name));
             }
         }
+    }
+
+    /// Whether making an object of `class` is certain to set the field, by
+    /// this `__init__` or one it goes on to through `super()`
+    fn sets_field(&self, class: usize, init: Option<usize>, name: &str) -> bool {
+        let Some(id) = init else { return false };
+        let f = &self.m.funcs[id];
+        let me = f.self_name.clone().unwrap_or_default();
+        if always_sets(f.body, &format!("{me}.{name}")) {
+            return true;
+        }
+        let next = f.class.and_then(|c| self.super_method(class, c, "__init__"));
+        calls_base_init(f.body) && self.sets_field(class, next, name)
     }
 
     // --------------------------------------------------------- writing ----
@@ -189,16 +401,24 @@ impl Gen {
             return Ok(None);
         };
         let name = f.name.clone();
+        let on = "self.";
         let count = f.params.len();
         let types: Vec<String> = (0..count).map(|i| self.rust(&self.fact(&local(canon, &self.m.funcs[canon].params[i].name)))).collect();
         let head: Vec<String> = types.iter().enumerate().map(|(i, t)| format!("p{i}: {t}")).collect();
         let args = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>().join(", ");
-        let found: Vec<(usize, usize)> = self.family(class).into_iter().filter_map(|c| Some((c, self.method(c, &name)?))).collect();
+        // with several parents, objects that reach this signature need not be
+        // based on the class that wrote the first definition
+        let objects = if self.tangled(class) { self.component(class) } else { self.family(class) };
+        let found: Vec<(usize, usize)> = objects
+            .into_iter()
+            .filter_map(|c| Some((c, self.method(c, &name)?)))
+            .filter(|(_, id)| self.canon(*id) == canon)
+            .collect();
         if self.strict {
             found.iter().try_for_each(|(_, id)| self.same_signature(canon, *id))?;
         }
-        let parts: Vec<(usize, String)> = found.into_iter().map(|(c, id)| (c, format!("self.{}({args})", self.impl_fn(id)))).collect();
-        let body = chain(parts, format!("self.{}({args})", self.impl_fn(canon)));
+        let parts: Vec<(usize, String)> = found.into_iter().map(|(c, id)| (c, format!("{on}{}({args})", self.impl_fn(id)))).collect();
+        let body = chain(parts, format!("{on}{}({args})", self.impl_fn(canon)));
         let ret = self.rust(&self.fact(&(Slot::Return, canon, String::new())));
         let head = std::iter::once("&self".to_string()).chain(head).collect::<Vec<_>>().join(", ");
         Ok(Some(format!("pub fn {}({head}) -> py::Res<{ret}> {{\n{body}\n}}\n", self.method_fn(canon))))
@@ -235,7 +455,7 @@ impl Gen {
             if exception {
                 // `e.args` holds the very objects that were passed, unless
                 // `super().__init__` puts its own arguments in their place
-                let replaced = self.args_replaced(init);
+                let replaced = self.args_replaced(class, init);
                 if !replaced {
                     let taken: Vec<String> = self.m.funcs[init].params.iter().map(|p| p.name.clone()).collect();
                     taken.iter().for_each(|p| self.hand_out(&local(init, p)));
@@ -287,7 +507,7 @@ impl Gen {
 
     /// Sets the fields of a dataclass base when `super().__init__` is called
     fn data_setter(&mut self, class: usize) -> Option<String> {
-        let wanted = self.m.classes.iter().any(|c| c.base == Some(class));
+        let wanted = self.m.classes.iter().any(|c| c.mro.iter().skip(1).any(|b| *b == class));
         let fields = self.data_fields(class).filter(|_| wanted)?;
         let mut head = vec!["&self".to_string()];
         let mut body = String::new();
@@ -302,6 +522,28 @@ impl Gen {
     }
 
     /// `self.method(...)` for the methods of the shared trait
+    fn with_inner(&self, class: usize, code: String) -> String {
+        match &self.class(class).builtin_base {
+            Some(base) => code.replace("__inner()", &format!("{}()", self.inner_fn(class, base))),
+            None => code,
+        }
+    }
+
+    /// The value of a built-in type that objects of `class` hold. One Rust
+    /// type may serve classes based on different ones
+    pub fn inner_fn(&self, class: usize, base: &str) -> String {
+        let one = |c: &usize| self.class(*c).builtin_base.as_deref().is_none_or(|b| b == base);
+        match self.component(class).iter().all(one) {
+            true => "__inner".to_string(),
+            false => format!("__inner_{base}"),
+        }
+    }
+
+    /// A class kept as a value
+    pub fn class_value_code(&self, class: usize) -> String {
+        format!("py::value(&py::ClassValue({class}, {:?}, {:?}))", self.class(class).name, crate::link::identity(&self.class(class).name))
+    }
+
     fn ask(&self, class: usize, method: &str) -> Option<String> {
         let id = self.method(class, method)?;
         Some(format!("py::must(self.{}())", self.method_fn(id)))
@@ -338,9 +580,9 @@ impl Gen {
                 .into_iter()
                 .map(|(owner, name)| format!("format!(\"{name}={{}}\", py::Py::repr(&self.{}().get()))", self.field_fn(owner, &name)))
                 .collect();
-            return format!("{{\nlet parts: Vec<String> = vec![{}];\nformat!(\"{{}}({{}})\", py::Object::class_name(self), parts.join(\", \"))\n}}", parts.join(", "));
+            return format!("{{\nlet parts: Vec<String> = vec![{}];\nformat!(\"{{}}({{}})\", {:?}, parts.join(\", \"))\n}}", parts.join(", "), self.class(class).qual);
         }
-        "format!(\"<__main__.{} object at 0x{:016X}>\", py::Object::class_name(self), py::Object::address(self))".to_string()
+        format!("format!(\"<__main__.{{}} object at 0x{{:016X}}>\", {:?}, py::Object::address(self))", self.class(class).qual)
     }
 
     fn str_of(&self, class: usize) -> String {
@@ -417,11 +659,39 @@ impl Gen {
         "py::Object::address(self) == py::Object::address(other)".to_string()
     }
 
+    /// Whether Python sets this class's `__hash__` to None: it says how it
+    /// compares for equality and not how it hashes
+    pub fn unhashable(&self, class: usize) -> bool {
+        let has = |c: usize, name: &str| {
+            let class = self.class(c);
+            class.methods.iter().any(|(n, _)| n == name) || class.attrs.iter().any(|(n, _, _)| n == name)
+        };
+        for c in self.lineage(class) {
+            if has(c, "__hash__") {
+                return false;
+            }
+            // a dataclass writes both into its class, and a subclass gets them
+            if self.class(c).data.as_ref().is_some_and(|d| d.unsafe_hash) {
+                return false;
+            }
+            if let Some(d) = self.class(c).data.as_ref().filter(|d| !d.no_eq) {
+                return !d.frozen;
+            }
+            if has(c, "__eq__") {
+                return true;
+            }
+        }
+        false
+    }
+
     fn hash_of(&self, class: usize) -> String {
+        if self.unhashable(class) {
+            return format!("panic!(\"TypeError: unhashable type: '{}'\")", self.class(class).name);
+        }
         if let Some(call) = self.ask(class, "__hash__") {
             return format!("py::Py::py_hash(&{call})");
         }
-        if self.class(class).data.as_ref().is_some_and(|d| d.frozen) {
+        if self.lineage(class).iter().any(|c| self.class(*c).data.as_ref().is_some_and(|d| d.frozen || d.unsafe_hash)) {
             let parts: String = self
                 .field_names(class)
                 .into_iter()
@@ -477,9 +747,9 @@ impl Gen {
 
     /// Whether this `__init__` is certain to lead to the built-in one, which
     /// takes the place of the arguments kept when the exception was made
-    fn args_replaced(&self, init: usize) -> bool {
-        let base = self.m.funcs[init].class.and_then(|c| self.class(c).base);
-        calls_base_init(self.m.funcs[init].body) && base.and_then(|c| self.method(c, "__init__")).is_none_or(|next| self.args_replaced(next))
+    fn args_replaced(&self, class: usize, init: usize) -> bool {
+        let next = self.m.funcs[init].class.and_then(|c| self.super_method(class, c, "__init__"));
+        calls_base_init(self.m.funcs[init].body) && next.is_none_or(|next| self.args_replaced(class, next))
     }
 
     /// What is kept here is also reached by code that does not know its type,
@@ -499,7 +769,7 @@ impl Gen {
             self.hand_out(&(Slot::Field, owner, name.to_string()));
             if let Some(holder) = self.attr_owner(class, name) {
                 self.hand_out(&(Slot::Attr, holder, name.to_string()));
-                let shared = format!("py::global(&{}, {name:?})?", self.attr_static(holder, name));
+                let shared = format!("{}?", self.class_slot(class, name)?);
                 return Some(format!("Ok(match self.{cell}().peek() {{ Some(v) => py::value(&v), None => py::value(&{shared}) }})"));
             }
             let class = self.class(class).name.clone();
@@ -507,7 +777,7 @@ impl Gen {
         }
         let owner = self.attr_owner(class, name)?;
         self.hand_out(&(Slot::Attr, owner, name.to_string()));
-        Some(format!("Ok(py::value(&py::global(&{}, {name:?})?))", self.attr_static(owner, name)))
+        Some(format!("Ok(py::value(&{}?))", self.class_slot(class, name)?))
     }
 
     fn call_of_method(&mut self, class: usize, name: &str) -> Option<String> {
@@ -550,20 +820,25 @@ impl Gen {
         let name = self.rust(&Ty::Class(root));
         let class_name = by_class(family, |c| format!("{:?}", self.class(c).name));
         let classes = by_class(family, |c| {
-            let mut names: Vec<String> = self.lineage(c).into_iter().map(|b| format!("{:?}", crate::link::identity(&self.class(b).name))).collect();
-            if let Some(base) = &self.class(c).exc_base {
-                names.push(format!("{base:?}"));
-            }
-            if let Some(base) = &self.class(c).builtin_base {
-                names.push(format!("{base:?}"));
-            }
+            let names: Vec<String> = self
+                .class(c)
+                .order
+                .iter()
+                .map(|e| match e {
+                    crate::mro::Entry::User(b) => format!("{:?}", crate::link::identity(&self.class(*b).name)),
+                    crate::mro::Entry::Builtin(b) => format!("{b:?}"),
+                })
+                .collect();
             format!("&[{}]", names.join(", "))
         });
-        let repr = by_class(family, |c| self.repr_of(c));
-        let text = by_class(family, |c| self.str_of(c));
-        let truth = by_class(family, |c| self.truth_of(c));
-        let equal = by_class(family, |c| self.equal_of(c));
-        let hash = by_class(family, |c| self.hash_of(c));
+        let repr = by_class(family, |c| self.with_inner(c, self.repr_of(c)));
+        let text = by_class(family, |c| self.with_inner(c, self.str_of(c)));
+        let truth = by_class(family, |c| self.with_inner(c, self.truth_of(c)));
+        let equal = by_class(family, |c| {
+            let made = self.equal_of(c);
+            self.with_inner(c, made)
+        });
+        let hash = by_class(family, |c| self.with_inner(c, self.hash_of(c)));
         let order = by_class(family, |c| self.order_of(c));
         let rich = by_class(family, |c| self.rich_of(c));
         let compares = by_class(family, |c| self.compares(c).to_string());
@@ -586,13 +861,17 @@ impl Gen {
                 call_arms.push_str(&format!("{m:?} => {},\n", chain(parts, none.to_string())));
             }
         }
-        let args = match self.class(root).exc_base {
-            Some(_) => "fn obj_args(&self) -> Vec<py::Value> {\nself.exc_args().get().iter().collect()\n}\n",
-            None => "",
+        let args = match family.iter().any(|c| self.class(*c).exc_base.is_some()) {
+            true => "fn obj_args(&self) -> Vec<py::Value> {\nself.exc_args().get().iter().collect()\n}\n",
+            false => "",
         };
+        let qualified = by_class(family, |c| format!("{:?}", format!("__main__.{}", self.class(c).qual)));
+        let kinds = by_class(family, |c| format!("Some(&{:?})", self.kinds_of(c)));
         let mut out = format!(
             "impl py::Object for {name} {{\n\
+             fn kinds(&self) -> Option<&'static [&'static str]> {{\n{kinds}\n}}\n\
              fn class_name(&self) -> &'static str {{\n{class_name}\n}}\n\
+             fn qualified_name(&self) -> &'static str {{\n{qualified}\n}}\n\
              fn classes(&self) -> &'static [&'static str] {{\n{classes}\n}}\n\
              fn address(&self) -> usize {{\nstd::rc::Rc::as_ptr(&self.0) as *const u8 as usize\n}}\n\
              fn obj_repr(&self) -> String {{\n{repr}\n}}\n\
@@ -624,8 +903,8 @@ impl Gen {
     /// The Rust type for a class without a base, and everything based on it
     pub fn class_code(&mut self, root: usize) -> R<String> {
         let name = self.rust(&Ty::Class(root));
-        let family = self.family(root);
-        let mut fields: Vec<(usize, String)> = self.fields.keys().filter(|(c, _)| family.contains(c)).cloned().collect();
+        let family = self.component(root);
+        let mut fields: Vec<(usize, String)> = self.fields.iter().filter(|((c, _), owner)| c == *owner && family.contains(c)).map(|(key, _)| key.clone()).collect();
         fields.sort();
         let mut slots = String::from("__class: u16,\n");
         let mut defaults = String::from("__class,\n");
@@ -638,30 +917,39 @@ impl Gen {
             defaults.push_str(&format!("{code}: Default::default(),\n"));
             inherent.push_str(&format!("pub fn {code}(&self) -> &py::Field<{ty}> {{\n&self.0.{code}\n}}\n"));
         }
-        if let Some(library) = self.class(root).library {
+        let libraries: Vec<&str> = family.iter().filter_map(|c| self.class(*c).library).collect();
+        if let Some(library) = libraries.first().copied() {
+            if libraries.iter().any(|other| (*other == "thread") != (library == "thread")) {
+                return no(0, format!("threads and request handlers joined by inheritance, as with {}", self.class(root).name));
+            }
             let kind = if library == "thread" { "py::thread::Thread" } else { "py::server::Handler" };
             slots.push_str(&format!("__library: {kind},\n"));
             defaults.push_str("__library: Default::default(),\n");
             inherent.push_str(&format!("pub fn __library(&self) -> &{kind} {{\n&self.0.__library\n}}\n"));
         }
-        if self.class(root).exc_base.is_some() {
+        if family.iter().any(|c| self.class(*c).exc_base.is_some()) {
             slots.push_str("__exc: py::Field<py::Tup<py::Value>>,\n");
             defaults.push_str("__exc: Default::default(),\n");
             inherent.push_str("pub fn exc_args(&self) -> &py::Field<py::Tup<py::Value>> {\n&self.0.__exc\n}\n");
         }
-        if let Some(base) = self.class(root).builtin_base.clone() {
+        let mut inner: Vec<String> = family.iter().filter_map(|c| self.class(*c).builtin_base.clone()).collect();
+        inner.sort();
+        inner.dedup();
+        for base in &inner {
             let (fty, def) = match base.as_str() {
                 "str" => ("py::Field<py::Str>", "Default::default()"),
                 "int" => ("py::Field<i64>", "Default::default()"),
                 "dict" => ("py::Dict<py::Value, py::Value>", "py::Dict::new(vec![])"),
                 _ => ("py::List<py::Value>", "py::List::new(vec![])"),
             };
-            slots.push_str(&format!("__inner: {fty},\n"));
-            defaults.push_str(&format!("__inner: {def},\n"));
-            inherent.push_str(&format!("pub fn __inner(&self) -> &{fty} {{\n&self.0.__inner\n}}\n"));
+            let slot = if inner.len() > 1 { format!("__inner_{base}") } else { "__inner".to_string() };
+            slots.push_str(&format!("{slot}: {fty},\n"));
+            defaults.push_str(&format!("{slot}: {def},\n"));
+            inherent.push_str(&format!("pub fn {slot}(&self) -> &{fty} {{\n&self.0.{slot}\n}}\n"));
         }
         for class in &family {
-            inherent.push_str(&self.constructor(*class));
+            let made = self.constructor(*class);
+            inherent.push_str(&self.with_inner(*class, made));
             if self.class(*class).data.is_some() {
                 inherent.push_str(&self.data_setter(*class).unwrap_or_default());
             }
@@ -669,6 +957,9 @@ impl Gen {
             for (i, (key, id)) in methods.iter().enumerate() {
                 // A later definition of the same name replaces an earlier one
                 if methods[i + 1..].iter().any(|(k, _)| k == key) {
+                    continue;
+                }
+                if self.m.copies.contains_key(id) && !self.used_copies.borrow().contains(id) {
                     continue;
                 }
                 inherent.push_str(&self.method_code(*id)?);
@@ -800,4 +1091,24 @@ fn sets(target: &Expr, path: &str) -> bool {
         Expr::Tuple(t) => t.elts.iter().any(|x| sets(x, path)),
         _ => dotted(target).as_deref() == Some(path),
     }
+}
+
+/// The method an operator used in place looks for first
+pub fn in_place_name(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "+" => "__iadd__",
+        "-" => "__isub__",
+        "*" => "__imul__",
+        "@" => "__imatmul__",
+        "/" => "__itruediv__",
+        "//" => "__ifloordiv__",
+        "%" => "__imod__",
+        "**" => "__ipow__",
+        "&" => "__iand__",
+        "|" => "__ior__",
+        "^" => "__ixor__",
+        "<<" => "__ilshift__",
+        ">>" => "__irshift__",
+        _ => return None,
+    })
 }
