@@ -809,13 +809,13 @@ pub fn bytes_call(data: &Bytes, name: &str, args: &[Value]) -> Res<Value> {
         "partition" => three(data.partition(&part(0)?, false)?),
         "rpartition" => three(data.partition(&part(0)?, true)?),
         "join" => data.join(arg(0)?.iter()?.map(|x| Bytes::from_value(&x)).collect::<Res<Vec<Bytes>>>()?.into_iter()).to_value(),
-        "splitlines" => data.splitlines(args.first().is_some_and(Value::truthy)).to_value(),
+        "splitlines" => data.splitlines(args.first().is_some_and(Value::truthy)).into_value(),
         "zfill" => data.zfill(int(0, 0)?).to_value(),
         "expandtabs" => data.expandtabs(int(0, 8)?).to_value(),
         "hex" => data.hex(args.first().map(Str::from_value).transpose()?.as_ref())?.to_value(),
         "decode" => data.decode(&text_or(args, 0, "utf-8")?, &text_or(args, 1, "strict")?)?.to_value(),
-        "split" => data.split(maybe(0)?.as_ref(), int(1, -1)?)?.to_value(),
-        "rsplit" => data.rsplit(maybe(0)?.as_ref(), int(1, -1)?)?.to_value(),
+        "split" => data.split(maybe(0)?.as_ref(), int(1, -1)?)?.into_value(),
+        "rsplit" => data.rsplit(maybe(0)?.as_ref(), int(1, -1)?)?.into_value(),
         "ljust" | "rjust" | "center" => {
             let fill = maybe(1)?.unwrap_or_else(|| b(b" "));
             let align = match name {

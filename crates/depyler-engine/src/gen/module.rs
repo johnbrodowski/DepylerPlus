@@ -70,9 +70,11 @@ impl Gen {
             header: false,
             drain: false,
             generators,
+            walks: false,
             warnings: Vec::new(),
             layer,
             breaks: Vec::new(),
+            annotated: HashMap::new(),
         }
     }
 

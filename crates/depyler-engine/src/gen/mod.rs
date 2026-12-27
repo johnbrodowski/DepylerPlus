@@ -165,10 +165,14 @@ pub struct Gen {
     pub drain: bool,
     /// The program has generator functions
     pub generators: bool,
+    /// A loop walks a dict or set live, which can end with an error
+    pub walks: bool,
     pub warnings: Vec<Unsupported>,
     pub layer: Option<std::rc::Rc<crate::layer::Layer>>,
     /// What is certain at each `break` of the loops being written
     pub breaks: Vec<Vec<Option<HashSet<String>>>>,
+    /// The type of each annotation read so far
+    pub annotated: HashMap<usize, Ty>,
 }
 
 impl Gen {
@@ -192,6 +196,7 @@ impl Gen {
 
     pub fn fix(&mut self, key: Key, ty: Ty) {
         if self.fixed.insert(key.clone()) {
+            let ty = self.t.hold(&ty);
             self.facts.insert(key, ty);
             self.t.changed = true;
         }
@@ -205,6 +210,7 @@ impl Gen {
             return;
         }
         let new = self.t.join(&old, ty);
+        let new = self.t.hold(&new);
         if self.full(&new) != self.full(&old) {
             self.t.changed = true;
         }

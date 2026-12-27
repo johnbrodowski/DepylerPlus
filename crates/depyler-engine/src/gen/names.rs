@@ -167,8 +167,21 @@ impl Gen {
         }
     }
 
-    /// The type an annotation stands for
+    /// The type an annotation stands for. It stays the same one place for every
+    /// pass, so that what is learned about it is kept
     pub fn annotation(&mut self, e: X) -> R<Ty> {
+        let site = e as *const Expr as usize;
+        if let Some(ty) = self.annotated.get(&site) {
+            return Ok(ty.clone());
+        }
+        let written = self.written_type(e)?;
+        let held = self.t.hold(&written);
+        self.t.declare(&held);
+        self.annotated.insert(site, held.clone());
+        Ok(held)
+    }
+
+    fn written_type(&mut self, e: X) -> R<Ty> {
         match e {
             Expr::Constant(c) => match &c.value {
                 Constant::None => Ok(Ty::None),

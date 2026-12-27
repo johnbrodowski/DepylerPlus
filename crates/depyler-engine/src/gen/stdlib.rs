@@ -71,7 +71,12 @@ impl Gen {
         if !self.prints_as_python(&from) {
             return self.no(0, format!("passing a value of type {} here", self.show(&from)));
         }
-        Ok(if from == Ty::Any { made.own() } else { self.to_any(made, &from).code })
+        Ok(match from {
+            Ty::Any => made.own(),
+            // only read while it is passed, so a typed container stays as it is
+            _ if super::convert::holds_mutable(&from) => self.look(made)?.code,
+            _ => self.to_any(made, &from).code,
+        })
     }
 
     pub(super) fn prints_as_python(&self, ty: &Ty) -> bool {

@@ -17,7 +17,9 @@ impl Gen {
             (Ty::VTuple(a), Ty::VTuple(b)) | (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) | (Ty::Deque(a), Ty::Deque(b)) => {
                 self.fits(&a, &b)
             }
-            (Ty::Set(a) | Ty::Iter(a) | Ty::VTuple(a) | Ty::Deque(a), Ty::List(b)) | (Ty::List(a), Ty::Iter(b)) => self.fits(&a, &b),
+            // a set or a deque kept in a list's place would have to be copied
+            // and would then behave as a list, so the place becomes "any"
+            (Ty::Iter(a) | Ty::VTuple(a), Ty::List(b)) | (Ty::List(a), Ty::Iter(b)) => self.fits(&a, &b),
             (Ty::Dict(k, v), Ty::Dict(k2, v2)) => self.fits(&k, &k2) && self.fits(&v, &v2),
             (Ty::Iter(a), Ty::Iter(b)) => self.fits(&a, &b),
             (Ty::Class(a), Ty::Class(b)) => self.root(a) == self.root(b),
@@ -49,6 +51,10 @@ impl Gen {
         let (from, to) = (self.full(&e.ty), self.full(to));
         if from == to || from == Ty::Never {
             return Ok(e);
+        }
+        // Where the two are written the same, the value is taken as it is
+        if holds_mutable(&from) && holds_mutable(&to) && self.rust(&from) == self.rust(&to) {
+            return Ok(E { ty: to, ..e });
         }
         let done = |code: String| Ok(E::atom(code, to.clone()));
         match (&from, &to) {
@@ -99,26 +105,30 @@ impl Gen {
             }
             (Ty::List(a), Ty::List(b)) | (Ty::Set(a), Ty::Set(b)) => {
                 let each = self.item_closure(a, b)?;
-                done(self.up(&format!("{}.convert({each})", e.head())))
+                done(self.up(&format!("{}.convert({each})", owned(&e))))
             }
             (Ty::Dict(k, v), Ty::Dict(k2, v2)) => {
                 let pair = |a: &Ty, b: &Ty| Ty::Tuple(vec![a.clone(), b.clone()]);
                 let each = self.item_closure(&pair(k, v), &pair(k2, v2))?;
-                done(self.up(&format!("{}.convert({each})", e.head())))
+                done(self.up(&format!("{}.convert({each})", owned(&e))))
             }
             (Ty::Set(a) | Ty::Iter(a) | Ty::VTuple(a) | Ty::Deque(a), Ty::List(b)) => {
-                let made = E::atom(format!("py::List::collect({}.iter())", e.head()), list((**a).clone()));
-                let made = if matches!(from, Ty::Iter(_)) {
-                    let left = self.up(&format!("{}.rest()", e.head()));
-                    E { code: format!("py::List::collect({left}.into_iter())"), ..made }
-                } else {
-                    made
+                // a list made from one of these is another object, which
+                // nobody can tell only when nothing else holds the first
+                let code = match &from {
+                    Ty::Set(_) | Ty::Deque(_) => format!("py::List::collect({}.unshared().iter())", owned(&e)),
+                    Ty::Iter(_) => {
+                        let left = self.up(&format!("{}.unshared().rest()", owned(&e)));
+                        format!("py::List::collect({left}.into_iter())")
+                    }
+                    _ => format!("py::List::collect({}.iter())", e.head()),
                 };
-                self.coerce(made, &list((**b).clone()))
+                self.coerce(E::atom(code, list((**a).clone())), &list((**b).clone()))
             }
+            // read one at a time as they are asked for, so that changes are seen
             (Ty::List(a), Ty::Iter(b)) => {
-                let items = self.convert_items(format!("{}.iter()", e.head()), a, b)?;
-                done(format!("py::Iter::new({items})"))
+                let made = format!("py::Iter::over({}.iter())", owned(&e));
+                self.coerce(E::atom(made, Ty::Iter(a.clone())), &Ty::Iter(b.clone()))
             }
             // taken one at a time still, each value changed as it comes
             (Ty::Iter(a), Ty::Iter(b)) => {
@@ -174,9 +184,21 @@ impl Gen {
             Ty::List(t) if **t == Ty::Any => format!("py::Value::List({})", e.own()),
             Ty::VTuple(t) if **t == Ty::Any => format!("py::Value::Tuple({})", e.own()),
             Ty::Dict(k, v) if **k == Ty::Any && **v == Ty::Any => format!("py::Value::Dict({})", e.own()),
+            // handed over: a container that only this holds can be rebuilt
+            _ if holds_mutable(from) => format!("py::give({})", owned(&e)),
             _ => format!("py::value({})", e.by_ref()),
         };
         E::atom(code, Ty::Any)
+    }
+
+    /// `e` as a value of unknown type for a receiver that only reads it while
+    /// it is passed, as `json.dumps` does: a typed container stays as it is
+    pub fn look(&mut self, e: E) -> R<E> {
+        let from = self.full(&e.ty);
+        if holds_mutable(&from) {
+            return Ok(E::atom(format!("py::look({})", e.by_ref()), Ty::Any));
+        }
+        self.coerce(e, &Ty::Any)
     }
 
     /// A type in Python's words, for messages
@@ -208,4 +230,17 @@ impl Gen {
             Ty::Ext(path) => path,
         }
     }
+}
+
+/// Whether a value of this type is, or has inside, something that can change
+/// and is not an object of a class
+pub fn holds_mutable(ty: &Ty) -> bool {
+    matches!(ty, Ty::List(_) | Ty::Set(_) | Ty::Dict(..) | Ty::Deque(_) | Ty::Iter(_))
+        || matches!(ty, Ty::Tuple(_) | Ty::VTuple(_) | Ty::Opt(_)) && ty.children().into_iter().any(holds_mutable)
+}
+
+/// The value of `e` with a handle of its own
+fn owned(e: &E) -> String {
+    let own = e.own();
+    if e.kind == Kind::Low { format!("({own})") } else { own }
 }

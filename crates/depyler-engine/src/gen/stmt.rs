@@ -463,6 +463,16 @@ impl Gen {
         }
     }
 
+    /// A temporary that is assigned from once and then let go of. A container
+    /// is moved out of it, so that it arrives with nothing else holding it
+    fn spent(&self, temp: String, ty: &Ty) -> E {
+        if super::convert::holds_mutable(&self.full(ty)) {
+            E::atom(temp, ty.clone())
+        } else {
+            E::place(temp, ty.clone())
+        }
+    }
+
     fn unpack(&mut self, elts: &'static [Expr], value: E, offset: u32) -> R<String> {
         let star = elts.iter().position(|e| matches!(e, Expr::Starred(_)));
         let ty = self.t.see(&value.ty);
@@ -473,9 +483,13 @@ impl Gen {
                 let comma = if names.len() == 1 { "," } else { "" };
                 out = format!("let ({}{comma}) = {};\n", names.join(", "), value.own());
                 for ((e, name), t) in elts.iter().zip(names).zip(items) {
-                    out.push_str(&self.assign_to(e, E::place(name.clone(), t.clone()))?);
+                    let from = self.spent(name.clone(), t);
+                    let moved = from.kind == Kind::Atom;
+                    out.push_str(&self.assign_to(e, from)?);
                     out.push('\n');
-                    out.push_str(&self.let_go(&name, t));
+                    if !moved {
+                        out.push_str(&self.let_go(&name, t));
+                    }
                 }
                 return Ok(out);
             }
@@ -534,9 +548,13 @@ impl Gen {
         for e in elts {
             let v = self.temp("v");
             out.push_str(&format!("let {v} = {it}.next().unwrap();\n"));
-            out.push_str(&self.assign_to(e, E::place(v.clone(), one.clone()))?);
+            let from = self.spent(v.clone(), &one);
+            let moved = from.kind == Kind::Atom;
+            out.push_str(&self.assign_to(e, from)?);
             out.push('\n');
-            out.push_str(&self.let_go(&v, &one));
+            if !moved {
+                out.push_str(&self.let_go(&v, &one));
+            }
         }
         out.push_str(&format!("drop({it});\n"));
         Ok(out)
@@ -580,6 +598,23 @@ impl Gen {
                 let items = self.iter_as(value, &t)?;
                 format!("{}.update({items});", cur.head())
             }
+            (Ty::List(_), "*") => {
+                let times = self.as_type(value, &Ty::Int)?;
+                format!("{}.repeat({});", cur.head(), typed(&times))
+            }
+            (Ty::Set(_), "&" | "-" | "^") => {
+                let other = self.as_type(value, &cur.ty.clone())?;
+                let method = match op {
+                    "&" => "intersection_update",
+                    "-" => "difference_update",
+                    _ => "symmetric_difference_update",
+                };
+                format!("{{ let other = {}; {}.{method}(&other); }}", other.own(), cur.head())
+            }
+            (Ty::Opt(inner), _) if matches!(self.t.see(&inner), Ty::List(_) | Ty::Set(_) | Ty::Dict(..) | Ty::Deque(_)) => {
+                let some = self.up(&format!("py::some({})", cur.own()));
+                return self.in_place(&E::atom(some, *inner), op, value);
+            }
             (Ty::Dict(..), "|") => {
                 let other = self.as_type(value, &cur.ty.clone())?;
                 format!("{}.update({}.items());", cur.head(), other.head())
@@ -595,6 +630,17 @@ impl Gen {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// The new value of `x <op>= y` when it is not simply changed above. A
+    /// value of unknown type may turn out to be a list or a set, which Python
+    /// changes where it is rather than making another
+    fn augmented(&mut self, op: &str, cur: E, other: E, offset: u32) -> R<E> {
+        if self.t.see(&cur.ty) != Ty::Any {
+            return self.binop(op, cur, other, offset);
+        }
+        let other = self.coerce(other, &Ty::Any)?;
+        Ok(E::atom(self.up(&format!("py::augmented({op:?}, {}, {})", cur.by_ref(), other.by_ref())), Ty::Any))
     }
 
     /// Give an object a name so that it is only worked out once
@@ -617,7 +663,7 @@ impl Gen {
                     return Ok(code);
                 }
                 let other = self.value(&x.value)?;
-                let made = self.binop(op, cur, other, offset)?;
+                let made = self.augmented(op, cur, other, offset)?;
                 self.assign_name(name, made, offset, false)
             }
             Expr::Attribute(a) => {
@@ -628,7 +674,7 @@ impl Gen {
                     return Ok(first + &code);
                 }
                 let other = self.value(&x.value)?;
-                let made = self.binop(op, cur, other, offset)?;
+                let made = self.augmented(op, cur, other, offset)?;
                 let v = self.temp("v");
                 let set = self.assign_attr(obj, a.attr.as_str(), E::place(v.clone(), made.ty.clone()), offset)?;
                 Ok(format!("{first}let {v} = {};\n{set}", typed(&made)))
@@ -660,7 +706,7 @@ impl Gen {
                     return Ok(first + &code);
                 }
                 let other = self.value(&x.value)?;
-                let made = self.binop(op, cur, other, offset)?;
+                let made = self.augmented(op, cur, other, offset)?;
                 let v = self.temp("v");
                 let value = E::place(v.clone(), made.ty.clone());
                 let put = match self.t.see(&obj.ty) {
@@ -909,7 +955,9 @@ impl Gen {
             return Ok((pattern, String::new()));
         }
         let v = self.temp("item");
-        let first = self.assign_to(target, E::place(v.clone(), self.t.see(item)))?;
+        let item = self.t.see(item);
+        let from = self.spent(v.clone(), &item);
+        let first = self.assign_to(target, from)?;
         Ok((v, first + "\n"))
     }
 

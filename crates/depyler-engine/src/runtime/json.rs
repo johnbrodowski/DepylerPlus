@@ -89,7 +89,8 @@ impl Writer {
                 })?;
             }
             other => {
-                let text = format!("Object of type {} is not JSON serializable", other.type_name());
+                let name = other.type_name();
+                let text = format!("Object of type {} is not JSON serializable", name.trim_start_matches("collections."));
                 return Err(Exc::new("TypeError", &text));
             }
         }

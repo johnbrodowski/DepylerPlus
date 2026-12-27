@@ -1,0 +1,21 @@
+{
+  "ticket": "DEPYLER-ENGINE-ALIAS",
+  "title": "A mutable value that becomes a value of unknown type, or comes back, is the same object",
+  "requires": [
+    "A list, dict, set, deque or iterator passes between a place whose type is known and a place whose type is not: an argument, a return value, an attribute, an item of a container, a closure, a generator, a default value, or an isinstance branch"
+  ],
+  "ensures": [
+    "A change made through either name is seen through the other, as in Python",
+    "Where the two places would need two different representations, type inference gives every container that may be the same object one representation that can be seen as unknown, including containers whose types come from annotations and from support functions",
+    "Where one representation cannot be had, the converter refuses the program, or the converted program stops with a message before using a copy",
+    "A copy is made only when nothing else holds the value being copied, or when the receiver only reads it while it is being passed (json.dumps, pickle.dump, logging arguments, membership tests)",
+    "An augmented assignment on a list, set or dict changes it in place, whether or not its type is known",
+    "A program whose types are all known at conversion time converts to code that runs as fast as before; examples/mini_sql.py prints what Python prints and is no slower"
+  ],
+  "invariants": [
+    "No silent copy of a mutable value",
+    "No silent wrong output: the converted program prints what Python prints, or it is refused or stops with a message",
+    "No special case for any test program or library"
+  ],
+  "verification": "cargo test --offline -j 3 -p depyler-engine -- --test-threads 3, with programs/p32_shared_unknown and the test a_shared_value_is_never_copied; convert, build, run and time examples/mini_sql.py before and after"
+}

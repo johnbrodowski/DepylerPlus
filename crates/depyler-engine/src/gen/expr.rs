@@ -323,7 +323,7 @@ impl Gen {
             (Ty::List(_), Ty::List(_)) | (Ty::VTuple(_), Ty::VTuple(_)) if op == "+" => {
                 let ty = self.t.join(&l.ty, &r.ty);
                 let (l, r) = (self.coerce(l, &ty)?, self.coerce(r, &ty)?);
-                Ok(E::atom(format!("{}.plus({})", l.head(), r.by_ref()), ty))
+                Ok(E::atom(format!("{}.plus({})", l.head(), r.by_ref()), self.t.fresh(&ty)))
             }
             (Ty::List(_), Ty::Int) | (Ty::VTuple(_), Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), l.ty.clone())),
             (Ty::Int, Ty::List(_)) | (Ty::Int, Ty::VTuple(_)) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), r.ty.clone())),
@@ -353,11 +353,11 @@ impl Gen {
                     "-" => "difference",
                     _ => "symmetric_difference",
                 };
-                Ok(E::atom(format!("{}.{name}({})", l.head(), r.by_ref()), ty))
+                Ok(E::atom(format!("{}.{name}({})", l.head(), r.by_ref()), self.t.fresh(&ty)))
             }
             (Ty::Dict(..), Ty::Dict(..)) if op == "|" => {
                 let ty = self.t.join(&l.ty, &r.ty);
-                Ok(E::atom(format!("{{ let d = {}.copy(); d.update({}.items()); d }}", l.head(), r.head()), ty))
+                Ok(E::atom(format!("{{ let d = {}.copy(); d.update({}.items()); d }}", l.head(), r.head()), self.t.fresh(&ty)))
             }
             (Ty::Native("path"), Ty::Str | Ty::Native("path")) if op == "/" => {
                 Ok(E::atom(format!("{}.join({})", l.head(), r.by_ref()), lt))
@@ -794,10 +794,9 @@ impl Gen {
                     let l = self.coerce(l, &item)?;
                     format!("{}.has({})", r.head(), typed_ref(&l))
                 } else {
-                    let l = self.coerce(l, &Ty::Any)?;
+                    let l = self.look(l)?;
                     let v = self.temp("v");
-                    let iter = if matches!(seen, Ty::Dict(..)) { "iter()" } else { "iter()" };
-                    format!("{{ let {v} = {}; {}.{iter}.any(|x| py::eq(&py::value(&x), &{v})) }}", l.own(), r.head())
+                    format!("{{ let {v} = {}; {}.iter().any(|x| py::eq(&py::look(&x), &{v})) }}", l.own(), r.head())
                 }
             }
             (Ty::Tuple(items), _) => {
@@ -1213,7 +1212,7 @@ impl Gen {
             return self.no(offset, format!("a slice of {}", self.show(&seen)));
         }
         let (a, b, c) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?, self.bound(s.step.as_deref())?);
-        Ok(E::atom(self.up(&format!("{}.slice({a}, {b}, {c})", obj.head())), seen))
+        Ok(E::atom(self.up(&format!("{}.slice({a}, {b}, {c})", obj.head())), self.t.fresh(&seen)))
     }
 
     // -------------------------------------------------------- displays ----
@@ -1412,9 +1411,10 @@ impl Gen {
         let label = if label.is_empty() { String::new() } else { format!("'{label}: ") };
         Ok(format!("{label}for {pattern} in {items} {{ {first}{} }}{}", body?, self.check_generator()))
     }
-    /// Written after a loop: raise what stopped a generator inside it
+    /// Written after a loop: raise what stopped a generator, or the walk over
+    /// a dict or set, inside it
     pub fn check_generator(&self) -> String {
-        if self.generators {
+        if self.generators || self.walks {
             format!("\n{};", self.up("py::pending()"))
         } else {
             String::new()

@@ -103,11 +103,41 @@ impl Ty {
     }
 }
 
+/// A container whose annotation says it holds `int`, and one that says `float`
+const SAYS_INT: u8 = 1;
+const SAYS_FLOAT: u8 = 2;
+
+fn said(ty: &Ty) -> u8 {
+    match ty {
+        Ty::Int => SAYS_INT,
+        Ty::Float => SAYS_FLOAT,
+        Ty::Opt(t) | Ty::VTuple(t) => said(t),
+        Ty::Tuple(items) => items.iter().fold(0, |all, t| all | said(t)),
+        _ => 0,
+    }
+}
+
+/// Whether one type has a float where the other has an int. Containers inside
+/// are not looked at: they are combined, and so asked about, on their own
+fn whole_and_float(a: &Ty, b: &Ty) -> bool {
+    use Ty::*;
+    match (a, b) {
+        (Int, Float) | (Float, Int) => true,
+        (Opt(x), Opt(y)) | (VTuple(x), VTuple(y)) => whole_and_float(x, y),
+        (Opt(x), y) | (y, Opt(x)) => whole_and_float(x, y),
+        (Tuple(x), Tuple(y)) => x.iter().zip(y).any(|(p, q)| whole_and_float(p, q)),
+        (Tuple(x), VTuple(y)) | (VTuple(y), Tuple(x)) => x.iter().any(|p| whole_and_float(p, y)),
+        _ => false,
+    }
+}
+
 /// What is known about the element types of containers
 #[derive(Default)]
 pub struct Types {
     links: Vec<Option<usize>>,
     known: Vec<Ty>,
+    /// What annotations say each container holds
+    says: Vec<u8>,
     sites: HashMap<(usize, usize), usize>,
     /// Parent class of each class
     pub parents: Vec<Option<usize>>,
@@ -122,10 +152,9 @@ impl Types {
         if let Some(var) = self.sites.get(&(site, part)) {
             return Ty::Var(self.root(*var));
         }
-        self.links.push(None);
-        self.known.push(Ty::Unknown);
-        self.sites.insert((site, part), self.known.len() - 1);
-        Ty::Var(self.known.len() - 1)
+        let var = self.new_var(Ty::Unknown);
+        self.sites.insert((site, part), var);
+        Ty::Var(var)
     }
     fn root(&self, mut var: usize) -> usize {
         while let Some(next) = self.links[var] {
@@ -133,12 +162,82 @@ impl Types {
         }
         var
     }
+    /// The type as it is stored: every part of a container is a variable, so
+    /// that the container can still turn into one of "any". Containers that may
+    /// be the same object then share their variables and change together
+    pub fn hold(&mut self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::List(t) => Ty::List(Box::new(self.cell(t))),
+            Ty::Set(t) => Ty::Set(Box::new(self.cell(t))),
+            Ty::Deque(t) => Ty::Deque(Box::new(self.cell(t))),
+            Ty::Iter(t) => Ty::Iter(Box::new(self.cell(t))),
+            Ty::Dict(k, v) => dict(self.cell(k), self.cell(v)),
+            other => other.map(&mut |t| self.hold(t)),
+        }
+    }
+    fn cell(&mut self, ty: &Ty) -> Ty {
+        if let Ty::Var(_) = ty {
+            return ty.clone();
+        }
+        let ty = self.hold(ty);
+        Ty::Var(self.new_var(ty))
+    }
+    fn new_var(&mut self, ty: Ty) -> usize {
+        self.links.push(None);
+        self.known.push(ty);
+        self.says.push(0);
+        self.known.len() - 1
+    }
+    /// Note what an annotation says its containers hold
+    pub fn declare(&mut self, ty: &Ty) {
+        if let Ty::Var(v) = ty {
+            let root = self.root(*v);
+            let known = self.known[root].clone();
+            self.says[root] |= said(&known);
+            self.declare(&known);
+        } else {
+            ty.children().into_iter().for_each(|t| self.declare(t));
+        }
+    }
+    /// The type of a copy: a container of its own, holding the same items
+    pub fn fresh(&self, ty: &Ty) -> Ty {
+        match ty {
+            Ty::List(t) => list(self.see(t)),
+            Ty::Set(t) => Ty::Set(Box::new(self.see(t))),
+            Ty::Deque(t) => Ty::Deque(Box::new(self.see(t))),
+            Ty::Dict(k, v) => dict(self.see(k), self.see(v)),
+            other => other.clone(),
+        }
+    }
     fn bind(&mut self, var: usize, ty: Ty) {
-        let ty = if self.mentions(&ty, var) { Ty::Any } else { ty };
+        if self.mentions(&ty, var) {
+            self.collapse(var, var, vec![ty]);
+            return;
+        }
+        let ty = self.hold(&ty);
         if self.full(&self.known[var]) != self.full(&ty) {
             self.changed = true;
         }
         self.known[var] = ty;
+    }
+    /// A container that would be inside itself, as in a function given both a
+    /// list and one of its rows, can only be one of "any". `y` becomes `x`
+    fn collapse(&mut self, x: usize, y: usize, mut parts: Vec<Ty>) -> Ty {
+        // emptied first, so that nothing walked below leads back here
+        for var in [x, y] {
+            let old = std::mem::replace(&mut self.known[var], Ty::Any);
+            if old != Ty::Any {
+                self.changed = true;
+                parts.push(old);
+            }
+        }
+        if x != y {
+            self.links[y] = Some(x);
+            self.says[x] |= self.says[y];
+            self.changed = true;
+        }
+        parts.iter().for_each(|t| self.escape(t));
+        Ty::Var(self.root(x))
     }
     fn mentions(&self, ty: &Ty, var: usize) -> bool {
         match ty {
@@ -173,10 +272,26 @@ impl Types {
                 let (x, y) = (self.root(*x), self.root(*y));
                 if x != y {
                     let (tx, ty) = (self.known[x].clone(), self.known[y].clone());
-                    let both = self.join(&tx, &ty);
+                    if self.mentions(&tx, y) || self.mentions(&ty, x) {
+                        return self.collapse(x, y, Vec::new());
+                    }
+                    // ints in one object with floats have to stay ints, unless
+                    // all that is declared is that they are floats
+                    let says = self.says[x] | self.says[y];
+                    let both = if says != SAYS_FLOAT && whole_and_float(&tx, &ty) {
+                        self.escape(&tx);
+                        self.escape(&ty);
+                        Ty::Any
+                    } else {
+                        self.join(&tx, &ty)
+                    };
                     let (x, y) = (self.root(x), self.root(y));
                     if x != y {
+                        if self.mentions(&self.known[x], y) || self.mentions(&self.known[y], x) || self.mentions(&both, x) || self.mentions(&both, y) {
+                            return self.collapse(x, y, vec![both]);
+                        }
                         self.links[y] = Some(x);
+                        self.says[x] |= self.says[y];
                         self.changed = true;
                     }
                     self.bind(x, both);
@@ -185,8 +300,18 @@ impl Types {
             }
             (Ty::Var(x), other) | (other, Ty::Var(x)) => {
                 let x = self.root(*x);
+                if self.mentions(other, x) {
+                    return self.collapse(x, x, vec![other.clone()]);
+                }
                 let known = self.known[x].clone();
-                let both = self.join(&known, other);
+                // where `int` is declared, a float is kept apart from the ints
+                let both = if self.says[x] & SAYS_INT != 0 && whole_and_float(&known, other) {
+                    self.escape(&known);
+                    self.escape(other);
+                    Ty::Any
+                } else {
+                    self.join(&known, other)
+                };
                 let x = self.root(x);
                 self.bind(x, both);
                 Ty::Var(x)
@@ -271,7 +396,12 @@ impl Types {
         use Ty::*;
         match (from, to) {
             (Var(_), _) | (_, Var(_)) => drop(self.merge(from, to)),
+            // In either direction: a value and the place it goes to are the
+            // same object. What is still unknown at the end counts as "any"
             (_, Any) => self.escape(from),
+            (Any, _) => self.escape(to),
+            (_, Unknown) if self.settled => self.escape(from),
+            (Unknown, _) if self.settled => self.escape(to),
             (Opt(x), y) | (y, Opt(x)) if !matches!(y, None | Any | Unknown) => {
                 let y = if let Opt(inner) = y { &**inner } else { y };
                 self.flow(&x.clone(), &y.clone())

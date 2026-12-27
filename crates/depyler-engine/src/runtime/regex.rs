@@ -696,9 +696,9 @@ impl Object for Pattern {
             "search" => self.search(&text(0)?).to_value(),
             "match" => self.match_(&text(0)?).to_value(),
             "fullmatch" => self.fullmatch(&text(0)?).to_value(),
-            "findall" => self.findall(&text(0)?).to_value(),
-            "finditer" => self.finditer(&text(0)?).to_value(),
-            "split" => self.split(&text(0)?, int(1)?).to_value(),
+            "findall" => self.findall(&text(0)?).into_value(),
+            "finditer" => self.finditer(&text(0)?).into_value(),
+            "split" => self.split(&text(0)?, int(1)?).into_value(),
             _ => {
                 if matches!(args.first(), Some(Value::Func(_))) {
                     cannot("Pattern.sub with a function on a value of unknown type");
@@ -826,8 +826,8 @@ impl Object for Match {
                 let at = if name == "start" { self.start(&group(0))? } else { self.end(&group(0))? };
                 at.to_value()
             }
-            "groups" if args.is_empty() => self.groups().to_value(),
-            "groupdict" if args.is_empty() => self.groupdict().to_value(),
+            "groups" if args.is_empty() => self.groups().into_value(),
+            "groupdict" if args.is_empty() => self.groupdict().into_value(),
             _ => cannot(&format!("Match.{name} with these arguments on a value of unknown type")),
         })
     }
@@ -921,11 +921,11 @@ impl Object for BytesPattern {
         Ok(match name {
             "split" => {
                 check_count(name, &args, 2)?;
-                self.split(&data(0)?, args.get(1).map_or(Ok(0), i64::from_value)?)?.to_value()
+                self.split(&data(0)?, args.get(1).map_or(Ok(0), i64::from_value)?)?.into_value()
             }
             "findall" => {
                 check_count(name, &args, 1)?;
-                self.findall(&data(0)?)?.to_value()
+                self.findall(&data(0)?)?.into_value()
             }
             _ => cannot(&format!("Pattern.{name} of a bytes pattern on a value of unknown type")),
         })
