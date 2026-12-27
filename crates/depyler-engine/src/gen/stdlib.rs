@@ -42,7 +42,7 @@ enum Reach {
 impl Gen {
     /// The arguments of a call in the order the function names its parameters.
     /// Only the first `positional` of them may be given without their names.
-    fn slots<'a>(&self, g: &'a Given, what: &str, names: &[&str], positional: usize) -> R<Vec<Option<&'a Arg>>> {
+    pub(super) fn slots<'a>(&self, g: &'a Given, what: &str, names: &[&str], positional: usize) -> R<Vec<Option<&'a Arg>>> {
         let refuse = || self.no(g.offset, format!("these arguments for {what}()"));
         if g.at.len() > positional || g.at.iter().any(|a| a.star) {
             return refuse();
@@ -60,7 +60,7 @@ impl Gen {
         Ok(out)
     }
 
-    fn required<'a>(&self, a: Option<&'a Arg>, offset: u32) -> R<&'a Arg> {
+    pub(super) fn required<'a>(&self, a: Option<&'a Arg>, offset: u32) -> R<&'a Arg> {
         a.map_or_else(|| self.no(offset, "a call without enough arguments"), Ok)
     }
 
@@ -77,7 +77,7 @@ impl Gen {
     pub(super) fn prints_as_python(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Iter(_) | Ty::Func(..) | Ty::Type(_) | Ty::Ext(_) => false,
-            Ty::Native(n) => matches!(*n, "logger" | "namespace" | "argparser"),
+            Ty::Native(n) => matches!(*n, "logger" | "namespace" | "argparser" | "socket"),
             other => other.children().into_iter().all(|t| self.prints_as_python(t)),
         }
     }

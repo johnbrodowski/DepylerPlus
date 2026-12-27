@@ -1,0 +1,25 @@
+{
+  "ticket": "DEPYLER-ENGINE-NET1-REVIEW",
+  "title": "Fix what a review found in the socket and select support",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "a value taken out of a tuple, or named twice in one assignment, is released when its variables are, so a socket closes when Python would close it",
+    "select.select keeps the type of each list even when another list's type is not yet known",
+    "a socket whose type is only known at run time has every method a typed socket has",
+    "type(x) is C and print(type(x)) name socket.socket, socket.timeout, socket.error, select.error and socket.gaierror as CPython does",
+    "every built-in OSError has errno, strerror and filename, and winerror on Windows, with None where CPython has None",
+    "OSError(errno, message) is the subclass CPython picks, and a file name given to it is kept out of args",
+    "an open() that fails carries errno, strerror and filename",
+    "on Linux select() accepts any lists of descriptors below 1024, however often they are repeated",
+    "a socket with a time limit waits for readiness before each call and gives up once the limit has passed",
+    "a blocking socket whose connect failed can be connected again with the error CPython gives",
+    "sockets are not inherited by child processes, and a failure to set a socket up is raised"
+  ],
+  "invariants": [
+    "unsafe code is kept to runtime/net.rs",
+    "no operating system call that can wait is made while anything is borrowed",
+    "a program that does not use sockets gets no networking code and no new link requirement",
+    "what cannot be done as CPython does it is refused with a message, not answered differently"
+  ],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

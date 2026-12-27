@@ -9,6 +9,7 @@ pub mod files;
 pub mod heap;
 pub mod json;
 pub mod logging;
+pub mod net;
 pub mod regex;
 pub mod tools;
 

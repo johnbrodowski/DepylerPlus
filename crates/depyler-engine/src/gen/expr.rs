@@ -633,7 +633,8 @@ impl Gen {
             return Ok(None);
         }
         let e = self.value(&c.args[0])?;
-        let name = dotted(right).unwrap_or_default();
+        let renamed = self.path(right).and_then(|path| super::net::shown_name(&path));
+        let name = renamed.map_or_else(|| dotted(right).unwrap_or_default(), str::to_string);
         Ok(Some(format!("py::type_name({}) == {name:?}", typed_ref(&e))))
     }
 
@@ -957,6 +958,9 @@ impl Gen {
         }
         let name = a.attr.as_str();
         if let Some(path) = self.path(e) {
+            if let Some(what) = super::net::not_offered(&path) {
+                return self.no(at(e), what);
+            }
             return match self.library_value(&path) {
                 Some(made) => made,
                 None => self.func_value(e, want),

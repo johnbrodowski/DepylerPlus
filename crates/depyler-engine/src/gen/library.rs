@@ -88,6 +88,9 @@ impl Gen {
         if self.in_layer(path) {
             return self.layer_value(path);
         }
+        if let Some(made) = super::net::constant(path) {
+            return Some(Ok(made));
+        }
         match path {
             "logging.NOTSET" => int("0"),
             "logging.DEBUG" => int("10"),
@@ -164,6 +167,10 @@ impl Gen {
             };
             args.iter().map(one).collect()
         };
+        // `socket.timeout("...")` makes the built-in exception it is a name of
+        if let Some(name) = super::net::exception_name(path).filter(|n| !n.contains('.')) {
+            return self.library(name, args, whole, want);
+        }
         if let Some(made) = self.builtin(path, copy(&args), whole, want)? {
             return Ok(made);
         }
@@ -213,6 +220,7 @@ impl Gen {
             "base64" | "struct" | "bisect" | "textwrap" | "functools" | "warnings" | "logging" => {
                 self.stdlib(module, name, &g, whole, want)?
             }
+            "socket" | "select" => self.network(path, &g)?,
             _ => self.other_module(path, &g, whole)?,
         };
         match made {
@@ -782,6 +790,8 @@ impl Gen {
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
             (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
+            (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
+            (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
             (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("logger"), "level") => atom(format!("{head}.level()"), Ty::Int),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
@@ -814,6 +824,7 @@ impl Gen {
             Ty::Native("datetime") => self.date_method(&obj, name, &g)?,
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
+            Ty::Native("socket") => self.socket_method(&obj, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),
             _ => None,
         };

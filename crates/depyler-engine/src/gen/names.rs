@@ -268,6 +268,8 @@ impl Gen {
             "datetime" | "date" => Ty::Native("datetime"),
             "Match" => Ty::Native("match"),
             "Logger" => Ty::Native("logger"),
+            "socket" if full == "socket.socket" => Ty::Native("socket"),
+            _ if super::net::exception_name(&full).is_some() => Ty::Exc,
             "Pattern" => match part(self, 0)? {
                 Ty::Bytes => Ty::Native("bytes regex"),
                 _ => Ty::Native("regex"),

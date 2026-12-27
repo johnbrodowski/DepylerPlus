@@ -10,6 +10,7 @@ mod library;
 mod layered;
 mod module;
 mod names;
+mod net;
 mod narrow;
 mod stdlib;
 mod stmt;

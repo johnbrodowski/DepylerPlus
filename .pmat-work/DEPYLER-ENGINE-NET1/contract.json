@@ -1,0 +1,19 @@
+{
+  "ticket": "DEPYLER-ENGINE-NET1",
+  "title": "Python's socket and select modules for TCP over IPv4",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "socket(), bind, listen, accept, connect, connect_ex, send, sendall, recv, close, shutdown, fileno, getsockname, getpeername, setsockopt, getsockopt, settimeout, gettimeout, setblocking and getblocking behave as in CPython 3.12",
+    "create_connection, create_server, gethostname and gethostbyname give Python's values",
+    "select.select returns, in the order given, the very objects that are ready",
+    "a socket is equal only to itself, can be a dict key, and is closed by `with` and when the last reference goes",
+    "failures raise the exception class CPython raises on the same system, with its errno and message; socket.timeout, socket.error, socket.gaierror and select.error can be caught, raised and tested",
+    "a program that does not use sockets gets no networking code and no new link requirement"
+  ],
+  "invariants": [
+    "UDP, IPv6, other families, socket flags and methods not listed are refused: at conversion time when visible, otherwise the running program stops and says so",
+    "unsafe code is kept to runtime/net.rs",
+    "no operating system call that can wait is made while anything is borrowed, so that threads that take turns can be added at the one place that waits"
+  ],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

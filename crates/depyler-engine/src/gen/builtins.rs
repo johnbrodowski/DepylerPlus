@@ -815,7 +815,7 @@ impl Gen {
             }
             "type" => {
                 let e = first(self)?;
-                E::atom(format!("py::Str::from(format!(\"<class '{{}}'>\", py::type_name({})))", typed_ref(&e)), Ty::Str)
+                E::atom(format!("py::Str::from(format!(\"<class '{{}}'>\", py::type_repr({})))", typed_ref(&e)), Ty::Str)
             }
             "format" => {
                 let e = first(self)?;
@@ -824,6 +824,15 @@ impl Gen {
             }
             _ if crate::runtime::is_exception(name.rsplit('.').next().unwrap_or("")) => {
                 let class = name.rsplit('.').next().unwrap_or("");
+                if crate::runtime::exception_is(class, "OSError") {
+                    // a fourth argument changes the number and the class on Windows
+                    if g.at.len() > 3 {
+                        return self.no(g.offset, "OSError with a winerror argument");
+                    }
+                    if g.at.iter().any(|a| a.star) {
+                        return self.no(g.offset, "OSError made from *arguments");
+                    }
+                }
                 let made = g.at.iter().map(|a| self.arg_as(a, &Ty::Any)).collect::<R<Vec<E>>>()?;
                 let values: Vec<String> = made.iter().map(E::own).collect();
                 E::atom(format!("py::Exc::with_args({class:?}, vec![{}])", values.join(", ")), Ty::Exc)

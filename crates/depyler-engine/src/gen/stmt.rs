@@ -221,6 +221,15 @@ impl Gen {
             && !(self.cx.func == 0 && self.is_global(name))
             && l.first == offset
             && self.cx.blocks.last().is_some_and(|(_, end)| l.last < *end)
+            && !self.keeps_open(name)
+    }
+
+    /// In a program with sockets a variable may hold one, directly or inside
+    /// something, and Python keeps that open until the function ends, not just
+    /// to the end of the block that last used it
+    fn keeps_open(&self, name: &str) -> bool {
+        let sockets = self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket."));
+        sockets && !self.fact(&local(self.cx.func, name)).is_copy()
     }
 
     pub fn assign_name(&mut self, name: &str, value: E, offset: u32, walrus: bool) -> R<String> {
@@ -322,6 +331,7 @@ impl Gen {
             out.push_str(&self.assign_to(target, E::place(v.clone(), made.ty.clone()))?);
             out.push('\n');
         }
+        out.push_str(&self.let_go(&v, &made.ty));
         Ok(out)
     }
 
@@ -443,6 +453,16 @@ impl Gen {
         }
     }
 
+    /// Release a temporary once it has been assigned from: Python closes a
+    /// socket or file when its last variable lets go of it
+    fn let_go(&self, temp: &str, ty: &Ty) -> String {
+        if self.full(ty).is_copy() {
+            String::new()
+        } else {
+            format!("drop({temp});\n")
+        }
+    }
+
     fn unpack(&mut self, elts: &'static [Expr], value: E, offset: u32) -> R<String> {
         let star = elts.iter().position(|e| matches!(e, Expr::Starred(_)));
         let ty = self.t.see(&value.ty);
@@ -453,8 +473,9 @@ impl Gen {
                 let comma = if names.len() == 1 { "," } else { "" };
                 out = format!("let ({}{comma}) = {};\n", names.join(", "), value.own());
                 for ((e, name), t) in elts.iter().zip(names).zip(items) {
-                    out.push_str(&self.assign_to(e, E::place(name, t.clone()))?);
+                    out.push_str(&self.assign_to(e, E::place(name.clone(), t.clone()))?);
                     out.push('\n');
+                    out.push_str(&self.let_go(&name, t));
                 }
                 return Ok(out);
             }
@@ -471,6 +492,7 @@ impl Gen {
                         out.push_str(&self.assign_to(e, fval)?);
                         out.push('\n');
                     }
+                    out.push_str(&self.let_go(&v, &ty));
                     return Ok(out);
                 }
                 return self.no(offset, "unpacking a namedtuple of another size");
@@ -503,6 +525,7 @@ impl Gen {
                 out.push_str(&self.assign_to(target, made)?);
                 out.push('\n');
             }
+            out.push_str(&format!("drop({all});\n"));
             return Ok(out);
         }
         let it = self.temp("it");
@@ -511,9 +534,11 @@ impl Gen {
         for e in elts {
             let v = self.temp("v");
             out.push_str(&format!("let {v} = {it}.next().unwrap();\n"));
-            out.push_str(&self.assign_to(e, E::place(v, one.clone()))?);
+            out.push_str(&self.assign_to(e, E::place(v.clone(), one.clone()))?);
             out.push('\n');
+            out.push_str(&self.let_go(&v, &one));
         }
+        out.push_str(&format!("drop({it});\n"));
         Ok(out)
     }
 
@@ -900,7 +925,7 @@ impl Gen {
             }
         }
         if let Some(path) = self.path(e) {
-            let short = path.rsplit('.').next().unwrap_or("");
+            let short = super::net::exception_name(&path).unwrap_or_else(|| path.rsplit('.').next().unwrap_or(""));
             if crate::runtime::is_exception(short) {
                 return Ok(format!("py::Exc::with_args({short:?}, vec![])"));
             }
@@ -973,7 +998,7 @@ impl Gen {
                 tests.push(format!("{exc}.is({full:?})"));
                 continue;
             }
-            let mut short = name.rsplit('.').next().unwrap_or("");
+            let mut short = super::net::exception_name(&full).unwrap_or_else(|| name.rsplit('.').next().unwrap_or(""));
             if short == "IOError" || short == "EnvironmentError" {
                 short = "OSError";
             }
@@ -1156,12 +1181,20 @@ impl Gen {
                         out.push('\n');
                     }
                 }
+                Ty::Native("socket") => {
+                    let (socket, closer) = (self.temp("socket"), self.temp("_closer"));
+                    out.push_str(&format!("let {socket} = {};\nlet {closer} = py::net::Closer({socket}.clone());\n", made.own()));
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::place(socket, Ty::Native("socket")))?);
+                        out.push('\n');
+                    }
+                }
                 Ty::Unknown => {
                     if let Some(var) = &item.optional_vars {
                         out.push_str(&self.assign_to(var, E::unknown())?);
                     }
                 }
-                _ => return self.no(at(&item.context_expr), "`with` on anything but a file"),
+                _ => return self.no(at(&item.context_expr), "`with` on anything but a file or a socket"),
             }
         }
         Ok(out + &self.block(&x.body)?)
