@@ -1,0 +1,78 @@
+b'' True b''
+b'Zg==' True b'Zg=='
+b'Zm8=' True b'Zm8='
+b'Zm9v' True b'Zm9v'
+b'Zm9vYg==' True b'Zm9vYg=='
+b'+vv8/f7/' True b'-vv8_f7_'
+b'foo' b'\xfb\xff' b'@$8='
+b'foob' b'\xfb\xff'
+binascii Incorrect padding Error('Incorrect padding')
+binascii Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4 Error('Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4')
+binascii Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4 Error('Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4')
+binascii Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4 Error('Invalid base64-encoded string: number of data characters (1) cannot be 1 more than a multiple of 4')
+value string argument should contain only ASCII characters
+Only base64 data is allowed
+b'\xff\xff\xfe\xff\xff\xff\xfd\xff\xff\xff\xff\xff\xff\xff\xfc\xff\xff\xff\xff\xff\xff\xff\x05\x00\x00\x00\x00\x00\x00\x00' 30
+(-1, 255, -2, 65535, -3, 4294967295, -4, 5)
+b'\x01\x00\x02\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf8?\xff\xff\xff\xff\xff\xff\xff\xff' 32 7
+b'abc\x00\x00q\x00'
+(b'ab\x00', True, 1.5, -2.0)
+(2, 3) (9,)
+(0, 1, 2, 3, 4, 5, 6, 7, 8) 36
+b'\x00\x01\x00\x02\x00\x03' b'\x00\t\x01\x02'
+'B' format requires 0 <= number <= 255
+'B' format requires 0 <= number <= 255
+'b' format requires -128 <= number <= 127
+'i' format requires -2147483648 <= number <= 2147483647
+'h' format requires -32768 <= number <= 32767
+pack expected 1 items for packing (got 2)
+unpack requires a buffer of 4 bytes
+float too large to pack with f format
+[0, 1, 1, 4, 4]
+2 2 2 2
+0 2
+['fig', 'apple', 'kiwi', 'banana_split']
+[(1, 'a'), (1, 'b'), (2, 'z'), (3, 'a')] 1
+[v1.0, v1.5, v2.0, v3.1]
+True True True True
+[v3.1, v2.0, v1.5, v1.0] v1.0 v3.1
+lo must be non-negative
+worked out 1
+made
+111 111
+worked out 2
+13 17
+worked out 3
+[104, 105, 106]
+['a', 'b']
+Hi Bo? [1, 2, 3]
+Yo Al!
+5
+103
+107
+passed through invalid literal for int() with base 10: 'z'
+5
+raised boom UserWarning('boom')
+raised boom UserWarning('boom')
+DeprecationWarning('old')
+careful hm
+fast
+'one\n  two\n\nthree\n\n'
+'  a\n\tb' 'x\ny'
+INFO    |20|app.db|done 001 app.db
+DEBUG   |10|app.db|step 2
+INFO    |20|app.db|done 002 app.db
+10 True False root
+True 10 0
+formatting
+INFO    |20|root|root shown loud Loud()
+WARNING |30|root| 3.14|7   |+ff|0o10|Ab|%|      True|ab|'\xe9'
+ERROR   |40|root|lists [1, 2] {'a': (None, 2.0)} Point(x=1, y=2)
+CRITICAL|50|root|nothing to fill %s
+Level 35|35|root|custom 50%
+formatting
+ERROR   |40|root|loud
+INFO    |20|app|star x 2
+CRITICAL|50|app|1
+Unknown level: 'LOUD'
+app> after force

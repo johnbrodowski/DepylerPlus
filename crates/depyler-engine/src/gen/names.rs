@@ -58,7 +58,7 @@ impl Gen {
         }
         let base = match self.m.imports.get(first) {
             Some(full) => full.clone(),
-            None if rest.is_none() || matches!(first, "str" | "int" | "float") => first.to_string(),
+            None if rest.is_none() || matches!(first, "str" | "int" | "float" | "bytes") => first.to_string(),
             None => return None,
         };
         Some(rest.map_or(base.clone(), |r| format!("{base}.{r}")))
@@ -145,6 +145,7 @@ impl Gen {
             Ty::Int => "i64".to_string(),
             Ty::Float => "f64".to_string(),
             Ty::Str => "py::Str".to_string(),
+            Ty::Bytes => "py::Bytes".to_string(),
             Ty::List(t) => format!("py::List<{}>", self.rust(&t)),
             Ty::Set(t) => format!("py::Set<{}>", self.rust(&t)),
             Ty::Deque(t) => format!("py::Deque<{}>", self.rust(&t)),
@@ -222,6 +223,7 @@ impl Gen {
             "int" => Ty::Int,
             "float" => Ty::Float,
             "str" => Ty::Str,
+            "bytes" => Ty::Bytes,
             "bool" => Ty::Bool,
             "object" | "Any" => Ty::Any,
             "list" | "List" | "Sequence" | "Iterable" | "Collection" | "MutableSequence" => list(part(self, 0)?),
@@ -265,8 +267,14 @@ impl Gen {
             "Path" | "PurePath" => Ty::Native("path"),
             "datetime" | "date" => Ty::Native("datetime"),
             "Match" => Ty::Native("match"),
-            "Pattern" => Ty::Native("regex"),
-            "TextIO" | "IO" | "TextIOWrapper" | "BinaryIO" => Ty::Native("file"),
+            "Logger" => Ty::Native("logger"),
+            "Pattern" => match part(self, 0)? {
+                Ty::Bytes => Ty::Native("bytes regex"),
+                _ => Ty::Native("regex"),
+            },
+            "BinaryIO" => Ty::Native("binary file"),
+            "IO" if matches!(whole, Expr::Subscript(_)) && part(self, 0)? == Ty::Bytes => Ty::Native("binary file"),
+            "TextIO" | "IO" | "TextIOWrapper" => Ty::Native("file"),
             "NoReturn" | "Never" => Ty::None,
             _ if crate::runtime::is_exception(&short) => Ty::Exc,
             _ => match self.layer.as_ref().and_then(|l| l.type_at(&full)) {

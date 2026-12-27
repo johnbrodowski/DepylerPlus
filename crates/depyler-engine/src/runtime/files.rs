@@ -26,6 +26,8 @@ struct FileObj {
     mode: Mode,
     /// Write "\n" as the platform's line ending
     native_lines: bool,
+    /// Opened with `b`, so it holds bytes rather than text
+    binary: bool,
 }
 
 /// An open file, or standard output or error
@@ -33,10 +35,10 @@ struct FileObj {
 pub struct File(Rc<RefCell<FileObj>>);
 
 pub fn stdout() -> File {
-    File(Rc::new(RefCell::new(FileObj { mode: Mode::Out, native_lines: false })))
+    File(Rc::new(RefCell::new(FileObj { mode: Mode::Out, native_lines: false, binary: false })))
 }
 pub fn stderr() -> File {
-    File(Rc::new(RefCell::new(FileObj { mode: Mode::Err, native_lines: false })))
+    File(Rc::new(RefCell::new(FileObj { mode: Mode::Err, native_lines: false, binary: false })))
 }
 
 pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res<File> {
@@ -63,7 +65,16 @@ pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res
         _ => Mode::Write(std::io::BufWriter::new(std::fs::File::create(path).map_err(fail)?)),
     };
     let native_lines = cfg!(windows) && !binary && newline.is_none();
-    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines }))))
+    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines, binary }))))
+}
+
+/// `open` with a mode that is only known while running, so the program was
+/// built for a file of text
+pub fn open_text(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res<File> {
+    if mode.contains(['b', '+']) {
+        cannot(&format!("the open() mode {mode:?} when it is not written out"));
+    }
+    open(name, mode, newline)
 }
 
 fn closed() -> Exc {
@@ -137,6 +148,34 @@ impl File {
             lines.push(line);
         }
     }
+    pub fn write_data(&self, data: &Bytes) -> Res<i64> {
+        self.write_bytes(data)?;
+        Ok(data.len() as i64)
+    }
+    pub fn writelines_data(&self, lines: impl Iterator<Item = Bytes>) -> Res<()> {
+        for line in lines {
+            self.write_bytes(&line)?;
+        }
+        Ok(())
+    }
+    pub fn read_data(&self, count: Option<i64>) -> Res<Bytes> {
+        let most = count.filter(|n| *n >= 0).map_or(usize::MAX, |n| n as usize);
+        Ok(Bytes::from(self.read_bytes(|rest| rest.len().min(most))?))
+    }
+    pub fn readline_bytes(&self) -> Res<Bytes> {
+        let line = |rest: &[u8]| rest.iter().position(|b| *b == b'\n').map_or(rest.len(), |i| i + 1);
+        Ok(Bytes::from(self.read_bytes(line)?))
+    }
+    pub fn readlines_bytes(&self) -> Res<List<Bytes>> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.readline_bytes()?;
+            if line.is_empty() {
+                return Ok(List::new(lines));
+            }
+            lines.push(line);
+        }
+    }
     pub fn flush(&self) -> Res<()> {
         if let Mode::Write(file) = &mut self.0.borrow_mut().mode {
             file.flush().map_err(|e| Exc::new("OSError", &e.to_string()))?;
@@ -167,6 +206,39 @@ impl Object for File {
     }
     fn address(&self) -> usize {
         Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+    /// A method of a file whose type is only known at run time
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        let binary = self.0.borrow().binary;
+        let most = usize::from(matches!(name, "read" | "write" | "writelines"));
+        takes_at_most(name, &args, most)?;
+        let arg = || args.first().ok_or_else(|| Exc::new("TypeError", &format!("{name}() is missing an argument")));
+        let count = || args.first().map_or(Ok(None), Option::<i64>::from_value);
+        Ok(match name {
+            "write" if binary => self.write_data(&Bytes::from_value(arg()?)?)?.to_value(),
+            "write" => self.write(&Str::from_value(arg()?)?)?.to_value(),
+            "writelines" => {
+                for line in arg()?.iter()? {
+                    self.call("write", vec![line])?;
+                }
+                Value::None
+            }
+            "read" if binary => self.read_data(count()?)?.to_value(),
+            "read" => self.read(count()?)?.to_value(),
+            "readline" if binary => self.readline_bytes()?.to_value(),
+            "readline" => self.readline()?.to_value(),
+            "readlines" | "__iter__" if binary => self.readlines_bytes()?.to_value(),
+            "readlines" | "__iter__" => self.readlines()?.to_value(),
+            "flush" => {
+                self.flush()?;
+                Value::None
+            }
+            "close" => {
+                self.close()?;
+                Value::None
+            }
+            _ => cannot(&format!("the method {name} of a file")),
+        })
     }
 }
 

@@ -213,7 +213,7 @@ impl Gen {
     }
 
     /// `f(*pair)` where the parts of `pair` are known one by one
-    fn open_stars(&mut self, args: Vec<Arg>) -> R<Vec<Arg>> {
+    pub(super) fn open_stars(&mut self, args: Vec<Arg>) -> R<Vec<Arg>> {
         let mut out = Vec::new();
         for a in args {
             if a.star {
@@ -230,7 +230,7 @@ impl Gen {
         Ok(out)
     }
 
-    fn give(&mut self, a: &Arg, key: &Key) -> R<String> {
+    pub(super) fn give(&mut self, a: &Arg, key: &Key) -> R<String> {
         let hint = self.fact(key);
         let made = self.arg(a, &hint)?;
         Ok(typed(&self.store(key, made)?))
@@ -717,6 +717,13 @@ impl Gen {
 
     /// `inline`, with the code that sets those names at the start of each call
     pub fn inline_keeping(&mut self, a: &Arg, params: &[Ty], ret: &Ty, kept: &str) -> R<(String, Ty)> {
+        if let ArgValue::Done(f) = &a.value {
+            return self.calling(f.clone(), params);
+        }
+        if let Some((first, f)) = self.made_function(a, params)? {
+            let (code, ty) = self.calling(f, params)?;
+            return Ok((format!("{{ {first}move {code} }}"), ty));
+        }
         let Some(e) = a.written() else { return self.no(0, "this function argument") };
         let ready = self.cx.assigned.clone();
         let made = self.in_closure(|g| g.closure_body(e, params, ret));
@@ -724,6 +731,28 @@ impl Gen {
         let (head, body) = made?;
         let ty = self.rust(&body.ty);
         Ok((format!("|{head}| -> py::Res<{ty}> {{ {kept}Ok({}) }}", typed(&body)), body.ty))
+    }
+
+    /// A function made by a call, as `partial(...)` is: the code that makes it
+    /// once, and the value to call. `params` are what it will be called with
+    pub fn made_function(&mut self, a: &Arg, params: &[Ty]) -> R<Option<(String, E)>> {
+        let Some(e @ Expr::Call(_)) = a.written() else { return Ok(None) };
+        let made = self.expr(e, &Ty::Func(params.to_vec(), Box::new(Ty::Unknown)))?;
+        if !matches!(self.t.see(&made.ty), Ty::Func(..)) {
+            return Ok(None);
+        }
+        let f = self.temp("made");
+        Ok(Some((format!("let {f} = {}; ", made.own()), E::place(f, made.ty))))
+    }
+
+    /// A closure that calls the function held in `f`
+    fn calling(&mut self, f: E, params: &[Ty]) -> R<(String, Ty)> {
+        let names: Vec<String> = params.iter().map(|_| self.temp("p")).collect();
+        let head: Vec<String> = names.iter().zip(params).map(|(n, t)| format!("{n}: {}", self.rust(t))).collect();
+        let args = names.iter().zip(params).map(|(n, t)| Arg::done(E::place(n.clone(), self.t.see(t)))).collect();
+        let body = self.in_closure(|g| g.call_value(f, args, 0))?;
+        let ty = self.rust(&body.ty);
+        Ok((format!("|{}| -> py::Res<{ty}> {{ Ok({}) }}", head.join(", "), typed(&body)), body.ty))
     }
 
     /// The parameters and result of a lambda or of a named function

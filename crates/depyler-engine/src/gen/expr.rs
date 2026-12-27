@@ -250,6 +250,10 @@ impl Gen {
             Constant::None => E::atom("()", Ty::None),
             Constant::Bool(b) => E::atom(b.to_string(), Ty::Bool),
             Constant::Str(text) => E::text(text),
+            Constant::Bytes(data) => {
+                let shown: String = data.iter().flat_map(|c| std::ascii::escape_default(*c)).map(char::from).collect();
+                E::atom(format!("py::b(b\"{shown}\")"), Ty::Bytes)
+            }
             Constant::Int(i) => match i.to_string().parse::<i64>() {
                 Ok(n) => E::atom(n.to_string(), Ty::Int),
                 Err(_) => return self.no(offset, "a whole number beyond 64 bits"),
@@ -303,9 +307,19 @@ impl Gen {
                 Ok(E::atom(self.up(&format!("py::binary({op:?}, {}, {})", l.by_ref(), r.by_ref())), Ty::Any))
             }
             (a, b) if number(a) && number(b) => self.arithmetic(op, l, r, offset),
+            (Ty::Str, _) if op == "%" => {
+                if !self.prints_as_python(&rt) {
+                    return self.no(offset, format!("str % {}", self.show(&rt)));
+                }
+                let r = self.coerce(r, &Ty::Any)?;
+                Ok(E::atom(self.up(&format!("py::modulo_text({}, {})", l.by_ref(), r.by_ref())), Ty::Str))
+            }
             (Ty::Str, Ty::Str) if op == "+" => Ok(E::atom(format!("{}.add({})", l.head(), r.by_ref()), Ty::Str)),
             (Ty::Str, Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), Ty::Str)),
             (Ty::Int, Ty::Str) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), Ty::Str)),
+            (Ty::Bytes, Ty::Bytes) if op == "+" => Ok(E::atom(format!("{}.add({})", l.head(), r.by_ref()), Ty::Bytes)),
+            (Ty::Bytes, Ty::Int) if op == "*" => Ok(E::atom(format!("{}.times({})", l.head(), r.own()), Ty::Bytes)),
+            (Ty::Int, Ty::Bytes) if op == "*" => Ok(E::atom(format!("{}.times({})", r.head(), l.own()), Ty::Bytes)),
             (Ty::List(_), Ty::List(_)) | (Ty::VTuple(_), Ty::VTuple(_)) if op == "+" => {
                 let ty = self.t.join(&l.ty, &r.ty);
                 let (l, r) = (self.coerce(l, &ty)?, self.coerce(r, &ty)?);
@@ -487,7 +501,9 @@ impl Gen {
         let a = self.with_facts(yes, |g| g.expr(&i.body, want))?;
         let b = self.with_facts(no, |g| g.expr(&i.orelse, want))?;
         let ty = self.t.join(&a.ty, &b.ty);
-        let ty = if !matches!(self.full(want), Ty::Unknown) && !matches!(self.full(&ty), Ty::Any) && self.fits(&ty, want) {
+        // no wanted type is `Unknown` itself, which `full` would read as any type
+        let wanted = *want != Ty::Unknown && !matches!(self.full(want), Ty::Unknown);
+        let ty = if wanted && !matches!(self.full(&ty), Ty::Any) && self.fits(&ty, want) {
             want.clone()
         } else {
             ty
@@ -502,7 +518,7 @@ impl Gen {
         match self.full(&e.ty) {
             Ty::Bool => e.code.clone(),
             Ty::Int => format!("{} != 0", e.head()),
-            Ty::Str | Ty::List(_) | Ty::Dict(..) | Ty::Set(_) | Ty::Deque(_) | Ty::VTuple(_) => format!("!{}.is_empty()", e.head()),
+            Ty::Str | Ty::Bytes | Ty::List(_) | Ty::Dict(..) | Ty::Set(_) | Ty::Deque(_) | Ty::VTuple(_) => format!("!{}.is_empty()", e.head()),
             _ => format!("py::truthy({})", e.by_ref()),
         }
     }
@@ -713,7 +729,16 @@ impl Gen {
                 ">" => "__gt__",
                 _ => "__ge__",
             };
-            if let Some(id) = self.method(c, name) {
+            // a subclass with the mirrored method is asked first, which only
+            // the running program can tell
+            let mirrored = match op {
+                "<" => "__gt__",
+                "<=" => "__ge__",
+                ">" => "__lt__",
+                _ => "__le__",
+            };
+            let below = self.family(c).into_iter().any(|b| b != c && self.method(b, mirrored) != self.method(c, mirrored));
+            if let Some(id) = self.method(c, name).filter(|_| !below) {
                 let made = self.call_method(l, c, name, id, vec![call::Arg::done(r)], offset)?;
                 return Ok(self.truth(&made));
             }
@@ -723,13 +748,13 @@ impl Gen {
         if self.full(&ty) == Ty::Str {
             return Ok(format!("{} {op} {}", l.head(), r.head()));
         }
-        let (name, a, b) = match op {
-            "<" => ("lt", l, r),
-            "<=" => ("le", l, r),
-            ">" => ("lt", r, l),
-            _ => ("le", r, l),
+        let name = match op {
+            "<" => "lt",
+            "<=" => "le",
+            ">" => "gt",
+            _ => "ge",
         };
-        Ok(self.up(&format!("py::{name}({}, {})", typed_ref(&a), typed_ref(&b))))
+        Ok(self.up(&format!("py::{name}({}, {})", typed_ref(&l), typed_ref(&r))))
     }
 
     /// `x in y`
@@ -756,6 +781,10 @@ impl Gen {
             (_, Ty::Any) => {
                 let l = self.coerce(l, &Ty::Any)?;
                 self.up(&format!("{}.has({})", r.head(), l.by_ref()))
+            }
+            (_, Ty::Bytes) => {
+                let part = self.needle(l)?;
+                format!("{}.has({part})", r.head())
             }
             (Ty::List(t) | Ty::Set(t) | Ty::Deque(t) | Ty::VTuple(t) | Ty::Dict(t, _), _) => {
                 // Looking for a value teaches nothing about what is stored
@@ -1062,6 +1091,10 @@ impl Gen {
                 let i = self.as_type(slice, &Ty::Int)?;
                 Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Str))
             }
+            Ty::Bytes => {
+                let i = self.as_type(slice, &Ty::Int)?;
+                Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Int))
+            }
             Ty::Dict(k, v) => {
                 let key = self.expr(slice, k)?;
                 let key = self.lookup_key(key, k)?;
@@ -1172,7 +1205,7 @@ impl Gen {
                 }
             }
         }
-        if !matches!(seen, Ty::List(_) | Ty::Str | Ty::VTuple(_) | Ty::Any) {
+        if !matches!(seen, Ty::List(_) | Ty::Str | Ty::Bytes | Ty::VTuple(_) | Ty::Any) {
             return self.no(offset, format!("a slice of {}", self.show(&seen)));
         }
         let (a, b, c) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?, self.bound(s.step.as_deref())?);

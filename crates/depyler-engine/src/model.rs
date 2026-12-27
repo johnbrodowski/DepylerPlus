@@ -1,6 +1,7 @@
 //! What the program contains, found before any code is written: functions,
 //! classes, imports, and how each function uses its names.
 use rustpython_parser::ast::{self, Constant, Ranged};
+use rustpython_parser::Parse;
 use std::collections::{HashMap, HashSet};
 
 pub type Expr = ast::Expr;
@@ -496,7 +497,7 @@ impl Model {
         let Stmt::Assign(a) = s else { return None };
         let name = name_of(a.targets.first()?)?.to_string();
         let is_type = |n: &str| {
-            matches!(n, "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple" | "set" | "object")
+            matches!(n, "int" | "float" | "str" | "bytes" | "bool" | "list" | "dict" | "tuple" | "set" | "object")
                 || self.class_ids.contains_key(n)
                 || self.imports.get(n).is_some_and(|p| p.starts_with("typing."))
         };
@@ -648,7 +649,13 @@ impl Model {
             class.exc_base = self.classes[base].exc_base.clone();
             class.builtin_base = self.classes[base].builtin_base.clone();
         }
+        let mut total_order = false;
         for d in &c.decorator_list {
+            let name = dotted(d).unwrap_or_default();
+            if self.imports.get(&name).unwrap_or(&name) == "functools.total_ordering" {
+                total_order = true;
+                continue;
+            }
             class.data = Some(self.dataclass(d)?);
         }
         self.class_ids.insert(class.name.clone(), id);
@@ -656,6 +663,44 @@ impl Model {
         self.classes.push(class);
         for s in &c.body {
             self.member(id, s)?;
+        }
+        if total_order {
+            self.total_ordering(id, offset)?;
+        }
+        Ok(())
+    }
+
+    /// `functools.total_ordering`: write the comparisons the class does not
+    /// have, each from the one it does, as Python defines them
+    fn total_ordering(&mut self, class: usize, offset: u32) -> R<()> {
+        let mut has = HashSet::new();
+        let mut next = Some(class);
+        while let Some(c) = next {
+            has.extend(self.classes[c].methods.iter().map(|(n, _)| n.clone()));
+            next = self.classes[c].base;
+        }
+        let ordered = self.classes[class].data.as_ref().is_some_and(|d| d.order);
+        if ordered {
+            return Ok(());
+        }
+        let derived: [(&str, [(&str, &str); 3]); 4] = [
+            ("__lt__", [("__gt__", "not self < other and self != other"), ("__le__", "self < other or self == other"), ("__ge__", "not self < other")]),
+            ("__le__", [("__ge__", "not self <= other or self == other"), ("__lt__", "self <= other and self != other"), ("__gt__", "not self <= other")]),
+            ("__gt__", [("__lt__", "not self > other and self != other"), ("__ge__", "self > other or self == other"), ("__le__", "not self > other")]),
+            ("__ge__", [("__le__", "not self >= other or self == other"), ("__gt__", "self >= other and self != other"), ("__lt__", "not self >= other")]),
+        ];
+        let Some((_, rest)) = derived.iter().find(|(root, _)| has.contains(*root)) else {
+            return no(offset, "total_ordering on a class with none of <, <=, > and >=");
+        };
+        let source: String = rest
+            .iter()
+            .filter(|(name, _)| !has.contains(*name))
+            .map(|(name, body)| format!("def {name}(self, other):\n    return {body}\n"))
+            .collect();
+        let Ok(tree) = ast::Suite::parse(&source, "<total_ordering>") else { return no(offset, "total_ordering here") };
+        let body: Body = Box::leak(tree.into_boxed_slice());
+        for s in body {
+            self.member(class, s)?;
         }
         Ok(())
     }
@@ -731,16 +776,32 @@ impl Model {
     }
 }
 
+/// `with suppress(...)` and `with self.assertRaises(...)` carry on after an
+/// exception
+fn swallows(context: &Expr) -> bool {
+    let Expr::Call(c) = context else { return false };
+    let name = dotted(&c.func).unwrap_or_default();
+    matches!(name.rsplit('.').next(), Some("suppress" | "assertRaises"))
+}
+
 /// Whether running these statements can never reach what follows them
 pub fn diverges(body: Body) -> bool {
+    stops(body, true)
+}
+/// Whether only a caught or suppressed exception lets these statements reach
+/// what follows them
+pub fn ends_only_when_caught(body: Body) -> bool {
+    !stops(body, true) && stops(body, false)
+}
+fn stops(body: Body, catching: bool) -> bool {
     body.iter().any(|s| match s {
         Stmt::Return(_) | Stmt::Raise(_) | Stmt::Break(_) | Stmt::Continue(_) => true,
-        Stmt::If(x) => diverges(&x.body) && diverges(&x.orelse),
+        Stmt::If(x) => stops(&x.body, catching) && stops(&x.orelse, catching),
         Stmt::While(x) => is_true(&x.test) && !has_break(&x.body),
-        Stmt::With(x) => diverges(&x.body),
+        Stmt::With(x) => stops(&x.body, catching) && !(catching && x.items.iter().any(|i| swallows(&i.context_expr))),
         Stmt::Try(x) => {
-            let handled = x.handlers.iter().all(|ast::ExceptHandler::ExceptHandler(h)| diverges(&h.body));
-            diverges(&x.finalbody) || (handled && (diverges(&x.body) || diverges(&x.orelse)))
+            let handled = !catching || x.handlers.iter().all(|ast::ExceptHandler::ExceptHandler(h)| stops(&h.body, catching));
+            stops(&x.finalbody, catching) || (handled && (stops(&x.body, catching) || stops(&x.orelse, catching)))
         }
         Stmt::Expr(x) => matches!(&*x.value, Expr::Call(c) if matches!(dotted(&c.func).as_deref(), Some("sys.exit" | "exit" | "quit"))),
         _ => false,

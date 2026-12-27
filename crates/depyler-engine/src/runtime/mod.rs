@@ -1,11 +1,16 @@
 //! The support code written into every converted program as `mod py`.
 //! It is also compiled here so mistakes in it show up in this crate.
 include!("core.rs");
+include!("bytes.rs");
+include!("unicode.rs");
+pub mod codecs;
 pub mod extra;
 pub mod files;
 pub mod heap;
 pub mod json;
+pub mod logging;
 pub mod regex;
+pub mod tools;
 
 /// Whether this names one of Python's built-in exceptions
 pub fn is_exception(name: &str) -> bool {
