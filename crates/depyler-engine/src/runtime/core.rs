@@ -2624,6 +2624,8 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
                 "/" => "__truediv__",
                 "//" => "__floordiv__",
                 "%" => "__mod__",
+                "<<" => "__lshift__",
+                ">>" => "__rshift__",
                 _ => "__pow__",
             };
             return a.call(name, vec![right.clone()]);
@@ -2644,6 +2646,8 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
             "&" => Int(a & b),
             "|" => Int(a | b),
             "^" => Int(a ^ b),
+            "<<" => Int(shift_left(a, b)?),
+            ">>" => Int(shift_right(a, b)?),
             _ => return Err(bad_operands(op, left, right)),
         });
     }
@@ -2804,6 +2808,43 @@ pub fn power(a: i64, b: i64) -> Res<i64> {
         .ok_or_else(|| Exc::new("OverflowError", "whole number too large for the converted program"))
 }
 
+/// `a << b`: Python's whole numbers have no limit, so a result that does not
+/// fit in 64 bits stops the program instead of losing bits
+pub fn shift_left(a: i64, b: i64) -> Res<i64> {
+    if b < 0 {
+        return Err(Exc::new("ValueError", "negative shift count"));
+    }
+    if a == 0 {
+        return Ok(0);
+    }
+    if b < 64 && (a << b) >> b == a {
+        Ok(a << b)
+    } else {
+        Err(Exc::new("OverflowError", "whole number too large for the converted program"))
+    }
+}
+/// `(a << b) & mask`. A mask of zero or more keeps only low bits, so the bits
+/// that do not fit do not matter
+pub fn shift_and(a: i64, b: i64, mask: i64) -> Res<i64> {
+    if mask < 0 {
+        return Ok(shift_left(a, b)? & mask);
+    }
+    if b < 0 {
+        return Err(Exc::new("ValueError", "negative shift count"));
+    }
+    Ok(if b < 64 { (a << b) & mask } else { 0 })
+}
+/// `mask & (a << b)`, taking its parts in the order Python works them out
+pub fn and_shift(mask: i64, a: i64, b: i64) -> Res<i64> {
+    shift_and(a, b, mask)
+}
+pub fn shift_right(a: i64, b: i64) -> Res<i64> {
+    if b < 0 {
+        return Err(Exc::new("ValueError", "negative shift count"));
+    }
+    Ok(a >> b.min(63))
+}
+
 pub fn int_from_str(text: &Str, base: i64) -> Res<i64> {
     let bad = || Exc::new("ValueError", &format!("invalid literal for int() with base {base}: {}", str_repr(text)));
     let body = text.trim_matches(is_space).replace('_', "");
@@ -2828,7 +2869,8 @@ pub fn int_from_float(value: f64) -> Res<i64> {
     if value.is_nan() {
         return Err(Exc::new("ValueError", "cannot convert float NaN to integer"));
     }
-    if value.abs() >= 9.3e18 {
+    // 2**63 itself does not fit, while -2**63 does
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
         return Err(Exc::new("OverflowError", "whole number too large for the converted program"));
     }
     Ok(value as i64)

@@ -12,6 +12,64 @@ pub fn typed_ref(e: &E) -> String {
     if e.ty == Ty::Int && typed(e) != e.own() { format!("&{}", typed(e)) } else { e.by_ref() }
 }
 
+/// The two parts of `(a << b) & mask`, and whether the mask is written first
+fn masked(b: &'static ast::ExprBinOp) -> Option<(&'static ast::ExprBinOp, X, bool)> {
+    if b.op != Operator::BitAnd {
+        return None;
+    }
+    match (&*b.left, &*b.right) {
+        (Expr::BinOp(s), _) if s.op == Operator::LShift => Some((s, &b.right, false)),
+        (_, Expr::BinOp(s)) if s.op == Operator::LShift => Some((s, &b.left, true)),
+        _ => None,
+    }
+}
+
+/// Whether a shift, or a number beyond 64 bits, is written anywhere in this
+fn needs_care(e: &Expr) -> bool {
+    too_big(e)
+        || match e {
+            Expr::UnaryOp(u) => needs_care(&u.operand),
+            Expr::BinOp(b) => b.op == Operator::LShift || needs_care(&b.left) || needs_care(&b.right),
+            _ => false,
+        }
+}
+
+/// A side of an operator, with the brackets and number type it needs
+fn grouped(e: &E) -> String {
+    if e.kind == Kind::Low { format!("({})", typed(e)) } else { typed(e) }
+}
+
+/// Whether this is a written whole number that does not fit in 64 bits
+pub fn too_big(e: &Expr) -> bool {
+    written_value(e).is_some_and(|n| i64::try_from(n).is_err())
+}
+
+/// The exact value of a calculation made only of written whole numbers
+fn written_value(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Constant(c) => match &c.value {
+            Constant::Int(n) => n.to_string().parse().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp(u) if u.op == UnaryOp::USub => written_value(&u.operand)?.checked_neg(),
+        Expr::BinOp(b) => {
+            let (l, r) = (written_value(&b.left)?, written_value(&b.right)?);
+            match b.op {
+                Operator::Add => l.checked_add(r),
+                Operator::Sub => l.checked_sub(r),
+                Operator::Mult => l.checked_mul(r),
+                Operator::Pow => l.checked_pow(u32::try_from(r).ok()?),
+                Operator::LShift => {
+                    let by = u32::try_from(r).ok().filter(|by| *by < 127)?;
+                    Some(l << by).filter(|made| made >> by == l)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn op_text(op: Operator) -> &'static str {
     match op {
         Operator::Add => "+",
@@ -51,6 +109,9 @@ impl Gen {
     /// The expression, with a hint of the type wanted
     pub fn expr(&mut self, e: X, want: &Ty) -> R<E> {
         let offset = at(e);
+        if let Some(made) = self.written_number(e) {
+            return Ok(made);
+        }
         let known = self.expr_inner(e, want).map_err(|mut err| {
             if err.offset == 0 {
                 err.offset = offset;
@@ -59,6 +120,60 @@ impl Gen {
         })?;
         Ok(known)
     }
+    /// A calculation in written whole numbers holding a shift, worked out
+    /// exactly here when the answer fits in 64 bits
+    fn written_number(&mut self, e: X) -> Option<E> {
+        if !needs_care(e) {
+            return None;
+        }
+        let small = i64::try_from(written_value(e)?).ok()?;
+        // Always say it is 64 bits: Rust reads a bare number as 32 where nothing else says
+        let code = format!("{small}i64");
+        Some(if small < 0 { E::low(code, Ty::Int) } else { E::atom(code, Ty::Int) })
+    }
+
+    /// What is stored into a name or field. A constant too big for 64 bits,
+    /// stored straight into a decimal, is that exact decimal (`1 << 63` as a
+    /// "never" time limit). Anywhere else it stops the program
+    pub fn stored(&mut self, e: X, slot: &Ty) -> R<E> {
+        let slot_type = match self.t.see(slot) {
+            Ty::Opt(inner) => self.t.see(&inner),
+            other => other,
+        };
+        if slot_type == Ty::Float && too_big(e) {
+            if let Some(n) = written_value(e).filter(|n| n.unsigned_abs() < 1 << 126 && (*n as f64) as i128 == *n) {
+                return Ok(E::atom(format!("{n}.0f64"), Ty::Float));
+            }
+        }
+        self.expr(e, slot)
+    }
+
+    /// `(a << b) & mask`, where the bits lost by the shift may be masked off anyway
+    fn masked_shift(&mut self, shift: &'static ast::ExprBinOp, mask: X, mask_first: bool, want: &Ty, offset: u32) -> R<E> {
+        let early = if mask_first { Some(self.expr(mask, want)?) } else { None };
+        let (a, by) = (self.expr(&shift.left, want)?, self.expr(&shift.right, want)?);
+        let mask = match early {
+            Some(made) => made,
+            None => self.expr(mask, want)?,
+        };
+        let (a, by, mask) = (self.unopt(a), self.unopt(by), self.unopt(mask));
+        if [&a, &by, &mask].iter().all(|x| self.full(&x.ty) == Ty::Int) {
+            let (a, by, mask) = (typed(&a), typed(&by), typed(&mask));
+            let code = if mask_first {
+                self.up(&format!("py::and_shift({mask}, {a}, {by})"))
+            } else {
+                self.up(&format!("py::shift_and({a}, {by}, {mask})"))
+            };
+            return Ok(E::atom(code, Ty::Int));
+        }
+        let shifted = self.binop("<<", a, by, offset)?;
+        if mask_first {
+            self.binop("&", mask, shifted, offset)
+        } else {
+            self.binop("&", shifted, mask, offset)
+        }
+    }
+
     pub fn value(&mut self, e: X) -> R<E> {
         self.expr(e, &Ty::Unknown)
     }
@@ -74,6 +189,9 @@ impl Gen {
             Expr::Name(n) => self.name(e, n.id.as_str(), want),
             Expr::JoinedStr(j) => self.fstring(j),
             Expr::BinOp(b) => {
+                if let Some((shift, mask, mask_first)) = masked(b) {
+                    return self.masked_shift(shift, mask, mask_first, want, at(e));
+                }
                 let (l, r) = (self.expr(&b.left, want)?, self.expr(&b.right, want)?);
                 self.binop(op_text(b.op), l, r, at(e))
             }
@@ -244,7 +362,7 @@ impl Gen {
 
     fn arithmetic(&mut self, op: &str, l: E, r: E, offset: u32) -> R<E> {
         let float = self.full(&l.ty) == Ty::Float || self.full(&r.ty) == Ty::Float;
-        let small = r.code.parse::<i64>().ok();
+        let small = r.code.trim_end_matches("i64").parse::<i64>().ok();
         if op == "/" {
             let zero = r.code.parse::<f64>().map_or(true, |n| n == 0.0);
             let (l, r) = (self.coerce(l, &Ty::Float)?, self.coerce(r, &Ty::Float)?);
@@ -277,7 +395,13 @@ impl Gen {
             }
             "//" => E::atom(self.up(&format!("py::floordiv({}, {})", typed(&l), typed(&r))), ty),
             "%" => E::atom(self.up(&format!("py::modulo({}, {})", typed(&l), typed(&r))), ty),
-            "&" | "|" | "^" | "<<" | ">>" if ty == Ty::Int => E::low(format!("{} {op} {}", typed(&l), typed(&r)), ty),
+            // Rust's `<<` drops the bits that do not fit and `>>` stops at 64
+            "<<" if ty == Ty::Int => E::atom(self.up(&format!("py::shift_left({}, {})", typed(&l), typed(&r))), ty),
+            ">>" if ty == Ty::Int && !small.is_some_and(|n| (0..64).contains(&n)) => {
+                E::atom(self.up(&format!("py::shift_right({}, {})", typed(&l), typed(&r))), ty)
+            }
+            // Each side keeps its own brackets: `(a | b) & c` is not `a | b & c`
+            "&" | "|" | "^" | ">>" if ty == Ty::Int => E::low(format!("{} {op} {}", grouped(&l), grouped(&r)), ty),
             _ => return self.no(offset, format!("the operator {op} here")),
         })
     }

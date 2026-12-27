@@ -88,7 +88,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **25 / 25 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
+| **`depyler-engine` end-to-end tests** | **27 / 27 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -103,6 +103,45 @@ All benchmarks were freshly transpiled with `depyler-engine` and compiled with `
 | **[examples/mini_sql.py](examples/mini_sql.py)** (Relational SQL engine, untyped) | 1,272 lines (42.3 KB) | 8,165 lines (282.7 KB) | **0.16s** | 14.01s | 1,112 KB | **Exact byte-for-byte match** vs Python (4-table joins, `GROUP BY`, `ROLLBACK`/`COMMIT`, JSON) |
 | **[examples/mini_excel.py](examples/mini_excel.py)** (Multi-sheet reactive spreadsheet, untyped) | 899 lines (29.8 KB) | 7,251 lines (254.5 KB) | **0.14s** | 13.21s | 990 KB | **Exact byte-for-byte match** vs Python (`re`, `tempfile`, `VLOOKUP`, `#CYCLE!`, undo/redo) |
 | **[examples/mini_git/](examples/mini_git/)** (6-file Git-like VCS, untyped) | 449 lines (14.5 KB) | 6,350 lines (222.3 KB) | **0.07s** | 7.93s | 800 KB | **Exact hashes + 2 / 2 `unittest` tests OK** (diamond imports, `Oid(str)`, `CommitMeta(dict)`, 3-way merge) |
+
+### Compared with Codon, Nuitka and Shed Skin
+
+Two programs were given to all four compilers: [`examples/mini_sql.py`](examples/mini_sql.py) and [`sunfish.py`](https://github.com/thomasahle/sunfish), a chess engine. Both were also used while developing DepylerPlus, so they favour it: this is not a neutral benchmark set. The build results are for the files as they are; the timings use the copies described in the footnotes. Measured on 2026-12-26 with DepylerPlus at commit `9c03d097` plus the [shift fix](docs/bugs/DEPYLER-ENGINE-SHIFT-silent-wrap.md) made that day. The `sunfish.py` row in the table above used a shorter 641-line copy, with the `sunfish_ui` import and a settings table removed; the results here start from the unchanged 662-line file.
+
+**Does it build?**
+
+| Program | DepylerPlus | Nuitka 4.4.4 | Codon 0.20.9 | Shed Skin 1.0 |
+|---------|-------------|--------------|--------------|---------------|
+| `mini_sql.py`, unchanged | ✅ Builds | ✅ Builds | ❌ Type error: a field holds both text and decimals (line 98) | ❌ No `json` module |
+| `sunfish.py`, unchanged | ❌ Does not convert: the library function `sunfish_ui.uci.run` (line 592) | ⚠️ Builds, then stops at startup ¹ | ❌ Type error on a slice (line 86) | ❌ No `collections.namedtuple` |
+| `sunfish.py`, benchmark copy ² | ✅ Builds | ✅ Builds | ❌ Same error | ❌ Same error |
+
+**Does the output match Python's, byte for byte?**
+
+| Test | DepylerPlus | Nuitka (both setups) |
+|------|-------------|----------------------|
+| `mini_sql.py` | ✅ Identical | ✅ Identical |
+| `mini_sql.py` workload repeated 500 times | ✅ Identical | ✅ Identical |
+| Chess benchmark copy ² | ❌ Stops with `OverflowError` ³ | ✅ Identical |
+| Chess benchmark copy with `1 << 63` changed to `1 << 62` ³ | ✅ Identical | ✅ Identical |
+
+**Run time** (median of 5 runs, with the fastest and slowest in brackets; lower is better):
+
+| Test | CPython 3.14 | CPython 3.12 | DepylerPlus | Nuitka (3.14) | Nuitka (3.12) |
+|------|-------------:|-------------:|------------:|--------------:|--------------:|
+| `mini_sql.py` | 0.032 s (0.030–0.035) | 0.031 s (0.028–0.070) | **0.005 s** (0.004–0.005) | 0.044 s (0.043–0.062) | 0.044 s (0.039–0.072) |
+| `mini_sql.py` × 500 | **1.21 s** (1.20–1.28) | 1.32 s (1.22–1.41) | 1.32 s (1.30–1.39) | 2.56 s (2.56–2.84) | 1.89 s (1.83–1.91) |
+| Chess, `1 << 62` copy ³ | 12.1 s (11.8–12.7) | 12.6 s (12.1–13.7) | **6.5 s** (6.5–7.0) | 21.6 s (21.3–22.0) | 15.0 s (14.9–15.2) |
+
+Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run (which is mostly startup), about 1.8 times faster on the chess search (only after the one-constant change in footnote 3), and slightly slower on the repeated SQL workload.
+
+¹ `sunfish.py` imports a separate `sunfish_ui` package, which was not installed. The Nuitka builds stop at startup with `ModuleNotFoundError`, exactly as plain Python does.
+
+² Sunfish normally searches until its clock runs out, which cannot be timed fairly. In the benchmark copy, `main()` is replaced by a loop that searches three fixed positions to depth 6 and prints every result and node count. The engine above `main()` is unchanged.
+
+³ Sunfish uses `1 << 63` as its "no time limit" value, which does not fit in a 64-bit number, so the DepylerPlus program stops with `OverflowError`. Before the shift fix it silently turned the value negative and printed wrong output. The `1 << 62` copy changes that one constant so that speed can be compared, and every compiler and Python got the same copy.
+
+**How this was measured:** Ubuntu 26.04 under WSL2 on Windows, Intel Core i7-1065G7 laptop (8 threads, 5 GB for Ubuntu), whole-program wall-clock time, all setups taking turns. DepylerPlus output was built with `rustc 1.93.1 -O -C overflow-checks=on`, Codon with `codon build -release`, and Shed Skin with `shedskin build`. Nuitka was run two ways: with its default settings on Python 3.14, and on Python 3.12 with `--static-libpython=yes`, which builds the Python interpreter into the program and is faster (Nuitka cannot yet do this with Ubuntu's 3.14). Codon and Shed Skin, which failed on both programs, each also built and ran a small test program correctly. DepylerPlus programs contain no Python. Neither set of Nuitka builds is self-contained: the 3.14 ones need Python 3.14 installed, and the 3.12 ones still load the standard library from an installed Python 3.12. Nuitka's `--standalone` mode, not timed here, bundles Python with the program instead.
 
 ## Features
 

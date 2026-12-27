@@ -1,0 +1,14 @@
+{
+  "ticket": "DEPYLER-ENGINE-SHIFT",
+  "title": "Shifts and conversions never give a wrong whole number",
+  "requires": ["the source parses as Python 3"],
+  "ensures": [
+    "a << b either gives exactly Python's value or stops with OverflowError; no bits are lost",
+    "a >> b gives Python's value for any b >= 0",
+    "a negative shift count raises ValueError with Python's message",
+    "int(x) of a float either gives exactly Python's value or stops with OverflowError",
+    "a constant too big for 64 bits that is stored straight into one decimal name, field or item keeps its exact value"
+  ],
+  "invariants": ["integers outside 64 bits stop the program instead of giving a wrong number"],
+  "verification": "crates/depyler-engine/tests/programs.rs"
+}

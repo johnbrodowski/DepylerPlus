@@ -73,6 +73,8 @@ impl Gen {
                 self.coerce(E::atom(some, (**a).clone()), &to)
             }
             (Ty::Int, Ty::Float) => Ok(match e.code.trim_end_matches("i64").parse::<i64>() {
+                // `-8.0f64.powi(-2)` would be -(8^-2), so a negative number needs brackets
+                Ok(n) if n < 0 => E::low(format!("{n}.0f64"), Ty::Float),
                 Ok(n) => E::atom(format!("{n}.0f64"), Ty::Float),
                 Err(_) => E::low(format!("{} as f64", e.head()), Ty::Float),
             }),
