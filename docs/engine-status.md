@@ -60,6 +60,7 @@ socket held only by a loop variable can close early.
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
 - `%` on bytes with names, as in `b"%(a)s"`.
+- An unsigned 64-bit field of 2^63 or more, read with `struct`.
 
 ### Converts, but the Rust does not compile
 
@@ -85,6 +86,27 @@ socket held only by a loop variable can close early.
 
 The `depyler transpile` command then tries the previous engine, and says so. What
 that makes of these was not checked.
+
+### Smaller gaps, from the notes
+
+Written down when they were found, and not tried again on 2026-12-27.
+
+- **Refused:** in `argparse`, argument groups, mutually exclusive groups,
+  `parse_known_args`, `set_defaults` and assigning to `args.x`; adding to a
+  `bytearray` with `+`, looping over it, `decode` on it, and passing it to a
+  `bytes` parameter; `tell()` and `"+"` modes on text files; `st_mode`; `errors=`
+  on `Path.read_text`; `x += y` on a value of unknown type when a class has its
+  own `__iadd__`; one name used in a class as two kinds of thing, such as a method
+  and a value; a `Thread` subclass without `__init__` given `name=` or `daemon=`.
+- **Stops while running:** `sort(key=...)`, `is_integer`, `glob` and similar on a
+  command-line argument value; two
+  threads running the same generator; a `__repr__` that loops while another thread
+  changes the container being printed.
+- **Different from Python:** text files are always read as UTF-8, where Python
+  3.12 on Windows uses the system's own encoding unless told; error reports have no
+  file and line; every class says it belongs to `__main__`; an unused definition is
+  left out, so a mistake in it is not reported; `len()` of a list while another
+  thread sorts it; `select` with a hung-up socket only in the exception list.
 
 ## What is next
 
