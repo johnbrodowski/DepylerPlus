@@ -40,7 +40,32 @@ impl Gen {
     }
 
     fn bytes_arg(&mut self, a: &Arg) -> R<String> {
-        Ok(self.arg_as(a, &Ty::Bytes)?.by_ref())
+        Ok(self.bytes_like(a)?.by_ref())
+    }
+
+    /// An argument that may be bytes or a bytearray, as the bytes it holds now
+    pub(super) fn bytes_like(&mut self, a: &Arg) -> R<E> {
+        let made = self.arg(a, &Ty::Bytes)?;
+        self.held_bytes(made)
+    }
+    pub(super) fn held_bytes(&mut self, made: E) -> R<E> {
+        let made = if self.full(&made.ty) == opt(Ty::Native("bytearray")) { self.unopt(made) } else { made };
+        if self.full(&made.ty) == Ty::Native("bytearray") {
+            return Ok(E::atom(format!("{}.bytes()", made.head()), Ty::Bytes));
+        }
+        self.coerce(made, &Ty::Bytes)
+    }
+
+    /// Pieces of data to loop over, some of which may be bytearrays
+    pub(super) fn iter_bytes(&mut self, a: &Arg) -> R<String> {
+        if a.written().is_some_and(|e| matches!(e, Expr::List(_) | Expr::ListComp(_))) {
+            return self.iter_arg_as(a, &Ty::Bytes);
+        }
+        let (code, ty) = self.iter_arg(a)?;
+        if self.full(&ty) == Ty::Native("bytearray") {
+            return Ok(format!("{code}.map(|x| x.bytes())"));
+        }
+        self.convert_items(code, &ty, &Ty::Bytes)
     }
 
     /// What `find` and `in` look for: bytes, or a number standing for one byte
@@ -52,7 +77,7 @@ impl Gen {
                 format!("&{}", self.up(&format!("py::byte_needle({})", number.code)))
             }
             Ty::Any => format!("&{}", self.up(&format!("py::needle({})", e.by_ref()))),
-            _ => self.coerce(e, &Ty::Bytes)?.by_ref(),
+            _ => self.held_bytes(e)?.by_ref(),
         })
     }
 
@@ -88,6 +113,7 @@ impl Gen {
         let code = match self.full(&data.ty) {
             Ty::Unknown => return Ok(E::unknown()),
             Ty::Bytes => format!("{}.decode({encoding}, {errors})", data.head()),
+            Ty::Native("bytearray") => format!("{}.bytes().decode({encoding}, {errors})", data.head()),
             Ty::Any => format!("py::decode_value({}, {encoding}, {errors})", data.by_ref()),
             other => return self.no(g.offset, format!("str() with an encoding of {}", self.show(&other))),
         };
@@ -174,6 +200,7 @@ impl Gen {
         let made = self.unopt(made);
         Ok(match self.full(&made.ty) {
             Ty::Bytes | Ty::Unknown => format!("std::slice::from_ref({})", made.by_ref()),
+            Ty::Native("bytearray") => format!("&[{}.bytes()]", made.head()),
             Ty::Any => format!("&{}", self.up(&format!("py::affixes({}, {name:?})", made.by_ref()))),
             Ty::Tuple(_) | Ty::VTuple(_) => {
                 let all = self.coerce(made, &Ty::VTuple(Box::new(Ty::Bytes)))?;
@@ -222,7 +249,7 @@ impl Gen {
                 E::atom(self.up(&format!("{s}.partition({sep}, {last})")), Ty::Tuple(vec![Ty::Bytes; 3]))
             }
             "join" => {
-                let items = self.iter_arg_as(g.need(0)?, &Ty::Bytes)?;
+                let items = self.iter_bytes(g.need(0)?)?;
                 made(format!("{s}.join({items})"))
             }
             "replace" => {

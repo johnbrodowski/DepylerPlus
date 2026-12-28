@@ -214,7 +214,11 @@ impl Gen {
             if self.class(class).is_enum {
                 continue;
             }
-            for (name, _, _) in &self.class(class).attrs {
+            let attrs = &self.class(class).attrs;
+            for (i, (name, _, _)) in attrs.iter().enumerate() {
+                if attrs[..i].iter().any(|(earlier, _, _)| earlier == name) {
+                    continue;
+                }
                 slots.push((self.attr_static(class, name), self.fact(&(Slot::Attr, class, name.clone()))));
             }
         }

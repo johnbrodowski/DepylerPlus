@@ -1,0 +1,45 @@
+wrote 13 now at 13
+back to 1 1 2
+0 b'aB' 2 b'c\n' 4
+5 b'efg' 12 b'z!!' b''
+2 6 5 b'e'
+100 100 b''
+before the start -> OSError 22
+too far back -> OSError 22
+odd whence -> ValueError whence value 7 unsupported
+[b'aBc\n', b'defgh\n', b'xyz!!'] 15 []
+size 15 15 15
+tell when closed -> ValueError I/O operation on closed file
+seek when closed -> ValueError seek of closed file
+read when closed -> ValueError read of closed file
+readline when closed -> ValueError readline of closed file
+fileno when closed -> ValueError I/O operation on closed file
+append from 15 2 17
+not yet on the disk 15
+now it is 17
+17
+True True True
+a closed one -> OSError 9
+17
+no such number -> OSError 9
+b'aB' 15
+too much -> ValueError too short
+too little -> ValueError too short
+15
+True
+link onto a file -> FileExistsError 17
+link from nothing -> FileNotFoundError 2
+remove nothing -> FileNotFoundError 2
+size of nothing -> FileNotFoundError 2
+list nothing -> FileNotFoundError 2
+folder over a file -> FileExistsError 17
+folder again -> FileExistsError 17
+None
+new over a file -> FileExistsError 17
+True True 2
+True
+True
+['data.bin']
+one ['two'] 0 ['one', 'two']
+True
+True

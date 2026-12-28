@@ -1,0 +1,8 @@
+[3, -1, 3, 1]
+[('add', 3, 4), "unsupported operand type(s) for -: 'V' and 'int'", 'or', "unsupported operand type(s) for ** or pow(): 'V' and 'int'"]
+[('radd', 3, 4), ('rsub', 4), "unsupported operand type(s) for |: 'int' and 'V'", "unsupported operand type(s) for ** or pow(): 'int' and 'V'"]
+[('radd', 3, 's'), ('rsub', 's'), "unsupported operand type(s) for |: 'str' and 'V'", "unsupported operand type(s) for ** or pow(): 'str' and 'V'"]
+["unsupported operand type(s) for +: 'int' and 'W'", "unsupported operand type(s) for -: 'int' and 'W'", "unsupported operand type(s) for |: 'int' and 'W'", "unsupported operand type(s) for ** or pow(): 'int' and 'W'"]
+["unsupported operand type(s) for +: 'W' and 'int'", "unsupported operand type(s) for -: 'W' and 'int'", "unsupported operand type(s) for |: 'W' and 'int'", "unsupported operand type(s) for ** or pow(): 'W' and 'int'"]
+2
+('add', 5, 1)

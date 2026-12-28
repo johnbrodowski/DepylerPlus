@@ -981,6 +981,7 @@ impl Gen {
         let mut out = Vec::new();
         let mut next = 1i64;
         self.cx = self.context(0, String::new(), Vec::new());
+        self.cx.layers.push(Default::default());
         for (name, value) in attrs {
             let auto = matches!(value, Expr::Call(c) if self.path(&c.func).as_deref() == Some("enum.auto"));
             let made = if auto {
@@ -998,7 +999,18 @@ impl Gen {
             }
             next += 1;
             let made = self.store(&key, made)?;
-            out.push((name, expr::typed(&made)));
+            let (mut code, ty) = (expr::typed(&made), self.fact(&key));
+            if code.contains('?') {
+                // the value is asked for where nothing can be raised
+                let slot = self.rust(&ty);
+                code = format!("(|| -> py::Res<{slot}> {{ Ok({code}) }})().unwrap_or_else(|e| py::cannot(&format!(\"an enum value that raises {{}}\", e.class())))");
+            }
+            // a member further down can be made from this one's value
+            let held = format!("{{ let held: {} = {code}; held }}", self.rust(&ty));
+            if let Some(names) = self.cx.layers.last_mut() {
+                names.insert(name.clone(), (format!("({held})"), ty));
+            }
+            out.push((name, code));
         }
         Ok(out)
     }

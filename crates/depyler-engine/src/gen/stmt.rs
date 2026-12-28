@@ -485,7 +485,7 @@ impl Gen {
                         return self.no(offset, "assigning to a stepped slice");
                     }
                     let (a, b) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?);
-                    let data = self.coerce(value, &Ty::Bytes)?;
+                    let data = self.held_bytes(value)?;
                     return Ok(format!("{{ let v = {}; {}.put_slice({a}, {b}, &v); }}", data.own(), obj.head()));
                 }
                 let made = self.coerce(value, &Ty::Int)?;
@@ -599,12 +599,17 @@ impl Gen {
             }
             return Ok(out);
         }
-        let (items, one) = self.iter_of(value, offset)?;
+        let (items, one) = match star {
+            Some(_) if ty != Ty::Any => self.iter_of(value, offset)?,
+            _ => self.unpack_from(value, offset)?,
+        };
         if let Some(star) = star {
             let all = self.temp("all");
             let after = elts.len() - star - 1;
-            let short = self.throw("py::Exc::new(\"ValueError\", \"not enough values to unpack\")");
-            out = format!("let {all} = py::List::collect({items});\nif {all}.length() < {} {{ {short}; }}\n", elts.len() - 1);
+            let text = format!("format!(\"not enough values to unpack (expected at least {}, got {{}})\", {all}.length())", elts.len() - 1);
+            let short = self.throw(&format!("py::Exc::new(\"ValueError\", &{text})"));
+            let raise = self.up("py::pending()");
+            out = format!("let {all} = py::List::collect({items});\n{raise};\nif {all}.length() < {} {{ {short}; }}\n", elts.len() - 1);
             for (i, e) in elts.iter().enumerate() {
                 let (target, made) = match e {
                     Expr::Starred(s) => {
@@ -675,7 +680,8 @@ impl Gen {
                 format!("{}.extend({items});", cur.head())
             }
             (Ty::Native("bytearray"), "+") => {
-                let data = self.as_type(value, &Ty::Bytes)?;
+                let made = self.expr(value, &Ty::Bytes)?;
+                let data = self.held_bytes(made)?;
                 format!("{{ let a = {}.clone(); let v = {}; a.extend(&v); }}", cur.head(), data.own())
             }
             (Ty::Set(t), "|") => {
@@ -695,7 +701,7 @@ impl Gen {
                 };
                 format!("{{ let other = {}; {}.{method}(&other); }}", other.own(), cur.head())
             }
-            (Ty::Opt(inner), _) if matches!(self.t.see(&inner), Ty::List(_) | Ty::Set(_) | Ty::Dict(..) | Ty::Deque(_)) => {
+            (Ty::Opt(inner), _) if matches!(self.t.see(&inner), Ty::List(_) | Ty::Set(_) | Ty::Dict(..) | Ty::Deque(_) | Ty::Native("bytearray")) => {
                 let some = self.up(&format!("py::some({})", cur.own()));
                 return self.in_place(&E::atom(some, *inner), op, value);
             }
@@ -741,6 +747,7 @@ impl Gen {
             return self.binop(op, cur, other, offset);
         }
         let other = self.coerce(other, &Ty::Any)?;
+        self.ask_operator(op);
         Ok(E::atom(self.up(&format!("py::augmented({op:?}, {}, {})", cur.by_ref(), other.by_ref())), Ty::Any))
     }
 
@@ -1362,7 +1369,12 @@ impl Gen {
             match self.t.see(&made.ty) {
                 Ty::Native(kind @ ("file" | "binary file")) => {
                     let (file, closer) = (self.temp("file"), self.temp("_closer"));
-                    out.push_str(&format!("let {file} = {};\nlet {closer} = py::files::Closer({file}.clone());\n", made.own()));
+                    // one that was opened earlier may be closed by now
+                    let made = match &item.context_expr {
+                        Expr::Call(_) => made.own(),
+                        _ => format!("{}.clone()", self.up(&format!("{}.entered()", made.head()))),
+                    };
+                    out.push_str(&format!("let {file} = {made};\nlet {closer} = py::files::Closer({file}.clone());\n"));
                     if let Some(var) = &item.optional_vars {
                         out.push_str(&self.assign_to(var, E::place(file, Ty::Native(kind)))?);
                         out.push('\n');
@@ -1591,6 +1603,34 @@ impl Gen {
 
     // ------------------------------------------------------- functions ----
 
+    /// The class's own names that an expression in its body uses
+    pub(super) fn class_names(&mut self, class: usize, e: X) -> R<std::collections::HashMap<String, (String, Ty)>> {
+        let (used, inside) = crate::model::class_body_names(e);
+        let mut out = std::collections::HashMap::new();
+        let attrs: Vec<(String, X)> = self.class(class).attrs.iter().map(|(n, v, _)| (n.clone(), *v)).filter(|(n, _)| used.contains(n)).collect();
+        for (name, value) in attrs {
+            if at(value) > at(e) && out.contains_key(&name) {
+                return self.no(at(e), format!("{name}, which the class body changes later"));
+            }
+            if at(value) < at(e) {
+                let kept = self.class_attribute(class, &name, at(e))?;
+                out.insert(name, (kept.code, kept.ty));
+            }
+        }
+        let fields: Vec<(String, X)> = self.class(class).fields.iter().filter_map(|f| Some((f.name.clone(), f.default?))).collect();
+        for (name, value) in fields.into_iter().filter(|(n, v)| used.contains(n) && at(*v) < at(e)) {
+            if !matches!(value, Expr::Constant(_)) {
+                return self.no(at(e), format!("a default made from the field {name}"));
+            }
+            let made = self.value(value)?;
+            out.insert(name, (format!("({})", typed(&made)), made.ty));
+        }
+        match inside.iter().find(|n| out.contains_key(*n)) {
+            Some(n) => self.no(at(e), format!("{n} in and outside a comprehension or lambda in a class body")),
+            None => Ok(out),
+        }
+    }
+
     /// Defaults are worked out once, where the function is defined
     fn defaults(&mut self, id: usize) -> R<String> {
         let mut out = String::new();
@@ -1601,8 +1641,14 @@ impl Gen {
             }
             let key = local(id, &name);
             let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
-            let made = self.expr(default, &hint)?;
-            let made = self.store(&key, made)?;
+            let names = match self.m.funcs[id].class {
+                Some(class) => self.class_names(class, default)?,
+                None => Default::default(),
+            };
+            self.cx.layers.push(names);
+            let made = self.expr(default, &hint);
+            self.cx.layers.pop();
+            let made = self.store(&key, made?)?;
             out.push_str(&format!("py::set_global(&{}, {});\n", Gen::default_static(id, &name), made.own()));
         }
         Ok(out)
@@ -1625,8 +1671,11 @@ impl Gen {
                 }
                 let key = (Slot::Attr, class, name.clone());
                 let hint = self.facts.get(&key).cloned().unwrap_or(Ty::Unknown);
-                let made = self.expr(value, &hint)?;
-                let made = self.store(&key, made)?;
+                let names = self.class_names(class, value)?;
+                self.cx.layers.push(names);
+                let made = self.expr(value, &hint);
+                self.cx.layers.pop();
+                let made = self.store(&key, made?)?;
                 out.push_str(&format!("py::set_global(&{}, {});\n", self.attr_static(class, &name), made.own()));
             }
         }

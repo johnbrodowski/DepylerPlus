@@ -138,7 +138,7 @@ impl Gen {
         Ok(match self.full(&made.ty) {
             Ty::Str => format!("&{}", self.up(&format!("py::codecs::ascii_text({})", made.by_ref()))),
             Ty::Any => format!("&{}", self.up(&format!("py::codecs::encoded({})", made.by_ref()))),
-            _ => self.coerce(made, &Ty::Bytes)?.by_ref(),
+            _ => self.held_bytes(made)?.by_ref(),
         })
     }
 
@@ -152,11 +152,11 @@ impl Gen {
         };
         let slots = self.slots(g, name, names, names.len())?;
         let data = self.required(slots[0], g.offset)?;
-        let data = if decoding { self.encoded_arg(data)? } else { self.arg_as(data, &Ty::Bytes)?.by_ref() };
+        let data = if decoding { self.encoded_arg(data)? } else { self.bytes_like(data)?.by_ref() };
         let altchars = match slots.get(1).copied().flatten().filter(|a| !a.written().is_some_and(is_none)) {
             _ if name.starts_with("urlsafe") => "Some(&py::b(b\"-_\"))".to_string(),
             Some(a) if decoding => format!("Some({})", self.encoded_arg(a)?),
-            Some(a) => format!("Some({})", self.arg_as(a, &Ty::Bytes)?.by_ref()),
+            Some(a) => format!("Some({})", self.bytes_like(a)?.by_ref()),
             None => "None".to_string(),
         };
         let code = if decoding {
@@ -188,6 +188,14 @@ impl Gen {
         }
     }
 
+    /// The format of a call whose result has the same type whatever it says
+    fn any_format(&mut self, a: &Arg, offset: u32) -> R<String> {
+        if a.written().and_then(text).is_some() {
+            return Ok(self.format_of(a, offset)?.0);
+        }
+        Ok(self.arg_as(a, &Ty::Str)?.by_ref())
+    }
+
     fn structure(&mut self, name: &str, g: &Given) -> R<Option<E>> {
         let offset = g.offset;
         match name {
@@ -195,13 +203,21 @@ impl Gen {
                 if !g.named.is_empty() || g.at.first().is_some_and(|a| a.star) {
                     return self.no(offset, "these arguments for pack()");
                 }
-                let (format, _) = self.format_of(g.need(0)?, offset)?;
-                let values = self.boxed_list(g.at[1..].to_vec())?;
+                let format = self.any_format(g.need(0)?, offset)?;
+                let mut values = Vec::new();
+                for a in &g.at[1..] {
+                    let made = if a.star { None } else { Some(self.arg(a, &Ty::Unknown)?) };
+                    values.push(match made {
+                        Some(made) if self.full(&made.ty) == Ty::Native("bytearray") => Arg::done(self.held_bytes(made)?),
+                        _ => a.clone(),
+                    });
+                }
+                let values = self.boxed_list(values)?;
                 Ok(Some(E::atom(self.up(&format!("py::codecs::pack({format}, {values})")), Ty::Bytes)))
             }
             "calcsize" => {
                 let slots = self.slots(g, name, &["format"], 1)?;
-                let (format, _) = self.format_of(self.required(slots[0], offset)?, offset)?;
+                let format = self.any_format(self.required(slots[0], offset)?, offset)?;
                 Ok(Some(E::atom(self.up(&format!("py::codecs::calcsize({format})")), Ty::Int)))
             }
             "unpack" | "unpack_from" | "iter_unpack" => {
@@ -209,7 +225,7 @@ impl Gen {
                 let slots = self.slots(g, name, names, names.len())?;
                 let layout = self.fields_of(self.required(slots[0], offset)?, offset)?;
                 let format = &layout.format;
-                let data = self.arg_as(self.required(slots[1], offset)?, &Ty::Bytes)?.by_ref();
+                let data = self.bytes_like(self.required(slots[1], offset)?)?.by_ref();
                 let call = match name {
                     "unpack" => format!("py::codecs::unpack({format}, {data})"),
                     "iter_unpack" => format!("py::codecs::iter_unpack({format}, {data})"),
@@ -237,7 +253,8 @@ impl Gen {
     }
 
     /// What a format says the values are: written out, or worked out with
-    /// `%d` in it and every field of one kind
+    /// `%d` in it and every field of one kind. Of any other format the values
+    /// are only known while running
     fn fields_of(&mut self, a: &Arg, offset: u32) -> R<Fields> {
         if let Some(Expr::BinOp(b)) = a.written().filter(|_| a.written().and_then(text).is_none()) {
             if let Some(item) = (b.op == rustpython_parser::ast::Operator::Mod).then(|| text(&b.left).and_then(one_kind)).flatten() {
@@ -245,12 +262,19 @@ impl Gen {
                 return Ok(Fields { format, items: vec![item], many: true });
             }
         }
+        if a.written().and_then(text).is_none() {
+            let format = self.arg_as(a, &Ty::Str)?.by_ref();
+            return Ok(Fields { format, items: Vec::new(), many: true });
+        }
         let (format, items) = self.format_of(a, offset)?;
         Ok(Fields { format, items, many: false })
     }
 
     /// The tuple made of the values named `v`, with the type of every item
     fn row_of(&mut self, v: &str, layout: &Fields, offset: u32) -> R<(String, Ty)> {
+        if layout.many && layout.items.is_empty() {
+            return Ok((format!("py::Tup::new({v})"), Ty::VTuple(Box::new(Ty::Any))));
+        }
         let types: Vec<Ty> = layout
             .items
             .iter()
@@ -771,7 +795,7 @@ impl Gen {
 struct Fields {
     format: String,
     items: Vec<Item>,
-    /// Any number of the one item there is
+    /// Any number of the one item there is, or of anything when there is none
     many: bool,
 }
 

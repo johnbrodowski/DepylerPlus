@@ -1,6 +1,7 @@
 // Files, paths and the `os` calls that go with them
+use super::thread::{Program, ProgramCell};
 use super::*;
-use std::io::Write;
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path as StdPath, PathBuf};
 
 pub fn os_error(err: &std::io::Error, name: &str) -> Exc {
@@ -15,8 +16,21 @@ pub fn os_error(err: &std::io::Error, name: &str) -> Exc {
             let text = text.rsplit_once(" (os error ").map_or(text.as_str(), |(words, _)| words).to_string();
             ("OSError", err.raw_os_error().unwrap_or(0), text)
         }
-        // ERROR_INVALID_NAME
-        _ if err.raw_os_error() == Some(123) => ("OSError", 22, "Invalid argument".to_string()),
+        _ if cfg!(windows) && err.raw_os_error().is_some() => {
+            // what C makes of the Windows number, in C's words
+            let (code, text) = match windows_errno(err.raw_os_error().unwrap_or(0)) {
+                2 => (2, "No such file or directory"),
+                9 => (9, "Bad file descriptor"),
+                12 => (12, "Not enough space"),
+                13 => (13, "Permission denied"),
+                17 => (17, "File exists"),
+                24 => (24, "Too many open files"),
+                28 => (28, "No space left on device"),
+                32 => (32, "Broken pipe"),
+                _ => (22, "Invalid argument"),
+            };
+            ("OSError", code, text.to_string())
+        }
         _ => {
             let code = err.raw_os_error().unwrap_or(0);
             return Exc::unnumbered(&format!("[Errno {code}] {err}: {}", str_repr(name)), name);
@@ -25,17 +39,124 @@ pub fn os_error(err: &std::io::Error, name: &str) -> Exc {
     named(class, code, &text, name)
 }
 
+/// The error of a call that asks the system directly, as `os` and `pathlib` do
+/// where `open` goes through C. Windows words these in its own way
+pub fn system_error(err: &std::io::Error, name: &str, second: Option<&str>) -> Exc {
+    let Some(code) = err.raw_os_error().filter(|_| cfg!(windows)) else {
+        return match second {
+            None => os_error(err, name),
+            Some(second) => os_error(err, name).with_second_file(second),
+        };
+    };
+    let text = err.to_string();
+    let text = text.rsplit_once(" (os error ").map_or(text.as_str(), |(words, _)| words);
+    let text = Value::Str(Str::from(text.trim_end_matches(|c: char| c == '.' || c.is_whitespace())));
+    let second = second.map_or(Value::None, |name| Value::Str(Str::from(name)));
+    let number = Value::Int(windows_errno(code).into());
+    Exc::with_args("OSError", vec![number, text, Value::Str(Str::from(name)), Value::Int(code.into()), second])
+}
+
+/// The C error number CPython gives for a Windows one
+fn windows_errno(code: i32) -> i32 {
+    match code {
+        2 | 3 | 15 | 18 | 53 | 67 | 161 | 206 => 2,
+        10 => 7,
+        11 | 188..=202 => 8,
+        6 | 114 | 130 => 9,
+        128 | 129 => 10,
+        89 | 164 | 215 => 11,
+        7..=9 | 1816 => 12,
+        5 | 16 | 19..=36 | 65 | 82 | 83 | 108 | 132 | 158 | 167 => 13,
+        80 | 183 => 17,
+        17 => 18,
+        267 => 20,
+        4 => 24,
+        112 => 28,
+        109 | 232 => 32,
+        145 => 41,
+        1113 => 42,
+        10000..=11999 => code,
+        _ => 22,
+    }
+}
+
 fn named(class: &'static str, code: i32, text: &str, name: &str) -> Exc {
     let text = Value::Str(Str::from(text));
     Exc::with_args(class, vec![Value::Int(code.into()), text, Value::Str(Str::from(name))])
 }
 
 enum Mode {
-    Read { data: Vec<u8>, at: usize },
+    Read(Reading),
+    /// Bytes, read as they are asked for, and written too with a "+" mode
+    Stream(std::io::BufReader<std::fs::File>),
     Write(std::io::BufWriter<std::fs::File>),
     Out,
     Err,
     Closed,
+}
+
+/// Text, read and decoded a piece at a time
+struct Reading {
+    /// None for standard input
+    source: Option<std::fs::File>,
+    /// The start of a character whose end has not been read yet
+    raw: Vec<u8>,
+    /// What was decoded, and how much of it the program has had
+    text: String,
+    at: usize,
+    /// A "\r" that may turn out to be the start of "\r\n"
+    held: bool,
+    errors: String,
+    /// Every line ending becomes "\n"
+    translate: bool,
+}
+
+impl Reading {
+    fn new(source: Option<std::fs::File>, errors: &str, translate: bool) -> Reading {
+        Reading { source, raw: Vec::new(), text: String::new(), at: 0, held: false, errors: errors.to_string(), translate }
+    }
+    fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+    fn take(&mut self, end: usize) -> Str {
+        let part = Str::from(self.rest()[..end].to_string());
+        self.at += end;
+        part
+    }
+    /// Decode another piece, or the last one
+    fn add(&mut self, piece: &[u8], last: bool, any_end: bool) -> Res<()> {
+        self.raw.extend_from_slice(piece);
+        let ready = if last { self.raw.len() } else { whole_characters(&self.raw) };
+        let data: Vec<u8> = self.raw.drain(..ready).collect();
+        let mut text = if std::mem::take(&mut self.held) { "\r".to_string() } else { String::new() };
+        match String::from_utf8(data) {
+            Ok(good) => text.push_str(&good),
+            Err(bad) => text.push_str(&Bytes::from(bad.into_bytes()).decode("utf-8", &self.errors)?),
+        }
+        if (self.translate || any_end) && !last && text.ends_with('\r') {
+            text.pop();
+            self.held = true;
+        }
+        if self.translate && text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        self.text.drain(..std::mem::take(&mut self.at));
+        self.text.push_str(&text);
+        Ok(())
+    }
+}
+
+/// How much of the data is not the start of a character that is cut off
+fn whole_characters(data: &[u8]) -> usize {
+    let mut at = 0;
+    while let Err(e) = std::str::from_utf8(&data[at..]) {
+        at += e.valid_up_to();
+        match e.error_len() {
+            Some(n) => at += n,
+            None => return at,
+        }
+    }
+    data.len()
 }
 
 struct FileObj {
@@ -44,6 +165,18 @@ struct FileObj {
     native_lines: bool,
     /// Opened with `b`, so it holds bytes rather than text
     binary: bool,
+    /// Opened with `newline=""`: a lone "\r" ends a line too
+    any_end: bool,
+    /// `name` and `mode`
+    name: Str,
+    opened: Str,
+}
+
+impl FileObj {
+    fn standard(mode: Mode, name: &'static str) -> File {
+        let (name, opened) = (s(name), s(if matches!(mode, Mode::Read(_)) { "r" } else { "w" }));
+        File(Rc::new(RefCell::new(FileObj { mode, native_lines: false, binary: false, any_end: false, name, opened })))
+    }
 }
 
 /// An open file, or standard output or error
@@ -51,10 +184,16 @@ struct FileObj {
 pub struct File(Rc<RefCell<FileObj>>);
 
 pub fn stdout() -> File {
-    File(Rc::new(RefCell::new(FileObj { mode: Mode::Out, native_lines: false, binary: false })))
+    FileObj::standard(Mode::Out, "<stdout>")
 }
 pub fn stderr() -> File {
-    File(Rc::new(RefCell::new(FileObj { mode: Mode::Err, native_lines: false, binary: false })))
+    FileObj::standard(Mode::Err, "<stderr>")
+}
+/// One for the whole program, as it may hold text that was read but not used
+static STDIN: Program<File> =
+    Program::new(|| ProgramCell::new(FileObj::standard(Mode::Read(Reading::new(None, "strict", true)), "<stdin>")));
+pub fn stdin() -> File {
+    STDIN.with(File::clone)
 }
 
 pub fn open(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res<File> {
@@ -67,35 +206,80 @@ pub fn open_decoding(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str
     let shown = path.to_string_lossy().to_string();
     let fail = |e: std::io::Error| os_error(&e, &shown);
     let binary = mode.contains('b');
-    let mut options = std::fs::OpenOptions::new();
+    check_mode(mode)?;
+    let mut options = open_options();
     let opened = match mode.chars().find(|c| "rwax".contains(*c)).unwrap_or('r') {
         'r' => {
             if path.is_dir() {
                 return Err(named("PermissionError", 13, "Permission denied", &shown));
             }
-            let mut data = std::fs::read(path).map_err(fail)?;
-            if !binary {
-                let text = match errors {
-                    "replace" => String::from_utf8_lossy(&data).into_owned(),
-                    "ignore" => data.utf8_chunks().map(|chunk| chunk.valid()).collect(),
-                    _ => String::from_utf8(data)
-                        .map_err(|_| Exc::new("UnicodeDecodeError", "'utf-8' codec can't decode the file"))?,
-                };
-                data = if newline.is_none() { text.replace("\r\n", "\n").replace('\r', "\n") } else { text }.into_bytes();
+            let file = options.read(true).write(mode.contains('+')).open(path).map_err(fail)?;
+            if binary {
+                Mode::Stream(std::io::BufReader::new(file))
+            } else {
+                Mode::Read(Reading::new(Some(file), errors, newline.is_none()))
             }
-            Mode::Read { data, at: 0 }
         }
-        'a' => Mode::Write(std::io::BufWriter::new(options.append(true).create(true).open(path).map_err(fail)?)),
-        'x' => Mode::Write(std::io::BufWriter::new(options.write(true).create_new(true).open(path).map_err(fail)?)),
-        _ => Mode::Write(std::io::BufWriter::new(std::fs::File::create(path).map_err(fail)?)),
+        how => {
+            match how {
+                'a' => options.append(true).create(true),
+                'x' => options.write(true).create_new(true),
+                _ => options.write(true).create(true).truncate(true),
+            };
+            let mut file = options.read(mode.contains('+')).open(path).map_err(fail)?;
+            if how == 'a' {
+                // so that `tell` counts what is there already
+                file.seek(SeekFrom::End(0)).map_err(fail)?;
+            }
+            if mode.contains('+') {
+                Mode::Stream(std::io::BufReader::new(file))
+            } else {
+                Mode::Write(std::io::BufWriter::new(file))
+            }
+        }
     };
     let native_lines = cfg!(windows) && !binary && newline.is_none();
-    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines, binary }))))
+    let (any_end, name) = (newline == Some(""), Str::from(shown));
+    // a file of bytes says its mode in a fixed order
+    let opened_as = Str::from(match mode.chars().find(|c| "rwax".contains(*c)).filter(|_| binary) {
+        Some('w') if mode.contains('+') => "rb+".to_string(),
+        Some(how) => format!("{how}b{}", if mode.contains('+') { "+" } else { "" }),
+        None => mode.to_string(),
+    });
+    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines, binary, any_end, name, opened: opened_as }))))
+}
+
+fn check_mode(mode: &str) -> Res<()> {
+    let fail = |text: &str| Err(Exc::new("ValueError", text));
+    let twice = mode.char_indices().any(|(i, c)| mode[..i].contains(c));
+    if twice || !mode.chars().all(|c| "rwaxbt+".contains(c)) {
+        return fail(&format!("invalid mode: {}", Str::from(mode).repr()));
+    }
+    if mode.contains('b') && mode.contains('t') {
+        return fail("can't have text and binary mode at once");
+    }
+    match mode.chars().filter(|c| "rwax".contains(*c)).count() {
+        0 => fail("Must have exactly one of create/read/write/append mode and at most one plus"),
+        1 => Ok(()),
+        _ => fail("must have exactly one of create/read/write/append mode"),
+    }
+}
+
+/// As CPython opens files: on Windows an open file cannot be deleted
+fn open_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        const SHARE_READ_AND_WRITE: u32 = 3;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, SHARE_READ_AND_WRITE);
+    }
+    options
 }
 
 /// `open` with a mode that is only known while running, so the program was
 /// built for a file of text
 pub fn open_text(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -> Res<File> {
+    check_mode(mode)?;
     if mode.contains(['b', '+']) {
         cannot(&format!("the open() mode {mode:?} when it is not written out"));
     }
@@ -105,21 +289,101 @@ pub fn open_text(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str>) -
 fn closed() -> Exc {
     Exc::new("ValueError", "I/O operation on closed file.")
 }
+fn unnamed(err: std::io::Error) -> Exc {
+    Exc::new("OSError", &err.to_string())
+}
+
+/// The files `fileno` was asked about. Their numbers start at 3, after
+/// standard input, output and error
+static NUMBERED: Program<RefCell<Vec<Weak<RefCell<FileObj>>>>> = Program::new(|| ProgramCell::new(RefCell::new(Vec::new())));
+
+/// What `os.stat` and `os.fstat` give
+#[derive(Clone)]
+pub struct Stat(std::fs::Metadata);
+
+impl Stat {
+    pub fn size(&self) -> i64 {
+        self.0.len() as i64
+    }
+    pub fn modified(&self) -> f64 {
+        let Ok(time) = self.0.modified() else { return 0.0 };
+        match time.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_secs() as f64 + f64::from(after.subsec_nanos()) * 1e-9,
+            Err(before) => -before.duration().as_secs_f64(),
+        }
+    }
+}
+
+impl Object for Stat {
+    fn class_name(&self) -> &'static str {
+        "stat_result"
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["stat_result"]
+    }
+    fn address(&self) -> usize {
+        self as *const Stat as usize
+    }
+    fn obj_repr(&self) -> String {
+        cannot("printing an os.stat_result")
+    }
+    fn attr(&self, name: &str) -> Res<Value> {
+        Ok(match name {
+            "st_size" => self.size().to_value(),
+            "st_mtime" => self.modified().to_value(),
+            _ => cannot(&format!("{name} of an os.stat_result")),
+        })
+    }
+}
+
+pub fn os_stat(name: &Str) -> Res<Stat> {
+    std::fs::metadata(&**name).map(Stat).map_err(|e| system_error(&e, name, None))
+}
+pub fn os_fstat(number: i64) -> Res<Stat> {
+    let bad = || {
+        let words = |text| Value::Str(s(text));
+        Exc::with_args(
+            "OSError",
+            if cfg!(windows) {
+                vec![Value::Int(9), words("The handle is invalid"), Value::None, Value::Int(6), Value::None]
+            } else {
+                vec![Value::Int(9), words("Bad file descriptor")]
+            },
+        )
+    };
+    if (0..3).contains(&number) {
+        cannot("os.fstat() of standard input or output");
+    }
+    let file = usize::try_from(number).ok().and_then(|n| NUMBERED.with(|all| all.borrow().get(n - 3)?.upgrade()));
+    let file = file.ok_or_else(bad)?;
+    let found = match &file.borrow().mode {
+        Mode::Read(Reading { source: Some(file), .. }) => file.metadata(),
+        Mode::Stream(file) => file.get_ref().metadata(),
+        Mode::Write(file) => file.get_ref().metadata(),
+        _ => return Err(bad()),
+    };
+    found.map(Stat).map_err(unnamed)
+}
 
 impl File {
     pub fn write_bytes(&self, bytes: &[u8]) -> Res<()> {
         let mut obj = self.0.borrow_mut();
+        let (binary, both) = (obj.binary, obj.opened.contains('+'));
         let done = match &mut obj.mode {
             Mode::Write(file) => file.write_all(bytes),
+            // first go to where reading has got to
+            Mode::Stream(file) if both => file.seek(SeekFrom::Current(0)).and_then(|_| file.get_mut().write_all(bytes)),
             Mode::Out => std::io::stdout().write_all(bytes),
             Mode::Err => {
                 flush();
                 std::io::stderr().write_all(bytes)
             }
-            Mode::Read { .. } => return Err(Exc::new("OSError", "not writable")),
+            Mode::Stream(_) => return Err(Exc::new("OSError", "write")),
+            Mode::Read(_) => return Err(Exc::new("OSError", "not writable")),
+            Mode::Closed if binary => return Err(Exc::new("ValueError", "write to closed file")),
             Mode::Closed => return Err(closed()),
         };
-        done.map_err(|e| Exc::new("OSError", &e.to_string()))
+        done.map_err(unnamed)
     }
     pub fn write(&self, text: &str) -> Res<i64> {
         let native = self.0.borrow().native_lines && text.contains('\n');
@@ -136,32 +400,190 @@ impl File {
         }
         Ok(())
     }
-    /// The unread bytes up to `end` of them
-    pub fn read_bytes(&self, end: impl Fn(&[u8]) -> usize) -> Res<Vec<u8>> {
+    /// Read and decode some more, or all there is. False at the end
+    fn fill(&self, all: bool) -> Res<bool> {
+        let mut piece = Vec::new();
+        if matches!(self.0.borrow().mode, Mode::Read(Reading { source: None, .. })) {
+            // a line at a time, so that `input()` still gets the lines after it
+            let read = super::thread::blocking(|| {
+                let mut input = std::io::stdin().lock();
+                if all { input.read_to_end(&mut piece) } else { input.read_until(b'\n', &mut piece) }
+            });
+            read.map_err(unnamed)?;
+        }
         let mut obj = self.0.borrow_mut();
+        let any_end = obj.any_end;
         match &mut obj.mode {
-            Mode::Read { data, at } => {
-                let rest = &data[*at..];
-                let part = rest[..end(rest).min(rest.len())].to_vec();
-                *at += part.len();
-                Ok(part)
+            Mode::Read(text) => {
+                if let Some(file) = &mut text.source {
+                    let read = if all {
+                        file.read_to_end(&mut piece)
+                    } else {
+                        // CPython's own size, which decides how far it has read when it finds bad data
+                        piece.resize(8192, 0);
+                        file.read(&mut piece)
+                    };
+                    piece.truncate(read.map_err(unnamed)?);
+                }
+                text.add(&piece, all || piece.is_empty(), any_end)?;
+                Ok(!all && !piece.is_empty())
             }
+            Mode::Stream(_) => cannot("reading text from a file of bytes"),
             Mode::Closed => Err(closed()),
             _ => Err(Exc::new("OSError", "not readable")),
         }
     }
-    fn read_text(&self, end: impl Fn(&[u8]) -> usize) -> Res<Str> {
-        Ok(Str::from(String::from_utf8_lossy(&self.read_bytes(end)?).into_owned()))
+    /// The text up to the place `end` finds, reading on until it does. It is
+    /// given the unread text and how much of that it has seen
+    fn read_text(&self, mut end: impl FnMut(&str, usize) -> Option<usize>) -> Res<Str> {
+        let (mut seen, mut more) = (0, true);
+        loop {
+            if let Mode::Read(text) = &mut self.0.borrow_mut().mode {
+                if let Some(at) = end(text.rest(), seen) {
+                    return Ok(text.take(at));
+                }
+                seen = text.rest().len();
+                if !more {
+                    return Ok(text.take(seen));
+                }
+            }
+            more = self.fill(false)?;
+        }
+    }
+    /// The file of bytes, to do `what` with
+    fn stream<R>(&self, what: &str, work: impl FnOnce(&mut std::io::BufReader<std::fs::File>) -> std::io::Result<R>) -> Res<R> {
+        match &mut self.0.borrow_mut().mode {
+            Mode::Stream(file) => work(file).map_err(unnamed),
+            Mode::Read(_) => cannot("reading bytes from a file of text"),
+            Mode::Closed => Err(Exc::new("ValueError", &format!("{what} of closed file"))),
+            _ => Err(Exc::new("OSError", "read")),
+        }
+    }
+    /// Where the next byte is read or written
+    pub fn tell(&self) -> Res<i64> {
+        let mut obj = self.0.borrow_mut();
+        let binary = obj.binary;
+        let at = match &mut obj.mode {
+            Mode::Stream(file) => file.stream_position(),
+            // asking the writer itself would write out what it holds
+            Mode::Write(file) if binary => {
+                let waiting = file.buffer().len() as u64;
+                file.get_ref().stream_position().map(|n| n + waiting)
+            }
+            Mode::Closed => return Err(Exc::new("ValueError", "I/O operation on closed file")),
+            _ => cannot("tell() of a file of text"),
+        };
+        at.map(|n| n as i64).map_err(unnamed)
+    }
+    /// Go to `offset` from the start (0), from here (1) or from the end (2)
+    pub fn seek(&self, offset: i64, from: i64) -> Res<i64> {
+        let mut obj = self.0.borrow_mut();
+        let binary = obj.binary;
+        if matches!(obj.mode, Mode::Closed) {
+            return Err(Exc::new("ValueError", "seek of closed file"));
+        }
+        if let (Mode::Read(text), 0, 0) = (&mut obj.mode, offset, from) {
+            let Some(mut file) = text.source.take() else { cannot("seek() of standard input") };
+            file.seek(SeekFrom::Start(0)).map_err(unnamed)?;
+            *text = Reading::new(Some(file), &text.errors, text.translate);
+            return Ok(0);
+        }
+        let invalid = || Exc::with_args("OSError", vec![Value::Int(22), Value::Str(s("Invalid argument"))]);
+        let to = match from {
+            0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| invalid())?),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => return Err(Exc::new("ValueError", &format!("whence value {from} unsupported"))),
+        };
+        let at = match &mut obj.mode {
+            Mode::Stream(file) => file.seek(to),
+            Mode::Write(file) if binary => file.seek(to),
+            _ => cannot("seek() in a file of text to anywhere but its start"),
+        };
+        at.map(|n| n as i64).map_err(|_| invalid())
+    }
+    /// The number `os.fstat` knows this file by
+    pub fn fileno(&self) -> Res<i64> {
+        match self.0.borrow().mode {
+            Mode::Read(Reading { source: None, .. }) => return Ok(0),
+            Mode::Out => return Ok(1),
+            Mode::Err => return Ok(2),
+            Mode::Closed => return Err(Exc::new("ValueError", "I/O operation on closed file")),
+            _ => {}
+        }
+        let me = Rc::downgrade(&self.0);
+        let at = NUMBERED.with(|all| {
+            let mut all = all.borrow_mut();
+            let known = all.iter().position(|one| one.ptr_eq(&me));
+            let free = || all.iter().position(|one| one.strong_count() == 0);
+            let (at, len) = (known.or_else(free).unwrap_or(all.len()), all.len());
+            all.resize(len.max(at + 1), Weak::new());
+            all[at] = me;
+            at
+        });
+        Ok(at as i64 + 3)
     }
     pub fn read(&self, count: Option<i64>) -> Res<Str> {
-        let Some(count) = count.filter(|n| *n >= 0) else { return self.read_text(<[u8]>::len) };
-        self.read_text(|rest| {
-            let text = String::from_utf8_lossy(rest);
-            text.char_indices().nth(count as usize).map_or(rest.len(), |(i, _)| i)
+        let Some(count) = count.filter(|n| *n >= 0) else {
+            self.fill(true)?;
+            return self.read_text(|rest, _| Some(rest.len()));
+        };
+        if self.closed() {
+            return Err(closed());
+        }
+        let mut left = count as usize;
+        self.read_text(|rest, seen| match rest[seen..].char_indices().nth(left) {
+            Some((i, _)) => Some(seen + i),
+            None => {
+                left -= rest[seen..].chars().count();
+                (left == 0).then_some(rest.len())
+            }
         })
     }
     pub fn readline(&self) -> Res<Str> {
-        self.read_text(|rest| rest.iter().position(|b| *b == b'\n').map_or(rest.len(), |i| i + 1))
+        let any_end = self.0.borrow().any_end;
+        self.read_text(|rest, seen| {
+            let end = seen + rest[seen..].find(|c| c == '\n' || any_end && c == '\r')?;
+            Some(if rest[end..].starts_with("\r\n") { end + 2 } else { end + 1 })
+        })
+    }
+    /// The lines of a loop over the file, each read when it is asked for
+    pub fn lines(&self) -> Iter<Str> {
+        let file = self.clone();
+        Iter::from_fn(move || file.readline().map(|line| Some(line).filter(|line| !line.is_empty())))
+    }
+    pub fn lines_bytes(&self) -> Iter<Bytes> {
+        let (file, mut begun) = (self.clone(), false);
+        Iter::from_fn(move || {
+            if !std::mem::replace(&mut begun, true) {
+                file.entered()?;
+            }
+            file.next_bytes()
+        })
+    }
+    /// The same for `next(file)`, which a closed file answers in other words
+    pub fn more_bytes(&self) -> Iter<Bytes> {
+        let file = self.clone();
+        Iter::from_fn(move || file.next_bytes())
+    }
+    pub fn next_bytes(&self) -> Res<Option<Bytes>> {
+        self.readline_bytes().map(|line| Some(line).filter(|line| !line.is_empty()))
+    }
+    /// The file, unless it is closed
+    pub fn entered(&self) -> Res<&File> {
+        if self.closed() { Err(closed()) } else { Ok(self) }
+    }
+    pub fn is_binary(&self) -> bool {
+        self.0.borrow().binary
+    }
+    pub fn closed(&self) -> bool {
+        matches!(self.0.borrow().mode, Mode::Closed)
+    }
+    pub fn name(&self) -> Str {
+        self.0.borrow().name.clone()
+    }
+    pub fn mode(&self) -> Str {
+        self.0.borrow().opened.clone()
     }
     pub fn readlines(&self) -> Res<List<Str>> {
         let mut lines = Vec::new();
@@ -184,31 +606,33 @@ impl File {
         Ok(())
     }
     pub fn read_data(&self, count: Option<i64>) -> Res<Bytes> {
-        let most = count.filter(|n| *n >= 0).map_or(usize::MAX, |n| n as usize);
-        Ok(Bytes::from(self.read_bytes(|rest| rest.len().min(most))?))
+        let most = count.filter(|n| *n >= 0).map_or(u64::MAX, |n| n as u64);
+        let mut data = Vec::new();
+        self.stream("read", |file| file.take(most).read_to_end(&mut data))?;
+        Ok(Bytes::from(data))
     }
     pub fn readline_bytes(&self) -> Res<Bytes> {
-        let line = |rest: &[u8]| rest.iter().position(|b| *b == b'\n').map_or(rest.len(), |i| i + 1);
-        Ok(Bytes::from(self.read_bytes(line)?))
+        let mut line = Vec::new();
+        self.stream("readline", |file| file.read_until(b'\n', &mut line))?;
+        Ok(Bytes::from(line))
     }
     pub fn readlines_bytes(&self) -> Res<List<Bytes>> {
-        let mut lines = Vec::new();
-        loop {
-            let line = self.readline_bytes()?;
-            if line.is_empty() {
-                return Ok(List::new(lines));
-            }
-            lines.push(line);
-        }
+        Ok(List::new(self.lines_bytes().rest()?))
     }
     pub fn flush(&self) -> Res<()> {
-        if let Mode::Write(file) = &mut self.0.borrow_mut().mode {
-            file.flush().map_err(|e| Exc::new("OSError", &e.to_string()))?;
+        let mut obj = self.0.borrow_mut();
+        let writing = obj.binary && &*obj.opened != "rb";
+        match &mut obj.mode {
+            Mode::Write(file) => file.flush().map_err(unnamed),
+            Mode::Closed if writing => Err(Exc::new("ValueError", "flush of closed file")),
+            Mode::Closed => Err(closed()),
+            _ => Ok(()),
         }
-        Ok(())
     }
     pub fn close(&self) -> Res<()> {
-        self.flush()?;
+        if !self.closed() {
+            self.flush()?;
+        }
         self.0.borrow_mut().mode = Mode::Closed;
         Ok(())
     }
@@ -224,18 +648,33 @@ impl Drop for Closer {
 
 impl Object for File {
     fn class_name(&self) -> &'static str {
-        "TextIOWrapper"
+        let obj = self.0.borrow();
+        match (obj.binary, obj.opened.contains('+'), obj.opened.contains('r')) {
+            (false, ..) => "TextIOWrapper",
+            (_, true, _) => "BufferedRandom",
+            (.., true) => "BufferedReader",
+            _ => "BufferedWriter",
+        }
     }
     fn classes(&self) -> &'static [&'static str] {
-        &["TextIOWrapper"]
+        if self.0.borrow().binary { &["file", "BufferedIOBase"] } else { &["file", "TextIOWrapper"] }
     }
     fn address(&self) -> usize {
         Rc::as_ptr(&self.0) as *const u8 as usize
     }
+    /// An attribute of a file whose type is only known at run time
+    fn attr(&self, name: &str) -> Res<Value> {
+        Ok(match name {
+            "name" => self.name().to_value(),
+            "mode" => self.mode().to_value(),
+            "closed" => self.closed().to_value(),
+            _ => cannot(&format!("the attribute {name} of a file")),
+        })
+    }
     /// A method of a file whose type is only known at run time
     fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
         let binary = self.0.borrow().binary;
-        let most = usize::from(matches!(name, "read" | "write" | "writelines"));
+        let most = if name == "seek" { 2 } else { usize::from(matches!(name, "read" | "write" | "writelines")) };
         takes_at_most(name, &args, most)?;
         let arg = || args.first().ok_or_else(|| Exc::new("TypeError", &format!("{name}() is missing an argument")));
         let count = || args.first().map_or(Ok(None), Option::<i64>::from_value);
@@ -252,8 +691,17 @@ impl Object for File {
             "read" => self.read(count()?)?.to_value(),
             "readline" if binary => self.readline_bytes()?.to_value(),
             "readline" => self.readline()?.to_value(),
-            "readlines" | "__iter__" if binary => self.readlines_bytes()?.into_value(),
-            "readlines" | "__iter__" => self.readlines()?.into_value(),
+            "readlines" if binary => self.readlines_bytes()?.into_value(),
+            "readlines" => self.readlines()?.into_value(),
+            // a step of a loop over the file; None at the end
+            "next line" if binary => self.next_bytes()?.map_or(Value::None, Value::Bytes),
+            "next line" => self.lines().step()?.map_or(Value::None, Value::Str),
+            "tell" => self.tell()?.to_value(),
+            "seek" => {
+                let from = args.get(1).map_or(Ok(0), i64::from_value)?;
+                self.seek(i64::from_value(arg()?)?, from)?.to_value()
+            }
+            "fileno" => self.fileno()?.to_value(),
             "flush" => {
                 self.flush()?;
                 Value::None
@@ -293,7 +741,7 @@ impl Path {
         self.0.to_string_lossy().into_owned()
     }
     fn fail(&self) -> impl Fn(std::io::Error) -> Exc + '_ {
-        |e| os_error(&e, &self.text())
+        |e| system_error(&e, &self.text(), None)
     }
     pub fn join(&self, part: impl AsRef<StdPath>) -> Path {
         path(self.0.join(part))
@@ -332,6 +780,15 @@ impl Path {
     pub fn read_text(&self) -> Res<Str> {
         open(self, "r", None)?.read(None)
     }
+    pub fn read_bytes(&self) -> Res<Bytes> {
+        open(self, "rb", None)?.read_data(None)
+    }
+    pub fn write_bytes(&self, data: &Bytes) -> Res<i64> {
+        let file = open(self, "wb", None)?;
+        file.write_data(data)?;
+        file.close()?;
+        Ok(data.len() as i64)
+    }
     pub fn write_text(&self, text: &str) -> Res<i64> {
         let file = open(self, "w", None)?;
         let count = file.write(text)?;
@@ -339,22 +796,26 @@ impl Path {
         Ok(count)
     }
     pub fn mkdir(&self, parents: bool, exist_ok: bool) -> Res<()> {
-        if exist_ok && self.is_dir() {
-            return Ok(());
+        let Err(err) = std::fs::create_dir(&self.0) else { return Ok(()) };
+        if parents && err.kind() == std::io::ErrorKind::NotFound && self.0.parent().is_some_and(|up| path(up).0 != self.0) {
+            self.parent().mkdir(true, true)?;
+            return self.mkdir(false, exist_ok);
         }
-        if parents { std::fs::create_dir_all(&self.0) } else { std::fs::create_dir(&self.0) }.map_err(self.fail())
+        if exist_ok && self.is_dir() { Ok(()) } else { Err(self.fail()(err)) }
     }
     pub fn unlink(&self, missing_ok: bool) -> Res<()> {
-        if missing_ok && !self.exists() {
-            return Ok(());
+        match std::fs::remove_file(&self.0) {
+            Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            done => done.map_err(self.fail()),
         }
-        std::fs::remove_file(&self.0).map_err(self.fail())
+    }
+    pub fn stat(&self) -> Res<Stat> {
+        os_stat(&Str::from(self.text()))
     }
     pub fn iterdir(&self) -> Res<List<Path>> {
-        let mut found: Vec<PathBuf> =
-            std::fs::read_dir(&self.0).map_err(self.fail())?.flatten().map(|entry| entry.path()).collect();
-        found.sort();
-        Ok(List::new(found.into_iter().map(path).collect()))
+        // in the order the system gives them, as in Python
+        let found = std::fs::read_dir(&self.0).map_err(self.fail())?.flatten();
+        Ok(List::new(found.map(|entry| path(entry.path())).collect()))
     }
 }
 
@@ -406,7 +867,8 @@ impl Object for Path {
         }
         // the parameters of each method, in the order `pathlib` takes them
         let order: &[&str] = match name {
-            "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" => &[],
+            "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes" => &[],
+            "write_bytes" => &["data"],
             "read_text" => &["encoding", "errors"],
             "write_text" => &["data", "encoding", "errors", "newline"],
             "mkdir" => &["mode", "parents", "exist_ok"],
@@ -454,6 +916,8 @@ impl Object for Path {
         };
         Ok(match name {
             "exists" => self.exists().to_value(),
+            "stat" => self.stat()?.to_value(),
+            "read_bytes" => self.read_bytes()?.to_value(),
             "is_file" => self.is_file().to_value(),
             "is_dir" => self.is_dir().to_value(),
             "resolve" => self.resolve().to_value(),
@@ -554,13 +1018,49 @@ pub fn os_splitext(name: &Str) -> (Str, Str) {
     }
 }
 pub fn os_remove(name: &Str) -> Res<()> {
-    std::fs::remove_file(&**name).map_err(|e| os_error(&e, name))
+    std::fs::remove_file(&**name).map_err(|e| system_error(&e, name, None))
+}
+pub fn os_mkdir(name: &Str) -> Res<()> {
+    std::fs::create_dir(&**name).map_err(|e| system_error(&e, name, None))
+}
+pub fn os_rmdir(name: &Str) -> Res<()> {
+    std::fs::remove_dir(&**name).map_err(|e| system_error(&e, name, None))
+}
+/// `os.replace`, and `os.rename`, which on Windows never writes over a file
+pub fn os_rename(from: &Str, to: &Str, replace: bool) -> Res<()> {
+    let fail = |e| system_error(&e, from, Some(to));
+    let same = || std::fs::canonicalize(&**from).ok() == std::fs::canonicalize(&**to).ok();
+    if cfg!(windows) && !replace && std::fs::symlink_metadata(&**to).is_ok() && std::fs::symlink_metadata(&**from).is_ok() && !same() {
+        // ERROR_ALREADY_EXISTS
+        return Err(fail(std::io::Error::from_raw_os_error(183)));
+    }
+    std::fs::rename(&**from, &**to).map_err(fail)
+}
+pub fn os_link(from: &Str, to: &Str) -> Res<()> {
+    std::fs::hard_link(&**from, &**to).map_err(|e| system_error(&e, from, Some(to)))
 }
 pub fn os_makedirs(name: &Str, exist_ok: bool) -> Res<()> {
-    path(name).mkdir(true, exist_ok)
+    let folder = StdPath::new(&**name);
+    let (mut up, mut last) = (os_dirname(name), os_basename(name));
+    if up.len() < name.len() && last.is_empty() {
+        (up, last) = (os_dirname(&up), os_basename(&up));
+    }
+    if !up.is_empty() && up.len() < name.len() && !StdPath::new(&*up).exists() {
+        match os_makedirs(&up, exist_ok) {
+            Err(e) if !e.is("FileExistsError") => return Err(e),
+            _ if &*last == "." => return Ok(()),
+            _ => {}
+        }
+    }
+    match std::fs::create_dir(folder) {
+        Err(_) if exist_ok && folder.is_dir() => Ok(()),
+        made => made.map_err(|e| system_error(&e, name, None)),
+    }
 }
 pub fn os_listdir(name: &Str) -> Res<List<Str>> {
-    Ok(List::collect(path(name).iterdir()?.iter().map(|p| p.name())))
+    // in the order the system gives them, as in Python
+    let found = std::fs::read_dir(&**name).map_err(|e| system_error(&e, name, None))?.flatten();
+    Ok(List::collect(found.map(|entry| Str::from(entry.file_name().to_string_lossy().into_owned()))))
 }
 pub fn os_getcwd() -> Str {
     std::env::current_dir().map_or(s("."), |p| Str::from(p.to_string_lossy().into_owned()))

@@ -113,14 +113,20 @@ impl Gen {
             Ty::Any => (self.up(&format!("{}.iter()", e.head())), Ty::Any),
             Ty::Opt(inner) => {
                 let some = self.up(&format!("py::some({})", e.own()));
+                self.header = lazy;
                 return self.iter_of(E::atom(some, *inner), offset);
             }
-            Ty::Native("file") => (format!("{}.iter()", self.up(&format!("{}.readlines()", e.head()))), Ty::Str),
-            Ty::Native("binary file") => (format!("{}.iter()", self.up(&format!("{}.readlines_bytes()", e.head()))), Ty::Bytes),
+            Ty::Native("file" | "binary file") => {
+                self.header = lazy;
+                self.walks |= lazy;
+                let lines = self.lines_of(&e);
+                return self.iter_of(lines, offset);
+            }
             Ty::Type(c) if self.class(c).is_enum => (format!("{}::all().into_iter()", self.rust(&Ty::Class(c))), Ty::Class(c)),
             Ty::Class(c) if self.method(c, "__iter__").is_some() => {
                 let id = self.method(c, "__iter__").unwrap_or(0);
                 let made = self.call_method(e, c, "__iter__", id, Vec::new(), offset)?;
+                self.header = lazy;
                 return self.iter_of(made, offset);
             }
             Ty::Class(c) if self.class(c).builtin_base.is_some() => {
@@ -135,6 +141,22 @@ impl Gen {
             Ty::Ext(path) => return self.layer_iter(e, &path, offset),
             other => return self.no(offset, format!("looping over {}", self.show(&other))),
         })
+    }
+
+    /// What `a, b = value` takes from: no more than it needs of an iterator
+    pub(super) fn unpack_from(&mut self, value: E, offset: u32) -> R<(String, Ty)> {
+        match self.t.see(&value.ty) {
+            Ty::Any => return Ok((self.up(&format!("{}.unpacked()", value.head())), Ty::Any)),
+            Ty::Iter(_) | Ty::Class(_) | Ty::Native("file" | "binary file") => self.header = true,
+            _ => {}
+        }
+        self.iter_of(value, offset)
+    }
+
+    /// The lines of a file, each read when it is asked for
+    fn lines_of(&self, file: &E) -> E {
+        let (method, line) = if self.full(&file.ty) == Ty::Native("file") { ("lines", Ty::Str) } else { ("lines_bytes", Ty::Bytes) };
+        E::atom(format!("{}.{method}()", file.head()), Ty::Iter(Box::new(line)))
     }
 
     /// Change each item to another type
@@ -366,6 +388,25 @@ impl Gen {
         Ok(Some(format!("{{ let mut {hit} = {}; {body} {hit} }}", !stop_when)))
     }
 
+    /// `iter(function, last)`: what the function gives, until it gives `last`
+    fn iter_until(&mut self, g: Given, whole: X) -> R<E> {
+        let names = crate::model::names_in(whole);
+        let (made_once, function) = self.once(g.need(0)?, &[])?;
+        let kept = self.default_lets(&function, 0)?;
+        let last = self.arg(g.need(1)?, &Ty::Unknown)?;
+        let (f, stop, done) = (self.temp("f"), self.temp("last"), self.temp("done"));
+        let setup = format!("{made_once}{kept}let {stop} = {}; let mut {done} = false; ", typed(&last));
+        let last = E::place(stop, last.ty);
+        self.lazy(false, setup, &names, |g, _| {
+            let (made, ret) = g.inline_keeping(&function, &[], &Ty::Unknown, "")?;
+            let made_here = g.up("made");
+            let call = format!("match {f}() {{ Err(e) if e.is(\"StopIteration\") => {{ {done} = true; return Ok(None); }}, made => {made_here} }}");
+            let ends = g.equal(E::place("x", ret.clone()), last)?;
+            let check = g.check_generator();
+            Ok((format!("if {done} {{ return Ok(None); }}\nlet mut {f} = {made};\nlet x = {call};{check}\nif !({ends}) {{ return Ok(Some(x)); }}\n{done} = true;"), ret))
+        })
+    }
+
     /// `iter(x)`: reads `x` as it is asked, and an iterator is its own
     fn iter_made(&mut self, g: Given) -> R<E> {
         let made = self.arg(g.need(0)?, &Ty::Unknown)?;
@@ -391,7 +432,16 @@ impl Gen {
                 (format!("{{ let mut {hit}: Option<{}> = None; {body} {hit} }}", self.rust(&ty)), ty)
             }
             _ => {
-                let made = self.arg(g.need(0)?, &Ty::Unknown)?;
+                let mut made = self.arg(g.need(0)?, &Ty::Unknown)?;
+                if matches!(self.full(&made.ty), Ty::Native("file" | "binary file")) {
+                    made = self.lines_of(&made);
+                    made.code = made.code.replace(".lines_bytes()", ".more_bytes()");
+                }
+                match self.t.see(&made.ty) {
+                    Ty::Unknown => return Ok(E::unknown()),
+                    Ty::Any => made = E::atom(self.up(&format!("{}.stepped()", made.head())), Ty::Iter(Box::new(Ty::Any))),
+                    _ => {}
+                }
                 let Ty::Iter(t) = self.t.see(&made.ty) else { return self.no(g.offset, "next() on this") };
                 (self.up(&format!("{}.step()", made.head())), self.t.see(&t))
             }
@@ -698,6 +748,7 @@ impl Gen {
         let (code, item) = self.iter_arg(a)?;
         let part = match self.t.see(&item) {
             Ty::List(part) | Ty::VTuple(part) => *part,
+            Ty::Any => Ty::Any,
             _ => return self.convert_items(code, &item, &slot),
         };
         let (row, at, out) = (self.temp("v"), self.temp("i"), self.temp("out"));
@@ -847,6 +898,7 @@ impl Gen {
             "list" | "set" | "frozenset" | "tuple" => self.collect(name, g, whole, want)?,
             "dict" => self.dict_of(g, whole, want)?,
             "next" => self.next(g)?,
+            "iter" if g.at.len() == 2 => self.iter_until(g, whole)?,
             "iter" => self.iter_made(g)?,
             "isinstance" => {
                 let Expr::Call(c) = whole else { return self.no(g.offset, "isinstance here") };
@@ -991,7 +1043,7 @@ impl Gen {
     /// `at`, and a mode written out says whether the file holds bytes
     pub(super) fn open_file(&mut self, name: &str, g: &Given, at_mode: usize) -> R<E> {
         let mode = g.get(at_mode, "mode").map(|a| self.arg_as(a, &Ty::Str)).transpose()?.unwrap_or(E::text("r"));
-        if mode.lit.as_ref().is_some_and(|m| m.contains('+')) {
+        if mode.lit.as_ref().is_some_and(|m| m.contains('+') && !m.contains('b')) {
             let mode = mode.lit.unwrap_or_default();
             return self.no(g.offset, format!("the open() mode \"{mode}\""));
         }

@@ -79,6 +79,9 @@ impl Gen {
             None if rest.is_none() || matches!(first, "str" | "int" | "float" | "bytes") => first.to_string(),
             None => return None,
         };
+        if matches!(base.as_str(), "IOError" | "EnvironmentError") {
+            return Some("OSError".to_string());
+        }
         Some(rest.map_or(base.clone(), |r| format!("{base}.{r}")))
     }
 

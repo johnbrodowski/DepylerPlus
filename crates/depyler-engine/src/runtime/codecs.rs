@@ -145,9 +145,9 @@ struct Part {
 impl Part {
     fn item(&self) -> Item {
         match self.code {
-            b'c' | b's' => Item::Bytes,
+            b'c' | b's' | b'p' => Item::Bytes,
             b'?' => Item::Bool,
-            b'f' | b'd' => Item::Float,
+            b'e' | b'f' | b'd' => Item::Float,
             _ => Item::Int,
         }
     }
@@ -173,13 +173,14 @@ fn code_size(code: u8, native: bool) -> Option<(usize, usize)> {
     use std::os::raw::{c_int, c_long, c_longlong, c_short};
     let own = |size: usize, align: usize| Some(if native { (size, align) } else { (size, 1) });
     match code {
-        b'x' | b'c' | b'b' | b'B' | b's' | b'?' => Some((1, 1)),
+        b'x' | b'c' | b'b' | b'B' | b's' | b'p' | b'?' => Some((1, 1)),
         b'h' | b'H' => own(size_of::<c_short>(), align_of::<c_short>()),
         b'i' | b'I' => own(size_of::<c_int>(), align_of::<c_int>()),
         b'l' | b'L' if native => own(size_of::<c_long>(), align_of::<c_long>()),
         b'l' | b'L' => Some((4, 1)),
         b'q' | b'Q' => own(size_of::<c_longlong>(), align_of::<c_longlong>()),
-        b'n' | b'N' if native => own(size_of::<usize>(), align_of::<usize>()),
+        b'n' | b'N' | b'P' if native => own(size_of::<usize>(), align_of::<usize>()),
+        b'e' => own(2, 2),
         b'f' => own(4, align_of::<f32>()),
         b'd' => own(8, align_of::<f64>()),
         _ => None,
@@ -216,7 +217,7 @@ fn layout(format: &str) -> Res<Layout> {
         let total = width.checked_mul(count).filter(|n| *n <= 1 << 24).ok_or_else(too_long)?;
         match code {
             b'x' => {}
-            b's' => parts.push(Part { code, offset: size, size: count }),
+            b's' | b'p' => parts.push(Part { code, offset: size, size: count }),
             _ => parts.extend((0..count).map(|i| Part { code, offset: size + i * width, size: width })),
         }
         size += total;
@@ -238,6 +239,10 @@ pub fn calcsize(format: &str) -> Res<i64> {
 
 fn put_whole(part: &Part, value: &Value, native: bool, out: &mut [u8]) -> Res<()> {
     let n = value.whole().ok_or_else(|| struct_error("required argument is not an integer"))?;
+    if part.code == b'P' && n < 0 {
+        out.copy_from_slice(&n.to_le_bytes()[..part.size]);
+        return Ok(());
+    }
     let bits = part.size as u32 * 8;
     let (low, high): (i128, i128) = if part.signed() {
         (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
@@ -255,10 +260,48 @@ fn put_whole(part: &Part, value: &Value, native: bool, out: &mut [u8]) -> Res<()
     Ok(())
 }
 
+/// A 16-bit float, rounded as Python rounds it. None where it is too large
+fn half_from(x: f64) -> Option<u16> {
+    let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+    let size = x.abs();
+    let bits = if x.is_nan() {
+        0x7e00
+    } else if x.is_infinite() {
+        0x7c00
+    } else if size < 2f64.powi(-14) {
+        (size * 2f64.powi(24)).round_ties_even() as u32
+    } else {
+        let power = (size.to_bits() >> 52) as i32 - 1023;
+        let part = (size / 2f64.powi(power.min(1000)) * 1024.0).round_ties_even() as u32;
+        let bits = ((power + 14) as u32 * 1024).saturating_add(part);
+        if bits >= 0x7c00 {
+            return None;
+        }
+        bits
+    };
+    Some(sign | bits as u16)
+}
+
+fn half_to(half: u16) -> f64 {
+    let part = f64::from(half & 0x3ff);
+    let size = match half >> 10 & 0x1f {
+        0 => part * 2f64.powi(-24),
+        31 if part == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        power => (1.0 + part / 1024.0) * 2f64.powi(i32::from(power) - 15),
+    };
+    if half & 0x8000 == 0 { size } else { -size }
+}
+
 fn put_float(part: &Part, value: &Value, native: bool, out: &mut [u8]) -> Res<()> {
     let x = value.number().ok_or_else(|| struct_error("required argument is not a float"))?;
     if part.size == 8 {
         out.copy_from_slice(&x.to_bits().to_le_bytes());
+        return Ok(());
+    }
+    if part.size == 2 {
+        let half = half_from(x).ok_or_else(|| Exc::new("OverflowError", "float too large to pack with e format"))?;
+        out.copy_from_slice(&half.to_le_bytes());
         return Ok(());
     }
     let short = x as f32;
@@ -286,11 +329,20 @@ pub fn pack(format: &str, values: Vec<Value>) -> Res<Bytes> {
                 out[..n].copy_from_slice(&all[..n]);
             }
             (b's', _) => return Err(struct_error("argument for 's' must be a bytes object")),
+            // the first byte says how many follow
+            (b'p', Value::Bytes(all)) => {
+                let n = all.len().min(out.len().saturating_sub(1));
+                if let Some((first, rest)) = out.split_first_mut() {
+                    *first = n.min(255) as u8;
+                    rest[..n].copy_from_slice(&all[..n]);
+                }
+            }
+            (b'p', _) => return Err(struct_error("argument for 'p' must be a bytes object")),
             (b'?', _) => out[0] = u8::from(value.truthy()),
-            (b'f' | b'd', _) => put_float(part, value, layout.native, out)?,
+            (b'e' | b'f' | b'd', _) => put_float(part, value, layout.native, out)?,
             _ => put_whole(part, value, layout.native, out)?,
         }
-        if layout.big && !matches!(part.code, b'c' | b's') {
+        if layout.big && !matches!(part.code, b'c' | b's' | b'p') {
             out.reverse();
         }
     }
@@ -300,6 +352,11 @@ pub fn pack(format: &str, values: Vec<Value>) -> Res<Bytes> {
 fn read(layout: &Layout, data: &[u8]) -> Res<Vec<Value>> {
     let one = |part: &Part| -> Res<Value> {
         let raw = &data[part.offset..part.offset + part.size];
+        if part.code == b'p' {
+            let rest = raw.get(1..).unwrap_or_default();
+            let n = raw.first().map_or(0, |n| usize::from(*n)).min(rest.len());
+            return Ok(Value::Bytes(Bytes::from(&rest[..n])));
+        }
         if part.item() == Item::Bytes {
             return Ok(Value::Bytes(Bytes::from(raw)));
         }
@@ -311,6 +368,7 @@ fn read(layout: &Layout, data: &[u8]) -> Res<Vec<Value>> {
         let bits = u64::from_le_bytes(wide);
         Ok(match part.item() {
             Item::Bool => Value::Bool(bits != 0),
+            Item::Float if part.size == 2 => Value::Float(half_to(bits as u16)),
             Item::Float if part.size == 4 => Value::Float(f64::from(f32::from_bits(bits as u32))),
             Item::Float => Value::Float(f64::from_bits(bits)),
             _ if part.signed() => {

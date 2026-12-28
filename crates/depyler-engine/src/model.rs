@@ -855,6 +855,7 @@ impl Model {
                         class.bases.push(parent);
                         continue;
                     }
+                    None if matches!(name.as_str(), "IOError" | "EnvironmentError") => "OSError",
                     None if crate::runtime::is_exception(&name) => &name,
                     None => return no(offset, format!("class {} based on {name}", c.name)),
                 },
@@ -1471,6 +1472,39 @@ pub fn has_break(body: Body) -> bool {
 }
 
 /// Every outside name an expression uses, in order
+/// The names an expression in a class body uses there, and those it uses inside
+/// a comprehension or lambda, which cannot see the class's own names
+pub fn class_body_names(e: X) -> (Vec<String>, Vec<String>) {
+    fn go(e: X, deep: bool, hidden: &[String], out: &mut (Vec<String>, Vec<String>)) {
+        let mut own = hidden.to_vec();
+        if let Some((made, loops)) = comprehension(e) {
+            loops.iter().for_each(|g| targets(&g.target, &mut own));
+            for (i, g) in loops.iter().enumerate() {
+                if i == 0 { go(&g.iter, deep, hidden, out) } else { go(&g.iter, true, &own, out) }
+                g.ifs.iter().for_each(|x| go(x, true, &own, out));
+            }
+            made.into_iter().for_each(|x| go(x, true, &own, out));
+            return;
+        }
+        match e {
+            Expr::Name(n) if hidden.iter().any(|h| h == n.id.as_str()) => {}
+            Expr::Name(n) if deep => out.1.push(n.id.to_string()),
+            Expr::Name(n) => out.0.push(n.id.to_string()),
+            Expr::Lambda(l) => {
+                for p in params(&l.args) {
+                    p.default.into_iter().for_each(|d| go(d, deep, hidden, out));
+                    own.push(p.name);
+                }
+                go(&l.body, true, &own, out);
+            }
+            _ => parts(e).into_iter().for_each(|x| go(x, deep, hidden, out)),
+        }
+    }
+    let mut out = (Vec::new(), Vec::new());
+    go(e, false, &[], &mut out);
+    out
+}
+
 pub fn names_in(e: X) -> Vec<String> {
     let mut w = Walker::default();
     w.expr(e);

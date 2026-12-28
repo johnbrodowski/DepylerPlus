@@ -50,6 +50,27 @@ fn same_as_python(name: &str) {
     assert_eq!(run(&work(name), &made.code, &[]), read(&base.with_extension("out")));
 }
 
+/// Standard input is read by `input()` and through `sys.stdin`, in turn. What it
+/// should print was taken from Python 3.12
+#[test]
+fn reads_standard_input_a_line_at_a_time() {
+    use std::io::Write;
+    let source = "import sys\nprint(input())\nprint(repr(sys.stdin.readline()))\nfor line in sys.stdin:\n    print(repr(line))\n    break\nprint(repr(sys.stdin.read()), repr(sys.stdin.readline()))\n";
+    let made = depyler_engine::convert(source, None).expect("converts");
+    let dir = work("standard_input");
+    build(&dir, &made.code, &[]);
+    let program = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
+    let mut child = Command::new(program)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("program starts");
+    child.stdin.take().expect("its input").write_all(b"a\r\nb\nc\r\nd\nlast").expect("input written");
+    let out = child.wait_with_output().expect("program ends");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "a\n'b\\n'\n'c\\n'\n'd\\nlast' ''\n");
+}
+
 macro_rules! programs {
     ($($name:ident)*) => {$(
         #[test]
@@ -68,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -144,8 +165,7 @@ fn says_which_uses_of_bytes_it_does_not_support() {
 #[test]
 fn says_which_uses_of_the_library_pieces_it_does_not_support() {
     let cases = [
-        ("import struct\nprint(struct.pack(\"e\", 1.0))\n", "struct format \"e\""),
-        ("import struct\nfmt = \"B\"\nprint(struct.pack(fmt, 1))\n", "not written out"),
+        ("import struct\nprint(struct.pack(\"y\", 1.0))\n", "struct format \"y\""),
         ("import struct\nprint(struct.Struct(\"B\"))\n", "struct.Struct"),
         ("import base64\nprint(base64.b32encode(b\"a\"))\n", "base64.b32encode"),
         ("import textwrap\nprint(textwrap.fill(\"a b\", 1))\n", "textwrap.fill"),
@@ -256,7 +276,7 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
         ("x = {}\nx.update(a=1)\n", "these arguments for dict.update"),
         ("x = {1}\nx.update({2}, {3})\nprint(x)\n", "these arguments for set.update"),
         ("f = open(\"o\", encoding=\"latin-1\")\nprint(f.read())\n", "encoding"),
-        ("f = open(\"o\", \"r+b\")\nprint(f.read())\n", "open() mode \"r+b\""),
+        ("f = open(\"o\", \"r+\")\nprint(f.read())\n", "open() mode \"r+\""),
         ("import re\nprint(re.search(r\"(?<=a)b\", \"ab\"))\n", "lookbehind"),
         ("import re\nprint(re.search(r\"a++\", \"aa\"))\n", "possessive"),
         ("import re\nprint(re.search(r\"(?x) a\", \"a\"))\n", "inline flag"),

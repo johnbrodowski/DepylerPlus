@@ -57,6 +57,7 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("file", "py::files::File"),
     ("binary file", "py::files::File"),
     ("path", "py::files::Path"),
+    ("stat", "py::files::Stat"),
     ("match", "py::regex::Match"),
     ("regex", "py::regex::Pattern"),
     ("bytes regex", "py::regex::BytesPattern"),

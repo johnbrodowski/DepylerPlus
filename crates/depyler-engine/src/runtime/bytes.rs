@@ -711,7 +711,9 @@ impl Object for ByteArray {
         Rc::as_ptr(&self.0) as *const u8 as usize
     }
     fn obj_repr(&self) -> String {
-        format!("bytearray({})", bytes_repr(&self.bytes()))
+        let text = bytes_repr(&self.bytes());
+        // unlike bytes, it marks a ' between double quotes too
+        format!("bytearray({})", if text.starts_with("b\"") { text.replace('\'', "\\'") } else { text })
     }
     fn obj_truthy(&self) -> bool {
         self.length() > 0
