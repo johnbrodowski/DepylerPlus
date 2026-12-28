@@ -479,6 +479,21 @@ impl Gen {
                 let put = self.up(&format!("{}.put({}, {v})", obj.head(), i.own()));
                 Ok(format!("{{ let {v} = {}; {put}; }}", typed(&made)))
             }
+            Ty::Native("bytearray") => {
+                if let Expr::Slice(s) = slice {
+                    if s.step.is_some() {
+                        return self.no(offset, "assigning to a stepped slice");
+                    }
+                    let (a, b) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?);
+                    let data = self.coerce(value, &Ty::Bytes)?;
+                    return Ok(format!("{{ let v = {}; {}.put_slice({a}, {b}, &v); }}", data.own(), obj.head()));
+                }
+                let made = self.coerce(value, &Ty::Int)?;
+                let v = self.temp("v");
+                let i = self.as_type(slice, &Ty::Int)?;
+                let put = self.up(&format!("{}.put({}, {v})", obj.head(), i.own()));
+                Ok(format!("{{ let {v} = {}; {put}; }}", made.own()))
+            }
             Ty::Dict(k, val) => {
                 let made = self.put_made(value, &val)?;
                 let v = self.temp("v");
@@ -658,6 +673,10 @@ impl Gen {
             (Ty::List(t) | Ty::Deque(t), "+") => {
                 let items = self.iter_as(value, &t)?;
                 format!("{}.extend({items});", cur.head())
+            }
+            (Ty::Native("bytearray"), "+") => {
+                let data = self.as_type(value, &Ty::Bytes)?;
+                format!("{{ let a = {}.clone(); let v = {}; a.extend(&v); }}", cur.head(), data.own())
             }
             (Ty::Set(t), "|") => {
                 let items = self.iter_as(value, &t)?;
@@ -1333,6 +1352,13 @@ impl Gen {
                 Some(made) => made,
                 None => self.value(&item.context_expr)?,
             };
+            // `with path.open() as f` where the path's type is not followed
+            let made = match (self.t.see(&made.ty), opened_binary(&item.context_expr)) {
+                (Ty::Any, Some(binary)) => {
+                    self.coerce(made, &Ty::Native(if binary { "binary file" } else { "file" }))?
+                }
+                _ => made,
+            };
             match self.t.see(&made.ty) {
                 Ty::Native(kind @ ("file" | "binary file")) => {
                     let (file, closer) = (self.temp("file"), self.temp("_closer"));
@@ -1825,5 +1851,23 @@ impl Gen {
             }
         };
         Ok(format!("{first}{declared}{code}{tail}"))
+    }
+}
+
+/// For a call of `.open(...)` with a written-out mode, whether it is binary
+fn opened_binary(e: &Expr) -> Option<bool> {
+    let Expr::Call(call) = e else { return None };
+    let Expr::Attribute(attr) = &*call.func else { return None };
+    if attr.attr.as_str() != "open" {
+        return None;
+    }
+    let named = call.keywords.iter().find(|k| k.arg.as_deref() == Some("mode")).map(|k| &k.value);
+    match call.args.first().or(named) {
+        None => Some(false),
+        Some(Expr::Constant(c)) => match &c.value {
+            ast::Constant::Str(mode) => Some(mode.contains('b')),
+            _ => None,
+        },
+        Some(_) => None,
     }
 }

@@ -52,11 +52,70 @@ Text encoding: a converted program always reads text as UTF-8. Python 3.12 on
 Windows assumes the system's code page when `open()` names no encoding, so the
 two differ there on text that is not ASCII, unless Python runs in UTF-8 mode.
 
+## Program 3: a benchmark table writer (`json`, `sys`, `collections`)
+
+Test: `crates/depyler-engine/tests/programs/p56_stored_methods.py`.
+
+It was refused at `write = out.append`: a container's method kept under another
+name. `list.append`, `set.add` and `dict.get` can now be kept and called later,
+and hold the object they were taken from, as in Python (`expr.rs`,
+`bound_method`).
+
+## Program 4: a camera table writer (`argparse`, `struct`, `sys`)
+
+Test: `crates/depyler-engine/tests/programs/p57_binary_tables.py`.
+
+It was refused at `struct.iter_unpack`, then at `bytearray`. Both are added:
+
+- `struct.iter_unpack`, and `struct` formats with a count filled in at run time
+  (`"<%dQ" % n`) when every field is of one kind.
+- `bytearray`: made from bytes or a count; `+=`, `append`, `extend`, one item
+  read or written, a slice assigned, `len`, `bytes()`, comparing and printing.
+  One put where bytes or other values also go is refused, so that it never
+  behaves differently without saying so.
+
+Comparing wrong command lines then showed that the existing `argparse` support
+ignored `required`, `choices`, `help` and options it did not know, so converted
+programs carried on where Python stops with a message. Tests:
+`p58_command_lines.py` and `p59_argument_values.py`.
+
+- `argparse` was rewritten to follow CPython 3.12: matching, abbreviations,
+  errors, exit codes, usage and help text.
+- `type=Path` gives a real path object, which keeps its methods although its
+  type is not followed.
+
+## Found by reviewing programs 3 and 4
+
+Fixed: a stored `dict.get` that did not build; an `Optional` `bytearray` that
+never equalled `bytes`; `parse_args(argv)` failing when `argv` is None; named
+arguments to path methods; `str / path`; `with path.open()`; `enumerate` with a
+start that can fail; `os.path.exists("")` giving True; `vars(args)`; `type=`
+given a lambda or raising `ArgumentTypeError`.
+
+Still wrong, and in general conversion rather than in these changes:
+
+- `print(range(3))` shows a tuple.
+- `float("1__0")` is accepted.
+- A nested field in `str.format`, as in `"{:{}}"`, raises an error.
+- `a / b if b else 0` prints `0.0` where Python prints `0`.
+- A value of unknown type passed to a `float` parameter prints as `2.0`, and
+  None passed to a `str` parameter raises `TypeError`.
+
 ## Not fixed
 
 - A function inside a function whose default names a module variable is as it
   was: it can fail to build.
 - `update(name=value)` on a dictionary with a known type is refused.
 - `defaultdict` with entries to start from, as in `defaultdict(int, d)`, is refused.
-- `errors=` on `Path.read_text` is refused.
+- `errors=` on `Path.read_text` is refused when the path's type is known.
+- `argparse`: subcommands, argument groups, mutually exclusive groups,
+  `parse_known_args`, `set_defaults` and assigning to `args.x` are refused.
+  Help is wrapped to 80 columns unless `COLUMNS` says otherwise.
+- On an argument value, `sort(key=...)`, numeric methods such as
+  `is_integer`, and less common path methods such as `glob` stop the program
+  with a message.
+- Reading a slice of a `bytearray` is refused.
+- An unsigned 64-bit field of 2^63 or more stops the program with an error.
+- A stored `dict.get` called with a fallback value is refused, as are other
+  container methods kept under a name.
 - A tuple of more than twelve values, other than as a `%` argument, does not build.

@@ -255,6 +255,7 @@ impl Gen {
             "float" => Ty::Float,
             "str" => Ty::Str,
             "bytes" => Ty::Bytes,
+            "bytearray" => Ty::Native("bytearray"),
             "bool" => Ty::Bool,
             "object" | "Any" => Ty::Any,
             "list" | "List" | "Sequence" | "Iterable" | "Collection" | "MutableSequence" => list(part(self, 0)?),
@@ -304,6 +305,8 @@ impl Gen {
             _ if matches!(full.as_str(), "threading.Lock" | "threading.RLock" | "threading.Semaphore" | "threading.BoundedSemaphore") => Ty::Native("lock"),
             _ if full == "threading.Event" => Ty::Native("event"),
             _ if full == "queue.Queue" => Ty::Native("queue"),
+            _ if full == "argparse.Namespace" => Ty::Native("namespace"),
+            _ if full == "argparse.ArgumentParser" => Ty::Native("argparser"),
             _ if super::net::exception_name(&full).is_some() => Ty::Exc,
             "Pattern" => match part(self, 0)? {
                 Ty::Bytes => Ty::Native("bytes regex"),

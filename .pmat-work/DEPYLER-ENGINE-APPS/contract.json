@@ -1,6 +1,6 @@
 {
   "ticket": "DEPYLER-ENGINE-APPS",
-  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors. Program 2: a profiling-log summary (sys and collections only), refused at five places in turn.",
+  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors. Program 2: a profiling-log summary (sys and collections only), refused at five places in turn. Program 3: a benchmark table writer, refused where a list method is kept under a name. Program 4: a camera table writer, refused at struct.iter_unpack and bytearray.",
   "claims": [
     "A parameter default that names a module-level value works when the default is used from another function, and the value is shared with the module, as in Python.",
     "A name assigned from a dictionary lookup on one path and None on the other keeps the dictionary's value type.",
@@ -11,7 +11,11 @@
     "dict() accepts items that are two-item lists, and raises Python's error for another length.",
     "print() works out every argument before writing any of them.",
     "The program's own __doc__ can be used as a value.",
+    "list.append, set.add and dict.get kept under a name act on the object they were taken from.",
+    "bytearray and struct.iter_unpack behave as Python's, or the conversion is refused with a message.",
+    "argparse parses, reports errors and prints usage and help as CPython 3.12 does, and refuses what it does not support.",
+    "A path taken from the command line keeps the methods a path has.",
     "Each form above either builds and prints what Python prints, or is refused with a clear message."
   ],
-  "tests": "crates/depyler-engine/tests/programs/p54_*.py and p55_*.py with the output Python 3.12 gives in UTF-8 mode"
+  "tests": "crates/depyler-engine/tests/programs/p54_*.py and p55_*.py and p56_*.py and p57_*.py and p58_*.py and p59_*.py with the output Python 3.12 gives in UTF-8 mode"
 }

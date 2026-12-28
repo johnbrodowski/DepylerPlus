@@ -1,0 +1,52 @@
+Namespace(n=4, twice=10, pair=None, v=False, both=None, x=None, where=Path('p59dir'))
+exit 2
+exit 2
+Namespace(n=1, twice=0, pair=['a', '-v'], v=False, both=None, x=None, where=Path('p59dir'))
+exit 2
+exit 2
+1 a
+2 b
+['a', '-v'] 3 False
+both None
+n 3
+pair ['a', '-v']
+twice 0
+v False
+x None
+usage: p59 [-h] [--n N] [--twice TWICE] [--pair PAIR PAIR] [-v]
+           [--both {1,2} {1,2}] [--x] [--where WHERE]
+
+options:
+  -h, --help          show this help message and exit
+  --n N
+  --twice TWICE
+  --pair PAIR PAIR
+  -v
+  --both {1,2} {1,2}
+  --x 
+  --where WHERE
+first
+second
+first
+second
+['first', 'second', 'third']
+True
+b p59dir .. ..
+p59dir/one.txt
+found p59dir
+False False False True
+True one.txt
+gone
+True
+3 none 10
+x None
+None 2 None
+True False False
+get
+data
+get
+data
+True
+value
+d
+given

@@ -15,6 +15,7 @@ fn address() -> Ty {
 pub(super) fn exception_name(path: &str) -> Option<&'static str> {
     Some(match path {
         "socket.timeout" => "TimeoutError",
+        "argparse.ArgumentTypeError" => "ArgumentTypeError",
         "socket.error" | "select.error" => "OSError",
         "socket.gaierror" => "socket.gaierror",
         "queue.Empty" => "queue.Empty",

@@ -273,7 +273,8 @@ pub struct Path(pub PathBuf);
 
 /// Tidy a path the way `pathlib` does
 pub fn path(text: impl AsRef<StdPath>) -> Path {
-    let tidy: PathBuf = text.as_ref().components().collect();
+    // as `pathlib` does, leave out every "."
+    let tidy: PathBuf = text.as_ref().components().filter(|c| *c != std::path::Component::CurDir).collect();
     Path(if tidy.as_os_str().is_empty() { PathBuf::from(".") } else { tidy })
 }
 
@@ -298,10 +299,11 @@ impl Path {
         path(self.0.join(part))
     }
     pub fn name(&self) -> Str {
-        lossy(self.0.file_name())
+        // `pathlib` calls a last part of ".." a name
+        if self.0.ends_with("..") { s("..") } else { lossy(self.0.file_name()) }
     }
     pub fn stem(&self) -> Str {
-        lossy(self.0.file_stem())
+        if self.0.ends_with("..") { s("..") } else { lossy(self.0.file_stem()) }
     }
     pub fn suffix(&self) -> Str {
         self.0.extension().map_or(s(""), |e| Str::from(format!(".{}", e.to_string_lossy())))
@@ -352,7 +354,7 @@ impl Path {
         let mut found: Vec<PathBuf> =
             std::fs::read_dir(&self.0).map_err(self.fail())?.flatten().map(|entry| entry.path()).collect();
         found.sort();
-        Ok(List::new(found.into_iter().map(Path).collect()))
+        Ok(List::new(found.into_iter().map(path).collect()))
     }
 }
 
@@ -381,6 +383,128 @@ impl Object for Path {
     fn obj_cmp(&self, other: &Path) -> Res<std::cmp::Ordering> {
         Ok(self.0.cmp(&other.0))
     }
+    /// An attribute of a path whose type is only known at run time
+    fn attr(&self, name: &str) -> Res<Value> {
+        Ok(match name {
+            "name" => self.name().to_value(),
+            "stem" => self.stem().to_value(),
+            "suffix" => self.suffix().to_value(),
+            "parent" => self.parent().to_value(),
+            _ => return Err(path_lacks(self.class_name(), name)),
+        })
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        self.call_kw(name, args, Vec::new())
+    }
+    fn call_kw(&self, name: &str, args: Vec<Value>, kwargs: Vec<(&str, Value)>) -> Res<Value> {
+        if name == "joinpath" && kwargs.is_empty() {
+            let mut made = self.clone();
+            for part in &args {
+                made = made.join(&*fs_name(part)?);
+            }
+            return Ok(made.to_value());
+        }
+        // the parameters of each method, in the order `pathlib` takes them
+        let order: &[&str] = match name {
+            "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" => &[],
+            "read_text" => &["encoding", "errors"],
+            "write_text" => &["data", "encoding", "errors", "newline"],
+            "mkdir" => &["mode", "parents", "exist_ok"],
+            "unlink" => &["missing_ok"],
+            "open" => &["mode", "buffering", "encoding", "errors", "newline"],
+            "with_suffix" => &["suffix"],
+            "with_name" => &["name"],
+            "__truediv__" | "__rtruediv__" => &["other"],
+            _ => return Err(path_lacks(self.class_name(), name)),
+        };
+        takes_at_most(name, &args, order.len())?;
+        let mut given: Vec<Option<Value>> = args.into_iter().map(Some).collect();
+        given.resize(order.len(), None);
+        for (key, value) in kwargs {
+            let wrong = |what: &str| Exc::new("TypeError", &format!("{name}() got {what} '{key}'"));
+            let Some(at) = order.iter().position(|p| *p == key) else {
+                return Err(wrong("an unexpected keyword argument"));
+            };
+            if given[at].replace(value).is_some() {
+                return Err(wrong("multiple values for argument"));
+            }
+        }
+        let slot = |p: &str| order.iter().position(|o| *o == p).and_then(|at| given[at].clone());
+        let need = |p: &str| {
+            slot(p).ok_or_else(|| Exc::new("TypeError", &format!("{name}() missing 1 required positional argument: '{p}'")))
+        };
+        let flag = |p: &str| slot(p).is_some_and(|v| v.truthy());
+        // a `str` argument that may also be left out or be None
+        let word = |p: &str| match slot(p) {
+            None | Some(Value::None) => Ok(None),
+            Some(v) => Str::from_value(&v).map(Some),
+        };
+        if let Some(encoding) = word("encoding")? {
+            if !matches!(encoding.to_lowercase().as_str(), "utf-8" | "utf8") {
+                cannot("an encoding other than utf-8");
+            }
+        }
+        let errors = word("errors")?.unwrap_or_else(|| s("strict"));
+        let newline = word("newline")?;
+        let opened = |mode: &str| {
+            if mode.contains('+') {
+                cannot(&format!("the open() mode {mode:?} when it is not written out"));
+            }
+            open_decoding(self, mode, newline.as_deref(), &errors)
+        };
+        Ok(match name {
+            "exists" => self.exists().to_value(),
+            "is_file" => self.is_file().to_value(),
+            "is_dir" => self.is_dir().to_value(),
+            "resolve" => self.resolve().to_value(),
+            "iterdir" => self.iterdir()?.into_value(),
+            "read_text" => opened("r")?.read(None)?.to_value(),
+            "write_text" => {
+                let text = Str::from_value(&need("data")?)?;
+                let file = opened("w")?;
+                let count = file.write(&text)?;
+                file.close()?;
+                count.to_value()
+            }
+            "with_suffix" => self.with_suffix(&Str::from_value(&need("suffix")?)?).to_value(),
+            "with_name" => self.with_name(&Str::from_value(&need("name")?)?).to_value(),
+            "__truediv__" => self.join(&*fs_name(&need("other")?)?).to_value(),
+            "__rtruediv__" => path(&*fs_name(&need("other")?)?).join(&self.0).to_value(),
+            "mkdir" => {
+                self.mkdir(flag("parents"), flag("exist_ok"))?;
+                Value::None
+            }
+            "unlink" => {
+                self.unlink(flag("missing_ok"))?;
+                Value::None
+            }
+            "open" => opened(word("mode")?.as_deref().unwrap_or("r"))?.to_value(),
+            _ => return Err(path_lacks(self.class_name(), name)),
+        })
+    }
+}
+
+/// What to say of a name that paths here do not have
+fn path_lacks(class: &str, name: &str) -> Exc {
+    // these are in Python, so saying there is no such attribute would mislead
+    const PYTHONS: &str = " glob rglob rename replace match samefile with_stem relative_to is_relative_to \
+        read_bytes write_bytes stat lstat touch suffixes parts parents as_posix as_uri absolute is_absolute \
+        expanduser chmod rmdir is_symlink walk home cwd owner group symlink_to readlink anchor drive root ";
+    if PYTHONS.contains(&format!(" {name} ")) {
+        cannot(&format!("Path.{name} on a path whose type is only known at run time"));
+    }
+    no_attribute(class, name)
+}
+
+/// The name of a file given by a value of unknown type: a str or a path
+pub fn fs_name(value: &Value) -> Res<Str> {
+    if let Value::Str(name) = value {
+        return Ok(name.clone());
+    }
+    Path::from_value(value).map(|p| Str::from(p.text())).map_err(|_| {
+        let text = format!("expected str, bytes or os.PathLike object, not {}", value.type_name());
+        Exc::new("TypeError", &text)
+    })
 }
 
 fn abspath(name: &StdPath) -> std::io::Result<PathBuf> {

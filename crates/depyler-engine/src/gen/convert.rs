@@ -62,6 +62,8 @@ impl Gen {
             // a class kept where its type is not followed: it can be named and
             // compared, and stops the program if more is asked of it
             (Ty::Type(c), Ty::Any) => done(self.class_value_code(*c)),
+            // as a value of unknown type it would not behave as bytes
+            (Ty::Native("bytearray"), Ty::Any) => self.no(0, "a bytearray where values of other types also go"),
             (_, Ty::Any) => {
                 if let Ty::Class(c) = self.t.see(&from) {
                     let family = self.family(c);
