@@ -101,6 +101,71 @@ Still wrong, and in general conversion rather than in these changes:
 - A value of unknown type passed to a `float` parameter prints as `2.0`, and
   None passed to a `str` parameter raises `TypeError`.
 
+## Program 5: a tool that shortens a binary model file (`argparse`, `os`, `struct`)
+
+Refused at `f.tell()`. Tests: `p60_file_positions.py` and
+`p61_worked_out_formats.py`.
+
+- A file opened with `"rb"` was read whole when it was opened. It is now read
+  as it is asked for, so a file larger than memory works, and `tell`, `seek`
+  and `fileno` are there. In a file of text only `seek(0)` is.
+- `os.stat`, `os.fstat`, `os.link`, `os.path.getsize`, `os.path.getmtime` and
+  `Path.stat` were added, with `st_size` and `st_mtime` of their result, and
+  `os.name`, `sys.platform` and `os.SEEK_*`.
+- `struct` takes a format that is only known while running, such as
+  `"<" + kind`. What it unpacks then has no static type.
+- A `bytearray` is accepted where a call takes bytes-like data.
+- On Windows a failed `os` or `pathlib` call said `[Errno 2] No such file or
+  directory`, which is what `open` says. It now says `[WinError 2] The system
+  cannot find the file specified`, with `winerror` and both file names.
+
+## Found by reviewing program 5
+
+Three reviewers compared small programs of the same kind with Python. Fixed,
+with `p62_files_in_steps.py` and `p63_data_pieces.py` as tests:
+
+- `for line in file` read the whole file first, so `tell()` and a later
+  `read()` inside or after the loop were wrong. Each line is now read when it
+  is asked for, and `next(file)` works.
+- `pickle.load` read past its value, so a second one in the file was lost.
+- `json.load` of a file opened with `"rb"` works.
+- On Windows an open file could be deleted. It is now refused, as in Python.
+- `open()` errors carry C's number and words, and `IOError` and
+  `EnvironmentError` work in `isinstance`.
+- `os.listdir` and `iterdir` sorted the names. They now keep the system's order.
+- `os.makedirs("a/.")` works, and the size of a folder is what Python gives.
+- Numbers from `fileno` mean the same file in every thread.
+- Added: `"r+b"`, `"w+b"` and `"a+b"`, `name`, `mode` and `closed` of a file,
+  `os.mkdir`, `os.rmdir`, `os.rename`, `os.replace`, `Path.read_bytes`,
+  `Path.write_bytes`, `iter(function, last)`, and `struct` codes `e`, `p` and `P`.
+- `sys.platform.startswith(...)`, `~x` on a value with no static type, a class
+  constant made from an earlier one, and `+=` on an attribute that may be None
+  and holds a `bytearray`.
+- A `bytearray` in `find`, `count`, `in`, `startswith`, `join`, `writelines`,
+  `struct.pack` and `str(data, "utf-8")`.
+- Messages for a closed file and for `a, b, *c = short`.
+
+Two more reviewers compared those fixes with Python. Fixed, with
+`p64_one_step_at_a_time.py` and `p65_operators_found_late.py` as tests:
+
+- A loop over an object whose `__iter__` is a generator ran the generator to its
+  end first, so an endless one hung. `a, b = generator` did the same.
+- A file of text was read whole by `open()`. It is now read a piece at a time,
+  so lines added later are seen, and bad data raises where Python raises it.
+- `sys.stdin` can be looped over and read.
+- A mode only known while running is checked, and `mode` is spelled as in Python.
+- `isinstance` of a built-in exception held in a value of unknown type was
+  always False.
+- A default, dataclass field or comprehension in a class body took a module
+  variable where the class has a constant of that name. Enum members can be made
+  from earlier ones, and a class constant can be set twice.
+- `-x`, `+x`, `~x` and `x + y` use the class's own methods when the type is
+  only known while running. `+True` is 1.
+- `raise IOError(...)` and a class based on it work.
+- `lineno`, `colno`, `pos` and `msg` of a `JSONDecodeError`, the errors of
+  `pickle.load`, and `dict()` of lists of unknown type.
+- The last digit of a float halfway between two texts.
+
 ## Not fixed
 
 - A function inside a function whose default names a module variable is as it
@@ -114,7 +179,16 @@ Still wrong, and in general conversion rather than in these changes:
 - On an argument value, `sort(key=...)`, numeric methods such as
   `is_integer`, and less common path methods such as `glob` stop the program
   with a message.
-- Reading a slice of a `bytearray` is refused.
+- Reading a slice of a `bytearray`, adding to one with `+`, looping over it,
+  `decode` on it, and giving it to the program's own `bytes` parameter are refused.
+- `tell()` in a file of text, `"+"` modes for text, and `st_mode` are refused.
+- `io.UnsupportedOperation` is reported as `OSError`.
+- What is written to an `"r+b"` or `"a+b"` file reaches the disk at once, so
+  another open file can see it sooner than in Python, and in an `"a+b"` file
+  `tell()` after a read and a write differs.
+- A `range` kept in a value of unknown type prints as a tuple.
+- `struct.pack("c", ...)` accepts a `bytearray`, which Python refuses.
+- `x += y` on a value of unknown type is refused when a class has its own `__iadd__`.
 - An unsigned 64-bit field of 2^63 or more stops the program with an error.
 - A stored `dict.get` called with a fallback value is refused, as are other
   container methods kept under a name.

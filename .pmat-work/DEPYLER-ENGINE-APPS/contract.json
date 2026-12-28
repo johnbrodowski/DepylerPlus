@@ -1,6 +1,6 @@
 {
   "ticket": "DEPYLER-ENGINE-APPS",
-  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors. Program 2: a profiling-log summary (sys and collections only), refused at five places in turn. Program 3: a benchmark table writer, refused where a list method is kept under a name. Program 4: a camera table writer, refused at struct.iter_unpack and bytearray.",
+  "scope": "Make real programs convert, one at a time. Program 1: a JSON document validator (standard library only) that converted to Rust with 24 compile errors. Program 2: a profiling-log summary (sys and collections only), refused at five places in turn. Program 3: a benchmark table writer, refused where a list method is kept under a name. Program 4: a camera table writer, refused at struct.iter_unpack and bytearray. Program 5: a tool that writes a shortened copy of a binary model file, refused at tell().",
   "claims": [
     "A parameter default that names a module-level value works when the default is used from another function, and the value is shared with the module, as in Python.",
     "A name assigned from a dictionary lookup on one path and None on the other keeps the dictionary's value type.",
@@ -15,7 +15,15 @@
     "bytearray and struct.iter_unpack behave as Python's, or the conversion is refused with a message.",
     "argparse parses, reports errors and prints usage and help as CPython 3.12 does, and refuses what it does not support.",
     "A path taken from the command line keeps the methods a path has.",
+    "A file of bytes is read as it is asked for, not whole, and tell, seek and fileno give what Python gives.",
+    "A loop over a file reads each line when it is asked for, so tell() and later reads agree with Python.",
+    "A generator runs only as far as the loop or unpacking that uses it asks.",
+    "Text is read and decoded as it is asked for, so data added later is seen and damaged data raises where it does in Python.",
+    "A name used in a class body means the class's own value where Python looks there.",
+    "A failed os or pathlib call reports the class, numbers, words and file names CPython reports on the same system.",
+    "struct accepts a format that is only known while the program runs.",
+    "A bytearray is accepted wherever a call takes bytes-like data.",
     "Each form above either builds and prints what Python prints, or is refused with a clear message."
   ],
-  "tests": "crates/depyler-engine/tests/programs/p54_*.py and p55_*.py and p56_*.py and p57_*.py and p58_*.py and p59_*.py with the output Python 3.12 gives in UTF-8 mode"
+  "tests": "crates/depyler-engine/tests/programs/p54_*.py and p55_*.py and p56_*.py and p57_*.py and p58_*.py and p59_*.py and p60_*.py and p61_*.py and p62_*.py and p63_*.py and p64_*.py and p65_*.py with the output Python 3.12 gives in UTF-8 mode"
 }

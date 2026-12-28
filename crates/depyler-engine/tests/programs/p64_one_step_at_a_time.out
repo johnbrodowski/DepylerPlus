@@ -1,0 +1,53 @@
+5 1
+6 2
+7 3
+too many values to unpack (expected 2)
+too many values to unpack (expected 2) [4]
+1 2
+raised 'inside'
+[1, 2]
+'entry 0\n' ''
+'entry 1\n' ''
+'entry 2\n' ''
+6 5001 ['ab\n', 'cd\n', 'ab\n', 'cd\n', 'end\n']
+4999 'é\na' '' 'b\ncd\nab\ncd\nend\n' ''
+[5002, 3, 3, 3, 3, 4]
+2730 'utf-8' codec can't decode byte 0xff in position 3808: invalid start byte
+'\n�\n'
+cut off -> UnicodeDecodeError 'utf-8' codec can't decode bytes in position 2-3: unexpected end of data
+w+b rb+
+r+b rb+
+bw wb
+rb rb
+ab+
+'q' -> ValueError invalid mode: 'q'
+'' -> ValueError Must have exactly one of create/read/write/append mode and at most one plus
+'r' -> None
+'rw' -> ValueError must have exactly one of create/read/write/append mode
+'rr' -> ValueError invalid mode: 'rr'
+'+' -> ValueError Must have exactly one of create/read/write/append mode and at most one plus
+write
+next -> ValueError readline of closed file
+list -> ValueError I/O operation on closed file.
+b'' -> EOFError Ran out of input
+b'\x80\x04' -> EOFError Ran out of input
+b'\x80\x04K' -> UnpicklingError pickle data was truncated
+b'\x80\x04K\x01' -> EOFError Ran out of input
+b'\x80\t.' -> ValueError unsupported pickle protocol: 9
+b'\xff' -> UnpicklingError invalid load key, '\xff'.
+b'zz' -> UnpicklingError invalid load key, 'z'.
+2 7 15 Expecting value
+mark -> JSONDecodeError Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)
+{'a': 'b', 'c': 'd'}
+one number -> TypeError cannot unpack non-iterable NoneType object
+three -> ValueError too many values to unpack (expected 2)
+(False, False, False, False, 'int')
+(True, True, False, True, 'FileNotFoundError')
+(False, False, True, True, 'ValueError')
+boom OSError True
+mine
+[-2, -1, 1] [-2, -1, 1] ["bad operand type for unary ~: 'float'", -2.5, 2.5] ["bad operand type for unary ~: 'str'", "bad operand type for unary -: 'str'", "bad operand type for unary +: 'str'"] [7, -8, 9] 1
+5 [0, 1, 2, 3, 4] {'a': 0, 'b': 1} bb (5, 2) (1, 2) Record(a=3, b=106) module
+16 17 onetwo
+2.9802322387695312e-08 1.0728836059570312e-06 5.960464477539062e-07 0.1 1e+22 123456789.12345679 5e-324 1.152921504606847e+18 0.3333333333333333
+bytearray(b"it\'s") bytearray(b'"\'') b'\xff\xff\xff\xff\xff\xff\xff\xff'

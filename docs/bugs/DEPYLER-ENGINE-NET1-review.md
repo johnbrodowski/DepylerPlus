@@ -56,6 +56,7 @@ and two new cases in the socket refusal test of `tests/programs.rs`.
 - A program's own subclass of `OSError` has no `errno`, `strerror` or `filename`.
 - On Windows `os.remove` and the like show `[Errno 2]` where CPython shows
   `[WinError 2]`, so `strerror` differs too and `winerror` is `None`.
+  (Fixed since, in DEPYLER-ENGINE-APPS.)
 - A socket held only by a `for` loop variable can close earlier than in CPython.
 - `select` with a hung-up socket only in the exception list returns at once
   (from reading the code, not reproduced).

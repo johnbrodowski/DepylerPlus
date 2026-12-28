@@ -1,0 +1,16 @@
+00000080003c00c1ff7b662e0200ff030100007c00680268 (0.0, -0.0, 1.0, -2.5, 65504.0, 0.0999755859375, 1.1920928955078125e-07, 6.097555160522461e-05, 5.960464477539063e-08, inf, 2048.0, 2052.0)
+(1.0, -2.0) b'>\x00' (nan,)
+OverflowError float too large to pack with e format
+b'\xff{'
+b'\x04abcd\x07' (b'abcd', 7) 4 b'\x01a\x00'
+True
+1 True 2 1 False True
+b'x-yz' b'b\x00\x00' b b'Yg=='
+5 5 None
+bytearray(b'xyz')
+-8 -7 6
+TypeError bad operand type for unary ~: 'float'
+not enough values to unpack (expected at least 3, got 2)
+[False, 3, 30]
+True True
+<2sIHH 10 5

@@ -129,11 +129,21 @@ impl Gen {
             "string.digits" => text("0123456789"),
             "string.punctuation" => text("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
             "string.whitespace" => text(" \t\n\r\x0b\x0c"),
+            "os.name" => text(if cfg!(windows) { "nt" } else { "posix" }),
+            "sys.platform" => text(match std::env::consts::OS {
+                "windows" => "win32",
+                "macos" => "darwin",
+                other => other,
+            }),
             "os.sep" => text(std::path::MAIN_SEPARATOR_STR),
+            "os.SEEK_SET" => int("0"),
+            "os.SEEK_CUR" => int("1"),
+            "os.SEEK_END" => int("2"),
             "os.linesep" => text(if cfg!(windows) { "\r\n" } else { "\n" }),
             "sys.argv" => Some(Ok(atom("py::argv()", list(Ty::Str)))),
             "sys.stdout" => Some(Ok(atom("py::files::stdout()", FILE))),
             "sys.stderr" => Some(Ok(atom("py::files::stderr()", FILE))),
+            "sys.stdin" => Some(Ok(atom("py::files::stdin()", FILE))),
             _ => self.operator_value(path),
         }
     }
@@ -522,6 +532,36 @@ impl Gen {
                 let name = one(self)?;
                 atom(self.up(&format!("py::files::os_remove({name})")), Ty::None)
             }
+            "os.link" | "os.rename" | "os.replace" => {
+                let slots = self.slots(g, path, &["src", "dst"], 2)?;
+                let from = self.file_name(self.required(slots[0], g.offset)?)?;
+                let to = self.file_name(self.required(slots[1], g.offset)?)?;
+                let call = match path {
+                    "os.link" => format!("py::files::os_link({from}, {to})"),
+                    _ => format!("py::files::os_rename({from}, {to}, {})", path == "os.replace"),
+                };
+                atom(self.up(&call), Ty::None)
+            }
+            "os.mkdir" | "os.rmdir" => {
+                if g.at.len() + g.named.len() > 1 {
+                    return self.no(g.offset, format!("these arguments for {path}()"));
+                }
+                let (short, name) = (path.replace('.', "_"), one(self)?);
+                atom(self.up(&format!("py::files::{short}({name})")), Ty::None)
+            }
+            "os.path.getsize" | "os.path.getmtime" => {
+                let name = one(self)?;
+                let (what, ty) = if path == "os.path.getsize" { ("size", Ty::Int) } else { ("modified", Ty::Float) };
+                atom(format!("{}.{what}()", self.up(&format!("py::files::os_stat({name})"))), ty)
+            }
+            "os.stat" => {
+                let name = one(self)?;
+                atom(self.up(&format!("py::files::os_stat({name})")), Ty::Native("stat"))
+            }
+            "os.fstat" => {
+                let number = self.int_at(g, 0)?;
+                atom(self.up(&format!("py::files::os_fstat({number})")), Ty::Native("stat"))
+            }
             "os.makedirs" => {
                 let name = one(self)?;
                 let ok = self.flag(g, "exist_ok", false)?;
@@ -588,7 +628,8 @@ impl Gen {
                 atom(self.up(&format!("py::json::dump({}, {}, {indent}, {sort}, {ascii})", value.by_ref(), file.by_ref())), Ty::None)
             }
             "load" => {
-                let file = self.arg_as(g.need(0)?, &FILE)?;
+                let file = self.arg(g.need(0)?, &FILE)?;
+                let file = if self.full(&file.ty) == Ty::Native("binary file") { file } else { self.coerce(file, &FILE)? };
                 atom(self.up(&format!("py::json::load({})", file.by_ref())), Ty::Any)
             }
             "loads" => {
@@ -855,6 +896,10 @@ impl Gen {
         let head = obj.head();
         Some(match (ty, name) {
             (Ty::Native("path"), "name" | "stem" | "suffix") => atom(format!("{head}.{name}()"), Ty::Str),
+            (Ty::Native("file" | "binary file"), "name" | "mode") => atom(format!("{head}.{name}()"), Ty::Str),
+            (Ty::Native("file" | "binary file"), "closed") => atom(format!("{head}.closed()"), Ty::Bool),
+            (Ty::Native("stat"), "st_size") => atom(format!("{head}.size()"), Ty::Int),
+            (Ty::Native("stat"), "st_mtime") => atom(format!("{head}.modified()"), Ty::Float),
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
             (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
@@ -913,7 +958,7 @@ impl Gen {
                 self.up(&format!("{}.append({})", obj.head(), byte.own()))
             }
             "extend" => {
-                let data = self.arg_as(g.need(0)?, &Ty::Bytes)?;
+                let data = self.bytes_like(g.need(0)?)?;
                 format!("{{ let a = {}.clone(); let v = {}; a.extend(&v) }}", obj.head(), data.own())
             }
             _ => return Ok(None),
@@ -1262,6 +1307,14 @@ impl Gen {
             }
             "readline" => atom(self.up(&format!("{f}.readline()")), Ty::Str),
             "readlines" => atom(self.up(&format!("{f}.readlines()")), list(Ty::Str)),
+            "fileno" => atom(self.up(&format!("{f}.fileno()")), Ty::Int),
+            "seek" => {
+                let (to, from) = (self.int_at(g, 0)?, self.int_or(g.at.get(1), "0")?);
+                if to != "0i64" && to != "0" || from != "0i64" && from != "0" {
+                    return self.no(g.offset, "seek() in a file of text to anywhere but its start");
+                }
+                atom(self.up(&format!("{f}.seek({to}, {from})")), Ty::Int)
+            }
             "close" | "flush" => atom(self.up(&format!("{f}.{name}()")), Ty::None),
             _ => return Ok(None),
         }))
@@ -1271,11 +1324,11 @@ impl Gen {
         let f = obj.head();
         Ok(Some(match name {
             "write" => {
-                let data = self.arg_as(g.need(0)?, &Ty::Bytes)?.by_ref();
+                let data = self.bytes_like(g.need(0)?)?.by_ref();
                 atom(self.up(&format!("{f}.write_data({data})")), Ty::Int)
             }
             "writelines" => {
-                let items = self.iter_arg_as(g.need(0)?, &Ty::Bytes)?;
+                let items = self.iter_bytes(g.need(0)?)?;
                 atom(self.up(&format!("{f}.writelines_data({items})")), Ty::None)
             }
             "read" => {
@@ -1284,6 +1337,11 @@ impl Gen {
             }
             "readline" => atom(self.up(&format!("{f}.readline_bytes()")), Ty::Bytes),
             "readlines" => atom(self.up(&format!("{f}.readlines_bytes()")), list(Ty::Bytes)),
+            "tell" | "fileno" => atom(self.up(&format!("{f}.{name}()")), Ty::Int),
+            "seek" => {
+                let (to, from) = (self.int_at(g, 0)?, self.int_or(g.at.get(1), "0")?);
+                atom(self.up(&format!("{f}.seek({to}, {from})")), Ty::Int)
+            }
             "close" | "flush" => atom(self.up(&format!("{f}.{name}()")), Ty::None),
             _ => return Ok(None),
         }))
@@ -1468,6 +1526,11 @@ impl Gen {
                 self.utf8_only(g, 0)?;
                 atom(self.up(&format!("{p}.read_text()")), Ty::Str)
             }
+            "read_bytes" => atom(self.up(&format!("{p}.read_bytes()")), Ty::Bytes),
+            "write_bytes" => {
+                let data = self.bytes_like(g.need(0)?)?.by_ref();
+                atom(self.up(&format!("{p}.write_bytes({data})")), Ty::Int)
+            }
             "write_text" => {
                 self.utf8_only(g, 1)?;
                 let text = self.str_at(g, 0)?;
@@ -1481,6 +1544,7 @@ impl Gen {
                 let ok = self.flag(g, "missing_ok", false)?;
                 atom(self.up(&format!("{p}.unlink({ok})")), Ty::None)
             }
+            "stat" => atom(self.up(&format!("{p}.stat()")), Ty::Native("stat")),
             "iterdir" => atom(self.up(&format!("{p}.iterdir()")), list(PATH)),
             "joinpath" => {
                 let mut code = p.clone();
@@ -1643,9 +1707,11 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Tuple(_) | Ty::VTuple(_), "index") => ("tuple", 3, &[]),
         (Ty::Float, "is_integer") => ("float", 0, &[]),
         (Ty::Native("bytearray"), "append" | "extend") => ("bytearray", 1, &[]),
-        (Ty::Native("file" | "binary file"), "readline" | "readlines" | "close" | "flush") => ("file", 0, &[]),
+        (Ty::Native("file" | "binary file"), "readline" | "readlines" | "close" | "flush" | "tell" | "fileno") => ("file", 0, &[]),
+        (Ty::Native("file" | "binary file"), "seek") => ("file", 2, &[]),
         (Ty::Native("file" | "binary file"), "read" | "write" | "writelines") => ("file", 1, &[]),
-        (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir") => ("Path", 0, &[]),
+        (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes") => ("Path", 0, &[]),
+        (Ty::Native("path"), "write_bytes") => ("Path", 1, &[]),
         (Ty::Native("path"), "read_text") => ("Path", 1, &["encoding"]),
         (Ty::Native("path"), "write_text") => ("Path", 2, &["encoding"]),
         (Ty::Native("path"), "mkdir") => ("Path", 0, &["parents", "exist_ok"]),

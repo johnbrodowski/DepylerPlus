@@ -319,6 +319,7 @@ impl Gen {
             (Ty::Ext(_), _) | (_, Ty::Ext(_)) => self.layer_op(op, l, r, offset),
             (Ty::Any, _) | (_, Ty::Any) => {
                 let (l, r) = (self.coerce(l, &Ty::Any)?, self.coerce(r, &Ty::Any)?);
+                self.ask_operator(op);
                 Ok(E::atom(self.up(&format!("py::binary({op:?}, {}, {})", l.by_ref(), r.by_ref())), Ty::Any))
             }
             (a, b) if number(a) && number(b) => self.arithmetic(op, l, r, offset),
@@ -445,6 +446,10 @@ impl Gen {
     fn class_op(&self, class: usize, op: &str, swapped: bool) -> Option<usize> {
         self.method(class, &format!("__{}{}__", if swapped { "r" } else { "" }, op_method(op)))
     }
+    /// Objects of unknown type may have the operator as a method of their class
+    pub(super) fn ask_operator(&mut self, op: &str) {
+        self.dyn_calls.extend([format!("__{}__", op_method(op)), format!("__r{}__", op_method(op))]);
+    }
     fn operator_method(&mut self, class: usize, op: &str, swapped: bool, me: E, other: E, offset: u32) -> R<E> {
         let name = format!("__{}{}__", if swapped { "r" } else { "" }, op_method(op));
         let id = self.class_op(class, op, swapped).unwrap_or(0);
@@ -463,9 +468,25 @@ impl Gen {
             (_, Ty::Unknown) => e,
             (UnaryOp::USub, Ty::Int | Ty::Float) => E::low(format!("-{}", e.head()), ty),
             (UnaryOp::USub, Ty::Bool) => E::low(format!("-({} as i64)", e.head()), Ty::Int),
-            (UnaryOp::USub, Ty::Any) => E::atom(self.up(&format!("{}.negate()", e.head())), Ty::Any),
+            (UnaryOp::USub | UnaryOp::UAdd | UnaryOp::Invert, Ty::Any) => {
+                let (method, asked) = match u.op {
+                    UnaryOp::USub => ("negate", "__neg__"),
+                    UnaryOp::UAdd => ("positive", "__pos__"),
+                    _ => ("invert", "__invert__"),
+                };
+                self.dyn_calls.insert(asked.to_string());
+                E::atom(self.up(&format!("{}.{method}()", e.head())), Ty::Any)
+            }
             (UnaryOp::USub, Ty::Ext(_)) => E::low(format!("-{}", e.own()), ty),
-            (UnaryOp::UAdd, _) => e,
+            (UnaryOp::UAdd, Ty::Int | Ty::Float) => e,
+            (UnaryOp::UAdd, Ty::Bool) => E::low(format!("({} as i64)", e.head()), Ty::Int),
+            (UnaryOp::UAdd | UnaryOp::Invert, Ty::Class(c)) => {
+                let name = if u.op == UnaryOp::UAdd { "__pos__" } else { "__invert__" };
+                match self.method(*c, name) {
+                    Some(id) => return self.call_method(e, *c, name, id, Vec::new(), offset),
+                    None => return self.no(offset, format!("this operator on {}", self.show(&ty))),
+                }
+            }
             (UnaryOp::Invert, Ty::Int) => E::low(format!("!{}", e.head()), ty),
             (UnaryOp::USub, Ty::Class(c)) => match self.method(*c, "__neg__") {
                 Some(id) => return self.call_method(e, *c, "__neg__", id, Vec::new(), offset),
@@ -1186,7 +1207,7 @@ impl Gen {
                 self.no(offset, format!("the attribute {name} of {}", self.class(c).name))
     }
 
-    fn class_attribute(&mut self, c: usize, name: &str, offset: u32) -> R<E> {
+    pub(super) fn class_attribute(&mut self, c: usize, name: &str, offset: u32) -> R<E> {
         let class = self.class(c);
         if class.is_enum && class.attrs.iter().any(|(n, _, _)| n == name) {
             return Ok(E::atom(format!("{}::{}", ident(&class.name), ident(name)), Ty::Class(c)));
@@ -1522,7 +1543,7 @@ impl Gen {
                     _ if starred => self.no(at(target), "a * in this place"),
                     _ => {
                         let v = self.temp("v");
-                        let (items, one) = self.iter_of(E::atom(v.clone(), ty.clone()), at(target))?;
+                        let (items, one) = self.unpack_from(E::atom(v.clone(), ty.clone()), at(target))?;
                         let it = self.temp("it");
                         let unpack = self.up(&format!("py::unpack({items}, {})", elts.len()));
                         let mut first = format!("let mut {it} = {unpack}; ");

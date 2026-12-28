@@ -121,6 +121,12 @@ impl Gen {
             }
         }
         if let Some(path) = self.path(func) {
+            // `sys.platform.startswith(...)`: a method of a value in a module
+            if let Some(Ok(held)) = path.rsplit_once('.').and_then(|(owner, _)| self.library_value(owner)) {
+                if held.ty == Ty::Str || path.starts_with("sys.stdin.") {
+                    return self.call_attribute(held, path.rsplit('.').next().unwrap_or(""), args, whole, want);
+                }
+            }
             return self.library(&path, args, whole, want);
         }
         if let Expr::Attribute(a) = func {
@@ -327,6 +333,7 @@ impl Gen {
     pub fn plain_default(&self, id: usize, e: X) -> bool {
         match e {
             Expr::Constant(_) | Expr::Lambda(_) => true,
+            Expr::Name(n) if self.m.funcs[id].class.is_some_and(|c| self.class(c).attrs.iter().any(|(name, _, _)| name == n.id.as_str())) => false,
             // Python reads a module's variable once, where the function is
             // defined, so it is kept from there like any computed default
             Expr::Name(n) => !(self.keeps_defaults(id) && self.module_variable(&n.id)),
@@ -378,6 +385,8 @@ impl Gen {
     fn data_default(&mut self, d: X, key: &Key) -> R<String> {
         let hint = self.fact(key);
         let made = self.at_module(|g| {
+            let names = g.class_names(key.1, d)?;
+            g.cx.layers.push(names);
             if let Expr::Call(c) = d {
                 if g.path(&c.func).is_some_and(|p| p.ends_with("dataclasses.field")) {
                     let part = |n: &str| c.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == n)).map(|k| &k.value);

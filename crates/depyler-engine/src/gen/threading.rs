@@ -345,7 +345,7 @@ impl Gen {
             }
             ("stream", "write") => {
                 let slots = self.slots(g, &what, &["data"], 1)?;
-                let data = self.arg_as(self.required(slots[0], g.offset)?, &Ty::Bytes)?.by_ref();
+                let data = self.bytes_like(self.required(slots[0], g.offset)?)?.by_ref();
                 E::atom(self.up(&format!("{me}.write({data})")), Ty::Int)
             }
             // what is written goes out at once, and the server closes the socket

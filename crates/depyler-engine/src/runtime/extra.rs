@@ -417,36 +417,45 @@ pub fn pickle_dump(value: &Value, file: &File) -> Res<()> {
     file.write_bytes(&pickle_dumps(value)?)
 }
 pub fn pickle_load(file: &File) -> Res<Value> {
-    pickle_loads(&file.read_bytes(<[u8]>::len)?)
+    // no more than the one value is read, so that the next can be loaded too
+    pickle_read(|n| Ok(file.read_data(Some(n as i64))?.to_vec()))
 }
 
 /// `pickle.loads` for plain data
 pub fn pickle_loads(data: &[u8]) -> Res<Value> {
-    if data.is_empty() {
-        return Err(Exc::new("EOFError", "Ran out of input"));
-    }
+    let mut rest = data;
+    pickle_read(|n| {
+        let (part, after) = rest.split_at(n.min(rest.len()));
+        rest = after;
+        Ok(part.to_vec())
+    })
+}
+
+/// `read` gives that many bytes, or as many as there are left
+fn pickle_read(mut read: impl FnMut(usize) -> Res<Vec<u8>>) -> Res<Value> {
     let bad = || Exc::new("UnpicklingError", "the saved data is damaged or of a kind the converted program cannot read");
-    let mut at = 0;
     let mut stack: Vec<Value> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
     let mut memo: Vec<Value> = Vec::new();
-    let mut take = |n: usize| -> Res<&[u8]> {
-        let part = data.get(at..at + n).ok_or_else(bad)?;
-        at += n;
-        Ok(part)
+    let mut take = |n: usize| -> Res<Vec<u8>> {
+        let part = read(n)?;
+        if part.len() == n { Ok(part) } else { Err(Exc::new("UnpicklingError", "pickle data was truncated")) }
     };
     let whole = |bytes: &[u8]| bytes.iter().rev().fold(0usize, |n, b| (n << 8) | *b as usize);
     loop {
-        let op = take(1)?[0];
+        let op = take(1).map_err(|_| Exc::new("EOFError", "Ran out of input"))?[0];
         match op {
-            0x80 => drop(take(1)?),
+            0x80 => match take(1)?[0] {
+                0..=5 => {}
+                other => return Err(Exc::new("ValueError", &format!("unsupported pickle protocol: {other}"))),
+            },
             0x95 => drop(take(8)?),
             b'.' => return stack.pop().ok_or_else(bad),
             b'N' => stack.push(Value::None),
             0x88 | 0x89 => stack.push(Value::Bool(op == 0x88)),
             b'K' => stack.push(Value::Int(take(1)?[0] as i64)),
-            b'M' => stack.push(Value::Int(whole(take(2)?) as i64)),
-            b'J' => stack.push(Value::Int(whole(take(4)?) as u32 as i32 as i64)),
+            b'M' => stack.push(Value::Int(whole(&take(2)?) as i64)),
+            b'J' => stack.push(Value::Int(whole(&take(4)?) as u32 as i32 as i64)),
             0x8a => {
                 let n = take(1)?[0] as usize;
                 let bytes = take(n)?;
@@ -455,17 +464,17 @@ pub fn pickle_loads(data: &[u8]) -> Res<Value> {
                 }
                 let fill = if bytes.last().is_some_and(|b| *b >= 128) { 255 } else { 0 };
                 let mut full = [fill; 8];
-                full[..n].copy_from_slice(bytes);
+                full[..n].copy_from_slice(&bytes);
                 stack.push(Value::Int(i64::from_le_bytes(full)));
             }
             b'G' => stack.push(Value::Float(f64::from_be_bytes(take(8)?.try_into().map_err(|_| bad())?))),
             0x8c | b'X' | 0x8d => {
-                let n = whole(take(match op { 0x8c => 1, b'X' => 4, _ => 8 })?);
-                let text = std::str::from_utf8(take(n)?).map_err(|_| bad())?;
+                let n = whole(&take(match op { 0x8c => 1, b'X' => 4, _ => 8 })?);
+                let text = String::from_utf8(take(n)?).map_err(|_| bad())?;
                 stack.push(Value::Str(Str::from(text)));
             }
             b'C' | b'B' | 0x8e => {
-                let n = whole(take(match op { b'C' => 1, b'B' => 4, _ => 8 })?);
+                let n = whole(&take(match op { b'C' => 1, b'B' => 4, _ => 8 })?);
                 stack.push(Value::Bytes(Bytes::from(take(n)?)));
             }
             b']' => stack.push(Value::List(List::new(Vec::new()))),
@@ -497,7 +506,12 @@ pub fn pickle_loads(data: &[u8]) -> Res<Value> {
                 let i = take(1)?[0] as usize;
                 stack.push(memo.get(i).cloned().ok_or_else(bad)?);
             }
-            _ => return Err(bad()),
+            0x80..=0x98 => return Err(bad()),
+            _ if b"(.012FIJKLMNPQRSTUVXabcdeghijlopqrstu]})G".contains(&op) => return Err(bad()),
+            _ => {
+                let key = if (b' '..=b'~').contains(&op) { (op as char).to_string() } else { format!("\\x{op:02x}") };
+                return Err(Exc::new("UnpicklingError", &format!("invalid load key, '{key}'.")));
+            }
         }
     }
 }

@@ -5,7 +5,7 @@
 use std::cell::{Cell as StdCell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 pub type Res<T> = Result<T, Exc>;
 
@@ -2723,6 +2723,8 @@ struct ExcObj {
     cause: Option<Exc>,
     /// `filename` and `filename2` of an `OSError`
     file: Option<(Value, Value)>,
+    /// The Windows error number of an `OSError` about a file
+    windows: Option<i64>,
 }
 
 /// Built-in exceptions and what each is based on
@@ -2796,7 +2798,7 @@ impl Exc {
     /// As CPython makes it: `OSError(number, words)` is the subclass the
     /// number stands for, and a file name is kept apart from `args`
     pub fn with_args(mut class: &'static str, mut args: Vec<Value>) -> Exc {
-        let mut file = None;
+        let (mut file, mut windows) = (None, None);
         if matches!(args.len(), 2..=5) && builtin_exc_is(class, "OSError") {
             if let (true, Value::Int(number)) = (class == "OSError", &args[0]) {
                 class = os_subclass(*number).unwrap_or(class);
@@ -2805,25 +2807,35 @@ impl Exc {
             let counted = class == "BlockingIOError" && matches!(args.get(2), Some(Value::Int(_)));
             if let Some(name) = args.get(2).filter(|name| !counted && !matches!(name, Value::None)) {
                 file = Some((name.clone(), args.get(4).cloned().unwrap_or(Value::None)));
+                if let (true, Some(Value::Int(code))) = (cfg!(windows), args.get(3)) {
+                    windows = Some(*code);
+                }
                 args.truncate(2);
             }
         }
-        Exc(Rc::new(ExcObj { class, args, user: None, cause: None, file }))
+        Exc(Rc::new(ExcObj { class, args, user: None, cause: None, file, windows }))
+    }
+    /// The same error with the second file name the call was given
+    pub fn with_second_file(&self, name: &str) -> Exc {
+        let me = &self.0;
+        let first = me.file.as_ref().map_or(Value::None, |(first, _)| first.clone());
+        let file = Some((first, Value::Str(Str::from(name))));
+        Exc(Rc::new(ExcObj { class: me.class, args: me.args.clone(), user: None, cause: None, file, windows: me.windows }))
     }
     /// A failure on a file whose error number is not known here
     pub fn unnumbered(message: &str, name: &str) -> Exc {
         let args = vec![Value::Str(Str::from(message))];
         let file = Some((Value::Str(Str::from(name)), Value::None));
-        Exc(Rc::new(ExcObj { class: "OSError", args, user: None, cause: None, file }))
+        Exc(Rc::new(ExcObj { class: "OSError", args, user: None, cause: None, file, windows: None }))
     }
     /// Wrap an object of a class the program defined
     pub fn user<T: Object>(obj: &T) -> Exc {
         let user = Some((obj.classes(), obj.to_value()));
-        Exc(Rc::new(ExcObj { class: obj.class_name(), args: obj.obj_args(), user, cause: None, file: None }))
+        Exc(Rc::new(ExcObj { class: obj.class_name(), args: obj.obj_args(), user, cause: None, file: None, windows: None }))
     }
     pub fn caused_by(&self, cause: Exc) -> Exc {
         let (class, args, user) = (self.0.class, self.0.args.clone(), self.0.user.clone());
-        Exc(Rc::new(ExcObj { class, args, user, cause: Some(cause), file: self.0.file.clone() }))
+        Exc(Rc::new(ExcObj { class, args, user, cause: Some(cause), file: self.0.file.clone(), windows: self.0.windows }))
     }
     pub fn cause(&self) -> Option<Exc> {
         self.0.cause.clone()
@@ -2951,7 +2963,10 @@ impl Object for Exc {
         match &self.0.user {
             Some((_, obj)) => obj.py_str(),
             None => {
-                let mut text = exc_text(self.0.class, &self.0.args);
+                let mut text = match (self.0.windows, self.0.args.get(1)) {
+                    (Some(code), Some(words)) => format!("[WinError {code}] {}", words.py_str()),
+                    _ => exc_text(self.0.class, &self.0.args),
+                };
                 // one made with a number and words names its file after them
                 if let (Some((name, second)), 2) = (&self.0.file, self.0.args.len()) {
                     text.push_str(&format!(": {}", name.repr()));
@@ -2979,6 +2994,17 @@ impl Object for Exc {
                 let at = ["encoding", "object", "start", "end", "reason"].iter().position(|n| *n == name);
                 Ok(self.0.args[at.unwrap_or(0)].clone())
             }
+            (None, "msg" | "lineno" | "colno" | "pos" | "doc") if self.is("JSONDecodeError") => {
+                // "<msg>: line 1 column 2 (char 1)"
+                let text = self.obj_str();
+                let (msg, place) = text.rsplit_once(": line ").unwrap_or((&text, ""));
+                let mut numbers = place.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<i64>().ok());
+                Ok(match name {
+                    "msg" => Value::Str(Str::from(msg)),
+                    "doc" => cannot("the doc of a JSONDecodeError"),
+                    _ => Value::Int(numbers.nth(match name { "lineno" => 0, "colno" => 1, _ => 2 }).unwrap_or(0)),
+                })
+            }
             (None, "filename" | "filename2") if self.is("OSError") => {
                 let names = self.0.file.as_ref();
                 Ok(names.map_or(Value::None, |(first, second)| if name == "filename" { first } else { second }.clone()))
@@ -2986,6 +3012,9 @@ impl Object for Exc {
             (None, "errno" | "strerror" | "winerror") if self.is("OSError") && (cfg!(windows) || name != "winerror") => {
                 if self.0.args.len() == 1 && self.0.file.is_some() {
                     cannot("the error number of this file error");
+                }
+                if let ("winerror", Some(code)) = (name, self.0.windows) {
+                    return Ok(Value::Int(code));
                 }
                 let at = match name {
                     "errno" => 0,
@@ -3156,7 +3185,10 @@ impl Value {
             (_, "object") => true,
             (Value::Bool(_), "bool" | "int") => true,
             (Value::Dict(dict), "defaultdict") => dict.is_defaulting(),
-            (Value::Obj(obj), _) => obj.classes().contains(&class),
+            (Value::Obj(obj), _) => match obj.any().downcast_ref::<Exc>() {
+                Some(exc) => exc.is(class),
+                None => obj.classes().contains(&class),
+            },
             _ => self.type_name() == class,
         }
     }
@@ -3234,7 +3266,7 @@ impl Value {
             Value::Deque(v) => Box::new(v.iter()),
             // taken in full here, so that what stops a generator is raised
             Value::Iter(v) => Box::new(v.rest()?.into_iter()),
-            Value::Obj(v) if self.type_name() == "TextIOWrapper" => v.call("__iter__", Vec::new())?.iter()?,
+            Value::Obj(v) if v.classes().first() == Some(&"file") => Box::new(self.walker()?.rest()?.into_iter()),
             _ => return Err(Exc::new("TypeError", &format!("'{}' object is not iterable", self.type_name()))),
         })
     }
@@ -3242,17 +3274,41 @@ impl Value {
     pub fn lazy(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
         match self {
             Value::Iter(_) | Value::Dict(_) | Value::Set(_) => Ok(Box::new(self.walker()?)),
+            Value::Obj(v) if v.classes().first() == Some(&"file") => Ok(Box::new(self.walker()?)),
             _ => self.iter(),
         }
     }
     /// `iter(x)`
     pub fn walker(&self) -> Res<Iter<Value>> {
+        self.walked(false)
+    }
+    /// `next` when a step is asked for with `next()`, not by a loop
+    fn walked(&self, next: bool) -> Res<Iter<Value>> {
         Ok(match self {
             Value::Iter(v) => v.clone(),
             Value::Dict(v) => v.walk(),
             Value::Set(v) => v.walk(),
+            Value::Obj(v) if v.classes().first() == Some(&"file") => {
+                let (file, mut begun) = (v.clone(), next);
+                Iter::from_fn(move || {
+                    if !std::mem::replace(&mut begun, true) && file.attr("closed")?.truthy() {
+                        return Err(Exc::new("ValueError", "I/O operation on closed file."));
+                    }
+                    let line = file.call("next line", Vec::new())?;
+                    Ok(Some(line).filter(|line| !matches!(line, Value::None)))
+                })
+            }
             _ => Iter::over(self.iter()?),
         })
+    }
+    /// What `next(x)` takes a step of: an iterator or a file, not a container
+    pub fn stepped(&self) -> Res<Iter<Value>> {
+        match self {
+            Value::Iter(_) => self.walker(),
+            Value::Obj(v) if v.classes().first() == Some(&"file") => self.walked(true),
+            Value::Obj(_) => cannot(&format!("next() on a {} of unknown type", self.type_name())),
+            _ => Err(Exc::new("TypeError", &format!("'{}' object is not an iterator", self.type_name()))),
+        }
     }
     pub fn has(&self, item: &Value) -> Res<bool> {
         Ok(match (self, item) {
@@ -3325,14 +3381,40 @@ impl Value {
             _ => return Err(Exc::new("TypeError", &format!("'{}' object is not subscriptable", self.type_name()))),
         })
     }
+    /// What `a, b = x` takes from
+    pub fn unpacked(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
+        let plain = format!("'{}' object is not iterable", self.type_name());
+        self.lazy().map_err(|e| match e.obj_str() == plain {
+            true => Exc::new("TypeError", &format!("cannot unpack non-iterable {} object", self.type_name())),
+            false => e,
+        })
+    }
+    /// The object's own `__neg__` and the like
+    fn unary(&self, sign: &str, method: &str) -> Res<Value> {
+        let refused = || Exc::new("TypeError", &format!("bad operand type for unary {sign}: '{}'", self.type_name()));
+        let Value::Obj(obj) = self else { return Err(refused()) };
+        let missing = no_attribute(obj.class_name(), method).obj_str();
+        obj.call(method, Vec::new()).map_err(|e| if e.is("AttributeError") && e.obj_str() == missing { refused() } else { e })
+    }
+    /// `+x`
+    pub fn positive(&self) -> Res<Value> {
+        match self {
+            Value::Float(f) => Ok(Value::Float(*f)),
+            _ => self.whole().map_or_else(|| self.unary("+", "__pos__"), |i| Ok(Value::Int(i))),
+        }
+    }
     pub fn negate(&self) -> Res<Value> {
         match self {
             Value::Float(f) => Ok(Value::Float(-f)),
             _ => match self.whole() {
                 Some(i) => Ok(Value::Int(-i)),
-                None => Err(Exc::new("TypeError", &format!("bad operand type for unary -: '{}'", self.type_name()))),
+                None => self.unary("-", "__neg__"),
             },
         }
+    }
+    /// `~x`
+    pub fn invert(&self) -> Res<Value> {
+        self.whole().map_or_else(|| self.unary("~", "__invert__"), |i| Ok(Value::Int(!i)))
     }
     pub fn abs(&self) -> Res<Value> {
         match self {
@@ -3556,21 +3638,33 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
         ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
         ("/", Str(_), Obj(b)) if b.classes().contains(&"PurePath") => return b.call("__rtruediv__", vec![left.clone()]),
-        (_, Obj(a), _) => {
-            let name = match op {
-                "+" => "__add__",
-                "-" => "__sub__",
-                "*" => "__mul__",
-                "/" => "__truediv__",
-                "//" => "__floordiv__",
-                "%" => "__mod__",
-                "<<" => "__lshift__",
-                ">>" => "__rshift__",
-                _ => "__pow__",
-            };
-            return a.call(name, vec![right.clone()]);
-        }
         ("%", Str(text), _) => return Ok(Str(modulo_text(text, right)?)),
+        (_, Obj(_), _) | (_, _, Obj(_)) => {
+            let name = match op {
+                "+" => "add",
+                "-" => "sub",
+                "*" => "mul",
+                "/" => "truediv",
+                "//" => "floordiv",
+                "%" => "mod",
+                "<<" => "lshift",
+                ">>" => "rshift",
+                "&" => "and",
+                "|" => "or",
+                "^" => "xor",
+                "@" => "matmul",
+                _ => "pow",
+            };
+            for (me, other, name) in [(left, right, format!("__{name}__")), (right, left, format!("__r{name}__"))] {
+                let Obj(obj) = me else { continue };
+                let missing = no_attribute(obj.class_name(), &name).obj_str();
+                match obj.call(&name, vec![other.clone()]) {
+                    Err(e) if e.is("AttributeError") && e.obj_str() == missing => {}
+                    done => return done,
+                }
+            }
+            return Err(bad_operands(op, left, right));
+        }
         _ => {}
     }
     if let (Some(a), Some(b)) = (left.whole(), right.whole()) {
@@ -3650,6 +3744,7 @@ pub fn modulo_bytes(template: &Bytes, value: &Value) -> Res<Bytes> {
 
 fn bad_operands(op: &str, left: &Value, right: &Value) -> Exc {
     let (a, b) = (left.type_name(), right.type_name());
+    let op = if op == "**" { "** or pow()" } else { op };
     let text = match (op, left) {
         ("+", Value::Str(_)) => format!("can only concatenate str (not \"{b}\") to str"),
         ("+", Value::Bytes(_)) => format!("can't concat {b} to bytes"),
@@ -4091,11 +4186,21 @@ pub fn float_repr(x: f64) -> String {
     if x.is_infinite() {
         return (if x > 0.0 { "inf" } else { "-inf" }).to_string();
     }
-    let sci = format!("{x:e}");
+    let mut sci = format!("{x:e}");
+    let count = sci.bytes().take_while(|b| *b != b'e').filter(u8::is_ascii_digit).count();
+    let mut plain = format!("{x}");
+    if count > 14 {
+        // halfway between two equally short texts Python takes the even one
+        let even = format!("{:.*e}", count - 1, x);
+        if even != sci && even.parse() == Ok(x) {
+            let exp: i32 = even.rsplit('e').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            plain = format!("{:.*}", (count as i32 - 1 - exp).max(0) as usize, x);
+            sci = even;
+        }
+    }
     let (digits, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let exp: i32 = exp.parse().unwrap_or(0);
     if (-4..16).contains(&exp) {
-        let plain = format!("{x}");
         return if plain.contains('.') { plain } else { plain + ".0" };
     }
     format!("{digits}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
@@ -4419,7 +4524,9 @@ pub fn chr(code: i64) -> Res<Str> {
 
 /// Split a sequence over several names
 pub fn unpack<T: Py>(items: impl Iterator<Item = T>, count: usize) -> Res<std::vec::IntoIter<T>> {
-    let items: Vec<T> = items.collect();
+    // one more tells that there are too many; an iterator keeps the others
+    let items: Vec<T> = items.take(count + 1).collect();
+    pending()?;
     if items.len() < count {
         let text = format!("not enough values to unpack (expected {count}, got {})", items.len());
         return Err(Exc::new("ValueError", &text));

@@ -174,7 +174,10 @@ impl Gen {
     }
 
     fn instance_of(&mut self, e: &E, class: X) -> R<String> {
-        let name = dotted(class).unwrap_or_default();
+        let mut name = dotted(class).unwrap_or_default();
+        if matches!(name.as_str(), "IOError" | "EnvironmentError") && !self.m.class_ids.contains_key(&name) {
+            name = "OSError".to_string();
+        }
         if self.m.protocols.contains(&name) {
             return self.no(at(class), format!("isinstance with the protocol {name}"));
         }
@@ -384,7 +387,7 @@ impl Gen {
         }
         let (from, order) = match name_of(first).and_then(|n| self.m.class_ids.get(n).copied()) {
             Some(id) => (Some(id), self.class(id).order.clone()),
-            None => match name_of(first).filter(|n| crate::runtime::is_exception(n)) {
+            None => match self.path(first).as_deref().filter(|n| crate::runtime::is_exception(n)) {
                 Some(n) => (None, crate::mro::builtin(n)),
                 None => return self.no(at(first), "issubclass of a class that is not written by name"),
             },
@@ -392,6 +395,7 @@ impl Gen {
         let mut found = false;
         for class in wanted {
             let name = dotted(class).unwrap_or_default();
+            let name = self.path(class).filter(|full| full == "OSError").unwrap_or(name);
             if self.m.class_ids.get(&name).is_some_and(|c| self.class(*c).local) {
                 return self.no(at(class), format!("issubclass with {name}, a class that each call of its function makes anew"));
             }

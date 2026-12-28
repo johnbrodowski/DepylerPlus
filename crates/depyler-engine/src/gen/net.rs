@@ -150,7 +150,7 @@ impl Gen {
             args.push(match name {
                 "bind" | "connect" | "connect_ex" => self.address_arg(a)?,
                 "listen" => format!("Some({})", self.int_or(Some(a), "0")?),
-                "send" | "sendall" => self.arg_as(a, &Ty::Bytes)?.by_ref(),
+                "send" | "sendall" => self.bytes_like(a)?.by_ref(),
                 "settimeout" => self.seconds(Some(a))?,
                 "setblocking" => {
                     let made = self.arg(a, &Ty::Bool)?;

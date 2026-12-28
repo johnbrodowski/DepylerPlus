@@ -266,11 +266,19 @@ pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort:
 }
 
 pub fn load(file: &super::files::File) -> Res<Value> {
-    loads(&file.read(None)?)
+    if !file.is_binary() {
+        return loads(&file.read(None)?);
+    }
+    let data = file.read_data(None)?;
+    let plain = data.strip_prefix(b"\xef\xbb\xbf").map_or(data.clone(), Bytes::from);
+    loads(&plain.decode("utf-8", "strict")?)
 }
 
 pub fn loads(text: &Str) -> Res<Value> {
     let mut reader = Reader { text, at: 0 };
+    if text.starts_with('\u{feff}') {
+        return reader.fail("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0);
+    }
     let value = reader.value()?;
     reader.space();
     if reader.at < text.len() {
