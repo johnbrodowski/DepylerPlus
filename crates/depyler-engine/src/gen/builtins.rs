@@ -186,8 +186,13 @@ impl Gen {
                     Some(a) => self.arg_as(a, &Ty::Int)?.head(),
                     None => "0".to_string(),
                 };
-                let shift = if start == "0" { String::new() } else { format!(" + {start}") };
-                (format!("{items}.enumerate().map(move |(i, x)| (i as i64{shift}, x))"), Ty::Tuple(vec![Ty::Int, ty]))
+                let made = if start == "0" {
+                    format!("{items}.enumerate().map(move |(i, x)| (i as i64, x))")
+                } else {
+                    // worked out before the first step, where it may also fail
+                    format!("{items}.enumerate().zip(std::iter::repeat({start})).map(move |((i, x), s)| (i as i64 + s, x))")
+                };
+                (made, Ty::Tuple(vec![Ty::Int, ty]))
             }
             "zip" => {
                 let lazy = std::mem::take(&mut self.header);
@@ -759,6 +764,10 @@ impl Gen {
             // `str(data, encoding)` decodes
             "str" if g.at.len() > 1 || g.named("encoding").or(g.named("errors")).is_some() => self.str_decoding(&g)?,
             "bytes" => self.bytes_new(&g)?,
+            "bytearray" => {
+                let made = self.bytes_new(&g)?;
+                E::atom(format!("py::ByteArray::new(&{})", made.own()), Ty::Native("bytearray"))
+            }
             "str" => match g.at.first() {
                 None => E::text(""),
                 Some(a) => {
@@ -927,6 +936,15 @@ impl Gen {
                 let e = first(self)?;
                 E::atom(format!("py::Str::from(format!(\"<class '{{}}'>\", py::type_repr({})))", typed_ref(&e)), Ty::Str)
             }
+            // only of parsed arguments, whose names and values are a dict already
+            "vars" => {
+                let e = first(self)?;
+                if !matches!(self.t.see(&e.ty), Ty::Native("namespace") | Ty::Unknown) {
+                    return self.no(g.offset, "vars of anything but parsed arguments");
+                }
+                let e = self.coerce(e, &Ty::Any)?;
+                E::atom(self.up(&format!("py::attr({}, \"__dict__\")", e.by_ref())), Ty::Any)
+            }
             "format" => {
                 let e = first(self)?;
                 let spec = g.at.get(1).map(|a| self.arg_as(a, &Ty::Str)).transpose()?.unwrap_or(E::text(""));
@@ -957,7 +975,14 @@ impl Gen {
         if self.full(&name.ty) == Ty::Bytes {
             return self.no(g.offset, "a file name made of bytes");
         }
-        let name = if self.full(&name.ty) == Ty::Any { self.coerce(name, &Ty::Str)? } else { name };
+        if self.full(&name.ty) == Ty::None {
+            return self.no(g.offset, "open() of None");
+        }
+        let name = if self.full(&name.ty) == Ty::Any {
+            E::atom(self.up(&format!("py::files::fs_name({})", name.by_ref())), Ty::Str)
+        } else {
+            name
+        };
         self.check_taken(&g, "open", 2, 1, &["mode", "newline", "encoding", "errors"])?;
         self.open_file(&name.by_ref(), &g, 1)
     }

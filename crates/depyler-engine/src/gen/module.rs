@@ -16,6 +16,7 @@ fn support(program: &str) -> String {
     let core = include_str!("../runtime/core.rs");
     let bytes = include_str!("../runtime/bytes.rs");
     let unicode = include_str!("../runtime/unicode.rs");
+    let argparse = inner("argparse", include_str!("../runtime/argparse.rs"));
     let extra = inner("extra", include_str!("../runtime/extra.rs"));
     let files = inner("files", include_str!("../runtime/files.rs"));
     let json = inner("json", include_str!("../runtime/json.rs"));
@@ -28,7 +29,7 @@ fn support(program: &str) -> String {
     let served = program.contains("py::server::");
     let server = if served { inner("server", include_str!("../runtime/server.rs")) } else { String::new() };
     let net = if served || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}}}\n")
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`

@@ -3,6 +3,7 @@
 include!("core.rs");
 include!("bytes.rs");
 include!("unicode.rs");
+pub mod argparse;
 pub mod codecs;
 pub mod extra;
 pub mod files;

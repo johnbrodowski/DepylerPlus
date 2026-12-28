@@ -1,0 +1,110 @@
+usage: tool [-h] --sensor {wide,front} [-v] [-q] [-k] [--mode] [-t NAME]
+            [--size SIZE SIZE] [--scale SCALE] [--count COUNT]
+            [--files [FILES ...]] [--more MORE [MORE ...]] [--level [{1,2,3}]]
+            [--a-very-long-option-name-indeed A_VERY_LONG_OPTION_NAME_INDEED]
+            [--version]
+            module [out]
+usage: tool [-h] --sensor {wide,front} [-v] [-q] [-k] [--mode] [-t NAME]
+            [--size SIZE SIZE] [--scale SCALE] [--count COUNT]
+            [--files [FILES ...]] [--more MORE [MORE ...]] [--level [{1,2,3}]]
+            [--a-very-long-option-name-indeed A_VERY_LONG_OPTION_NAME_INDEED]
+            [--version]
+            module [out]
+
+Reads a sensor's module file and writes the table the camera driver reads. A
+long line that has to be wrapped, with a self-explanatory, well-known word or
+two -- and a dash.
+
+positional arguments:
+  module                the module file
+  out                   where to write (default: out.tab)
+
+options:
+  -h, --help            show this help message and exit
+  --sensor {wide,front}, -s {wide,front}
+                        which sensor
+  -v, --verbose
+  -q                    say less
+  -k
+  --mode
+  -t NAME, --tag NAME   a tag; may be given again
+  --size SIZE SIZE      width and height
+  --scale SCALE
+  --count COUNT         100% of positive
+  --files [FILES ...]
+  --more MORE [MORE ...]
+  --level [{1,2,3}]
+  --a-very-long-option-name-indeed A_VERY_LONG_OPTION_NAME_INDEED
+                        a help text that is long enough to need wrapping over
+                        two or three lines of the output
+  --version             show program's version number and exit
+
+See tool --help for more. Nothing else is written anywhere at all, ever.
+Namespace(sensor='wide', module=Path('m.bin'), out='out.tab', verbose=0, q=False, keep=True, mode='slow', tag=None, size=None, scale=1.5, count=1, files=[], more=None, level=None, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin wide 1 None
+Namespace(sensor='front', module=Path('m.bin'), out='x.tab', verbose=2, q=True, keep=False, mode='fast', tag=None, size=None, scale=1.5, count=1, files=[], more=None, level=None, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin front 3 None
+Namespace(sensor='front', module=Path('m.bin'), out='out.tab', verbose=1, q=True, keep=False, mode='slow', tag=None, size=None, scale=1.5, count=1, files=[], more=None, level=None, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin front 2 None
+Namespace(sensor='wide', module=Path('m.bin'), out='out.tab', verbose=0, q=False, keep=True, mode='slow', tag=['one', 'two'], size=[3, 4], scale=2.0, count=7, files=[], more=None, level=None, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin wide 1 [3, 4]
+Namespace(sensor='wide', module=Path('m.bin'), out='out.tab', verbose=0, q=False, keep=True, mode='slow', tag=None, size=None, scale=1.5, count=1, files=['a', 'b', 'c'], more=['d'], level=None, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin wide 1 None
+Namespace(sensor='wide', module=Path('m.bin'), out='out.tab', verbose=0, q=False, keep=True, mode='slow', tag=None, size=None, scale=1.5, count=1, files=[], more=None, level=2, a_very_long_option_name_indeed=None, hidden=None)
+m.bin .bin wide 1 None
+Namespace(sensor='wide', module=Path('m.bin'), out='out.tab', verbose=0, q=False, keep=True, mode='slow', tag=None, size=None, scale=1.5, count=1, files=[], more=None, level=3, a_very_long_option_name_indeed='v', hidden='h')
+m.bin .bin wide 1 None
+exit 2 for -s wide m.bin --level 9
+exit 2 for -s wide m.bin --count 0
+exit 2 for -s wide m.bin --size 3
+exit 2 for -s wide m.bin --size 3 x
+exit 2 for -s back m.bin
+exit 2 for m.bin
+exit 2 for -s wide
+exit 2 for -s wide m.bin o extra
+exit 2 for -s wide m.bin --nope=1
+exit 2 for -s wide m.bin --mo
+exit 2 for -s wide m.bin -q=1
+tool 1.0
+exit 0 for --version
+2 p58.txt p58 .txt True True p58.txt
+x.y p58.bin z a/b .
+one
+two
+False
+Namespace(sources=['a'], target='b', buffer=4096)
+Namespace(sources=['a', 'b', 'c'], target='d', buffer=4096)
+Namespace(sources=['a'], target='b', buffer=1)
+Namespace(sources=['a'], target='b', buffer=2)
+Namespace(sources=['-a'], target='-b', buffer=4096)
+Namespace(sources=['a'], target='-5', buffer=4096)
+exit 2
+usage: copy [-h] [--buffer BUFFER] sources [sources ...] target
+
+positional arguments:
+  sources          what to copy
+  target           where to
+
+options:
+  -h, --help       show this help message and exit
+  --buffer BUFFER  bytes at a time (default: 4096)
+
+usage: raw [--color COLOR] [--columns COLUMNS] [FILE ...]
+
+  kept
+    as written
+
+positional arguments:
+  FILE
+
+options:
+  --color COLOR, --colour COLOR
+  --columns COLUMNS
+
+Namespace(files=['x', 'y'], color=None, columns='7')
+exit 2
+Namespace(files=[], color='blue', columns=None)
+exit 2
+exit 2
+Namespace(files=['./a'], color='b', columns=None)
+exit 2

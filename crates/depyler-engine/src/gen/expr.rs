@@ -679,7 +679,22 @@ impl Gen {
         Ok(Some(format!("py::class_name({}) == {name:?}", typed_ref(&e))))
     }
 
-    pub fn compare(&mut self, l: E, op: CmpOp, r: E, offset: u32) -> R<String> {
+    pub fn compare(&mut self, mut l: E, op: CmpOp, mut r: E, offset: u32) -> R<String> {
+        // a bytearray compares with bytes by what it holds
+        if !matches!(op, CmpOp::Is | CmpOp::IsNot) {
+            let (a, b) = (self.full(&l.ty), self.full(&r.ty));
+            let may = |t: &Ty, wanted: &Ty| t == wanted || matches!(t, Ty::Opt(inner) if **inner == *wanted);
+            let array = Ty::Native("bytearray");
+            let held = |e: &E, t: &Ty| match t {
+                Ty::Opt(_) => E::atom(format!("{}.as_ref().map(|x| x.bytes())", e.head()), Ty::Opt(Box::new(Ty::Bytes))),
+                _ => E::atom(format!("{}.bytes()", e.head()), Ty::Bytes),
+            };
+            if may(&a, &array) && may(&b, &Ty::Bytes) {
+                l = held(&l, &a);
+            } else if may(&b, &array) && may(&a, &Ty::Bytes) {
+                r = held(&r, &b);
+            }
+        }
         match op {
             CmpOp::Eq => self.equal(l, r),
             CmpOp::NotEq => Ok(negate(&self.equal(l, r)?)),
@@ -1089,9 +1104,46 @@ impl Gen {
             Ty::Ext(path) => self.layer_field(obj, &path, name, offset),
             ty => match self.library_attribute(&obj, &ty, name) {
                 Some(made) => Ok(made),
-                None => self.func_value(e, want),
+                None => match self.bound_method(&obj, &ty, name, want) {
+                    Some(made) => Ok(made),
+                    None => self.func_value(e, want),
+                },
             },
         }
+    }
+
+    /// `write = out.append`: a container's method of one argument, kept with
+    /// the object it was taken from
+    fn bound_method(&mut self, obj: &E, ty: &Ty, name: &str, want: &Ty) -> Option<E> {
+        let (param, ret) = match (ty, name) {
+            (Ty::List(t), "append") | (Ty::Set(t), "add") => ((**t).clone(), Ty::None),
+            (Ty::Dict(k, v), "get") => ((**k).clone(), Ty::Opt(v.clone())),
+            _ => return None,
+        };
+        // a place that asks for another shape, as `get` with a default or one
+        // that uses the value found, is written as a call instead
+        if let Ty::Func(params, wanted) = self.t.see(want) {
+            let open = matches!(self.t.see(&wanted), Ty::Unknown);
+            if params.len() != 1 || !open && self.full(&wanted) != self.full(&ret) {
+                return None;
+            }
+        }
+        let kept = self.temp("o");
+        let p = self.temp("p");
+        let body = match (name, ty) {
+            ("get", Ty::Dict(_, v)) => match self.full(v) {
+                // None is one of the values an unknown type can hold
+                Ty::Any => format!("Ok({kept}.get_or(&{p}, py::Value::None))"),
+                Ty::Opt(_) => format!("Ok({kept}.get(&{p}).flatten())"),
+                _ => format!("Ok({kept}.get(&{p}))"),
+            },
+            _ => format!("{{ {kept}.{name}({p}); Ok(()) }}"),
+        };
+        let taken = self.rust(&param);
+        let made = Ty::Func(vec![param], Box::new(ret));
+        let shape = self.rust(&made);
+        let code = format!("{{ let {kept} = {}; std::rc::Rc::new(move |{p}: {taken}| {body}) as {shape} }}", obj.clone().own());
+        Some(E::atom(code, made))
     }
 
     /// `obj.name` on objects of one class
@@ -1189,7 +1241,7 @@ impl Gen {
                 let i = self.as_type(slice, &Ty::Int)?;
                 Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Str))
             }
-            Ty::Bytes => {
+            Ty::Bytes | Ty::Native("bytearray") => {
                 let i = self.as_type(slice, &Ty::Int)?;
                 Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Int))
             }

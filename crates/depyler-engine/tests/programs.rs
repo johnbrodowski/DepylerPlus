@@ -68,7 +68,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -126,7 +126,7 @@ fn a_shared_value_is_never_copied() {
 #[test]
 fn says_which_uses_of_bytes_it_does_not_support() {
     let cases = [
-        ("x = bytearray(b\"ab\")\nprint(x)\n", "bytearray"),
+        ("x = b\"ab\"\nx = bytearray(x)\nprint(x)\n", "a bytearray where values"),
         ("x = b\"ab\"\nx[0] = 1\nprint(x)\n", "assigning into bytes"),
         ("print(\"a\" + b\"b\")\n", "str + bytes"),
         ("print(\"a\".encode(\"utf-16\"))\n", "utf-16"),

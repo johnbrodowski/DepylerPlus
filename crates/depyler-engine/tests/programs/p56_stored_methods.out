@@ -1,0 +1,16 @@
+# Sweep
+
+Runs: r1: >20 ops and >1.5s (energy (default))
+
+| 64x32 | 3.50 | gpu (gpu 64) | -64.3% | True |
+| 8x8 | - | missing |
+| 64x32 | cpu | 4 | 128 | yes | 3.50 |
+| null | 2 | 3.50 | 800 |
+| 64x32 | gpu | - | 0 | NO | 1.25 |
+| null | 1 | 1.25 | 500 |
+| 8x8 | none | - | 0 | NO | - |
+
+wrote nowhere (9 lines)
+[1, 2] [99] {'x'} 1 None
+['b', 'a']
+y z [3, 9]

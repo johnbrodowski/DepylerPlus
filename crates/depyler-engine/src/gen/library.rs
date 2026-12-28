@@ -27,6 +27,17 @@ impl Gen {
     pub(super) fn text_arg(&mut self, a: &Arg) -> R<String> {
         Ok(self.arg_as(a, &Ty::Str)?.by_ref())
     }
+    /// A file name: a str, or a path kept where its type is not followed
+    pub(super) fn file_name(&mut self, a: &Arg) -> R<String> {
+        let made = self.arg(a, &Ty::Str)?;
+        let made = self.unopt(made);
+        match self.full(&made.ty) {
+            Ty::Any => return Ok(format!("&{}", self.up(&format!("py::files::fs_name({})", made.by_ref())))),
+            Ty::Native("path") => return Ok(format!("&py::Str::from({}.text())", made.head())),
+            _ => {}
+        }
+        Ok(self.coerce(made, &Ty::Str)?.by_ref())
+    }
     fn str_at(&mut self, g: &Given, i: usize) -> R<String> {
         self.text_arg(g.need(i)?)
     }
@@ -482,10 +493,10 @@ impl Gen {
     }
 
     fn os(&mut self, path: &str, g: &Given) -> R<Option<E>> {
-        let one = |gen: &mut Gen| gen.str_at(g, 0);
+        let one = |gen: &mut Gen| gen.file_name(g.need(0)?);
         Ok(Some(match path {
             "os.path.join" => {
-                let parts = g.at.iter().map(|a| Ok(self.arg_as(a, &Ty::Str)?.own())).collect::<R<Vec<String>>>()?;
+                let parts = g.at.iter().map(|a| Ok(format!("({}).clone()", self.file_name(a)?))).collect::<R<Vec<String>>>()?;
                 atom(format!("py::files::os_join(&[{}])", parts.join(", ")), Ty::Str)
             }
             "os.path.abspath" | "os.path.dirname" | "os.path.basename" => {
@@ -504,7 +515,8 @@ impl Gen {
                     _ => "is_dir",
                 };
                 let name = one(self)?;
-                atom(format!("py::files::path(&**{name}).{method}()"), Ty::Bool)
+                // the empty name is no file, though `Path("")` is the current folder
+                atom(format!("{{ let n = {name}; !n.is_empty() && py::files::path(&**n).{method}() }}"), Ty::Bool)
             }
             "os.remove" | "os.unlink" => {
                 let name = one(self)?;
@@ -517,7 +529,7 @@ impl Gen {
             }
             "os.listdir" => {
                 let name = match g.at.first() {
-                    Some(a) => self.text_arg(a)?,
+                    Some(a) => self.file_name(a)?,
                     None => "&py::s(\".\")".to_string(),
                 };
                 atom(self.up(&format!("py::files::os_listdir({name})")), list(Ty::Str))
@@ -525,7 +537,7 @@ impl Gen {
             "os.getcwd" => atom("py::files::os_getcwd()", Ty::Str),
             "tempfile.gettempdir" => atom("py::files::tempfile_gettempdir()", Ty::Str),
             "os.getenv" | "os.environ.get" => {
-                let name = one(self)?;
+                let name = self.str_at(g, 0)?;
                 let got = format!("py::files::os_getenv({name})");
                 match g.at.get(1) {
                     None => atom(got, opt(Ty::Str)),
@@ -753,7 +765,7 @@ impl Gen {
     fn other_module(&mut self, path: &str, g: &Given, whole: X) -> R<Option<E>> {
         let site = whole as *const Expr as usize;
         Ok(Some(match path {
-            "argparse.ArgumentParser" => atom("py::extra::ArgParser::new()", Ty::Native("argparser")),
+            "argparse.ArgumentParser" => self.argument_parser(g)?,
             "collections.ChainMap" => {
                 let k = self.t.site(site, 0);
                 let v = self.t.site(site, 1);
@@ -785,10 +797,11 @@ impl Gen {
                 let start = self.arg(first, &Ty::Str)?;
                 let mut code = match self.t.see(&start.ty) {
                     Ty::Native("path") => start.own(),
+                    Ty::Any => format!("py::files::path(&*{})", self.up(&format!("py::files::fs_name({})", start.by_ref()))),
                     _ => format!("py::files::path(&**{})", self.coerce(start, &Ty::Str)?.by_ref()),
                 };
                 for part in rest {
-                    code = format!("{code}.join(&**{})", self.text_arg(part)?);
+                    code = format!("{code}.join(&**{})", self.file_name(part)?);
                 }
                 atom(code, PATH)
             }
@@ -872,6 +885,7 @@ impl Gen {
             Ty::Set(t) => self.set_method(&obj, t, name, &g)?,
             Ty::Tuple(_) | Ty::VTuple(_) => self.tuple_method(&obj, name, &g)?,
             Ty::Native("file") => self.file_method(&obj, name, &g)?,
+            Ty::Native("bytearray") => self.bytearray_method(&obj, name, &g)?,
             Ty::Native("binary file") => self.binary_file_method(&obj, name, &g)?,
             Ty::Native("path") => self.path_method(&obj, name, &g)?,
             Ty::Native("match") => self.match_method(&obj, name, &g)?,
@@ -890,6 +904,21 @@ impl Gen {
             Some(made) => Ok(made),
             None => self.no(offset, format!("the method {name} of {}", self.show(&ty))),
         }
+    }
+
+    fn bytearray_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
+        let code = match name {
+            "append" => {
+                let byte = self.arg_as(g.need(0)?, &Ty::Int)?;
+                self.up(&format!("{}.append({})", obj.head(), byte.own()))
+            }
+            "extend" => {
+                let data = self.arg_as(g.need(0)?, &Ty::Bytes)?;
+                format!("{{ let a = {}.clone(); let v = {}; a.extend(&v) }}", obj.head(), data.own())
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(atom(code, Ty::None)))
     }
 
     fn str_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
@@ -1260,39 +1289,162 @@ impl Gen {
         }))
     }
 
+    /// `ArgumentParser(...)`
+    fn argument_parser(&mut self, g: &Given) -> R<E> {
+        const NAMES: [&str; 7] = ["prog", "usage", "description", "epilog", "formatter_class", "add_help", "allow_abbrev"];
+        let slots = self.slots(g, "ArgumentParser", &NAMES, 1)?;
+        let mut fields = Vec::new();
+        for (name, a) in NAMES.iter().zip(slots) {
+            let Some(a) = a.filter(|a| !a.written().is_some_and(is_none)) else { continue };
+            let value = match *name {
+                "formatter_class" => {
+                    let layout = match a.written().and_then(last_name) {
+                        Some("HelpFormatter") => "Plain",
+                        Some("RawDescriptionHelpFormatter") => "RawDescription",
+                        Some("RawTextHelpFormatter") => "RawText",
+                        Some("ArgumentDefaultsHelpFormatter") => "ShowDefaults",
+                        _ => return self.no(g.offset, "this formatter_class"),
+                    };
+                    format!("py::argparse::Layout::{layout}")
+                }
+                "add_help" | "allow_abbrev" => self.truth_arg(a)?,
+                _ => {
+                    let text = self.arg_as(a, &Ty::Opt(Box::new(Ty::Str)))?;
+                    text.own()
+                }
+            };
+            fields.push(format!("{name}: {value}"));
+        }
+        fields.push("..Default::default()".to_string());
+        let code = format!("py::argparse::ArgParser::new(py::argparse::Setup {{ {} }})", fields.join(", "));
+        Ok(atom(code, Ty::Native("argparser")))
+    }
+
+    fn truth_arg(&mut self, a: &Arg) -> R<String> {
+        let made = self.arg(a, &Ty::Bool)?;
+        Ok(self.truth(&made))
+    }
+
+    fn add_argument(&mut self, parser: &str, g: &Given) -> R<E> {
+        const NAMES: [&str; 11] = ["action", "nargs", "const", "default", "type", "choices", "required", "help", "metavar", "dest", "version"];
+        let known = |a: &Arg| a.name.as_deref().is_some_and(|n| NAMES.contains(&n));
+        if g.at.iter().any(|a| a.star) || !g.named.iter().all(known) {
+            return self.no(g.offset, "these arguments for add_argument()");
+        }
+        let mut flags = Vec::new();
+        for a in &g.at {
+            flags.push(self.arg_as(a, &Ty::Str)?.own());
+        }
+        let mut fields = vec![format!("flags: vec![{}]", flags.join(", "))];
+        for a in &g.named {
+            let name = a.name.clone().unwrap_or_default();
+            let written = a.written();
+            // `None` is what each of these is when left out
+            if written.is_some_and(is_none) && name != "default" && name != "const" {
+                continue;
+            }
+            let suppressed = written.and_then(last_name) == Some("SUPPRESS");
+            let field = match name.as_str() {
+                "help" if suppressed => "hidden: true".to_string(),
+                _ if suppressed => return self.no(g.offset, "argparse.SUPPRESS here"),
+                "action" => {
+                    let action = match written.and_then(text) {
+                        Some("store") => "Store",
+                        Some("store_true") => "StoreTrue",
+                        Some("store_false") => "StoreFalse",
+                        Some("store_const") => "StoreConst",
+                        Some("append") => "Append",
+                        Some("count") => "Count",
+                        Some("version") => "Version",
+                        Some("help") => "Help",
+                        _ => return self.no(g.offset, "this argparse action"),
+                    };
+                    format!("action: py::argparse::Action::{action}")
+                }
+                "nargs" => {
+                    let count = written.and_then(|e| match e {
+                        Expr::Constant(c) => match &c.value {
+                            Constant::Int(n) => usize::try_from(n.clone()).ok().filter(|&n| n > 0),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    let nargs = match (written.and_then(text), count) {
+                        (Some("?"), _) => "Optional".to_string(),
+                        (Some("*"), _) => "ZeroOrMore".to_string(),
+                        (Some("+"), _) => "OneOrMore".to_string(),
+                        (_, Some(n)) => format!("Exactly({n})"),
+                        _ => return self.no(g.offset, "this nargs"),
+                    };
+                    format!("nargs: Some(py::argparse::Nargs::{nargs})")
+                }
+                "const" => format!("constant: Some({})", self.arg_as(a, &Ty::Any)?.own()),
+                "default" => format!("default: Some({})", self.arg_as(a, &Ty::Any)?.own()),
+                "type" => {
+                    let lambda = matches!(written, Some(Expr::Lambda(_))).then_some("<lambda>");
+                    let Some(shown) = written.and_then(last_name).or(lambda) else {
+                        return self.no(g.offset, "a type that is not the name of a function");
+                    };
+                    let shown = format!("{shown:?}");
+                    let (convert, made) = self.inline(a, &[Ty::Str], &Ty::Unknown)?;
+                    let value = self.temp("v");
+                    let boxed = self.coerce(E::atom(value.clone(), made), &Ty::Any)?;
+                    let code = format!(
+                        "{{ let convert = {convert}; std::rc::Rc::new(move |s: py::Str| -> py::Res<py::Value> {{ let {value} = convert(s)?; Ok({}) }}) }}",
+                        boxed.own()
+                    );
+                    format!("kind: Some(({shown}, {code}))")
+                }
+                "choices" => {
+                    let items = self.iter_arg_as(a, &Ty::Any)?;
+                    format!("choices: Some(({items}).collect())")
+                }
+                "required" => format!("required: Some({})", self.truth_arg(a)?),
+                "help" | "metavar" | "version" | "dest" => format!("{name}: Some({})", self.arg_as(a, &Ty::Str)?.own()),
+                _ => return self.no(g.offset, "these arguments for add_argument()"),
+            };
+            fields.push(field);
+        }
+        fields.push("..Default::default()".to_string());
+        Ok(atom(format!("{parser}.add_argument(py::argparse::ArgSpec {{ {} }})", fields.join(", ")), Ty::None))
+    }
+
     fn argparser_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
         let p = obj.head();
         Ok(Some(match name {
-            "add_argument" => {
-                let mut names = Vec::new();
-                for a in &g.at {
-                    names.push(self.arg_as(a, &Ty::Str)?.own());
-                }
-                let dest = match g.named("dest") {
-                    Some(a) if !a.written().is_some_and(is_none) => format!("Some({})", self.arg_as(a, &Ty::Str)?.own()),
-                    _ => "None".to_string(),
-                };
-                let default = match g.named("default") {
-                    Some(a) => self.arg_as(a, &Ty::Any)?.own(),
-                    None => "py::Value::None".to_string(),
-                };
-                let action = match g.named("action") {
-                    Some(a) => self.arg_as(a, &Ty::Str)?.own(),
-                    None => "py::s(\"store\")".to_string(),
-                };
-                let kind = match g.named("type").and_then(Arg::written).and_then(name_of) {
-                    Some(k) => format!("py::s({k:?})"),
-                    None => "py::s(\"str\")".to_string(),
-                };
-                atom(format!("{p}.add_argument(vec![{}], {dest}, {default}, {action}, {kind})", names.join(", ")), Ty::None)
-            }
+            "add_argument" => self.add_argument(&p, g)?,
             "parse_args" => {
-                let argv = match g.at.first() {
-                    Some(a) if !a.written().is_some_and(is_none) => format!("Some({})", self.arg_as(a, &list(Ty::Str))?.own()),
+                let slots = self.slots(g, name, &["args"], 1)?;
+                let argv = match slots[0] {
+                    Some(a) if !a.written().is_some_and(is_none) => self.arg_as(a, &Ty::Opt(Box::new(list(Ty::Str))))?.own(),
                     _ => "None".to_string(),
                 };
                 atom(self.up(&format!("{p}.parse_args({argv})")), Ty::Native("namespace"))
             }
+            "error" => {
+                let slots = self.slots(g, name, &["message"], 1)?;
+                let message = self.arg_as(self.required(slots[0], g.offset)?, &Ty::Str)?;
+                let raised = format!("{p}.error({})", message.own());
+                E::atom(self.throw(&raised), Ty::Never)
+            }
+            "print_help" | "print_usage" => {
+                let slots = self.slots(g, name, &["file"], 1)?;
+                let text = match name {
+                    "print_help" => self.up(&format!("{p}.format_help()")),
+                    _ => format!("{p}.format_usage()"),
+                };
+                match slots[0].filter(|a| !a.written().is_some_and(is_none)) {
+                    Some(a) => {
+                        let file = self.arg_as(a, &Ty::Native("file"))?.head();
+                        let made = self.temp("text");
+                        let written = self.up(&format!("{file}.write(&{made})"));
+                        atom(format!("{{ let {made} = {text}; {written}; }}"), Ty::None)
+                    }
+                    None => atom(format!("py::print(&{text})"), Ty::None),
+                }
+            }
+            "format_help" => atom(self.up(&format!("{p}.format_help()")), Ty::Str),
+            "format_usage" => atom(format!("{p}.format_usage()"), Ty::Str),
             _ => return Ok(None),
         }))
     }
@@ -1490,6 +1642,7 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Tuple(_) | Ty::VTuple(_), "count") => ("tuple", 1, &[]),
         (Ty::Tuple(_) | Ty::VTuple(_), "index") => ("tuple", 3, &[]),
         (Ty::Float, "is_integer") => ("float", 0, &[]),
+        (Ty::Native("bytearray"), "append" | "extend") => ("bytearray", 1, &[]),
         (Ty::Native("file" | "binary file"), "readline" | "readlines" | "close" | "flush") => ("file", 0, &[]),
         (Ty::Native("file" | "binary file"), "read" | "write" | "writelines") => ("file", 1, &[]),
         (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir") => ("Path", 0, &[]),
@@ -1534,4 +1687,13 @@ fn capture_count(pattern: &str) -> usize {
         }
     }
     count
+}
+
+/// The name a plain or dotted name ends with
+fn last_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    }
 }

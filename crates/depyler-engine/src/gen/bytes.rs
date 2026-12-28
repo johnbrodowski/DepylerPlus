@@ -120,6 +120,7 @@ impl Gen {
         Ok(match self.full(&made.ty) {
             Ty::Unknown => E::unknown(),
             Ty::Bytes => made,
+            Ty::Native("bytearray") => E::atom(format!("{}.bytes()", made.head()), Ty::Bytes),
             Ty::Int | Ty::Bool => {
                 let count = self.coerce(made, &Ty::Int)?;
                 E::atom(self.up(&format!("py::zero_bytes({})", count.code)), Ty::Bytes)

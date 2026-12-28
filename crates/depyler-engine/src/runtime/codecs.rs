@@ -331,6 +331,19 @@ pub fn unpack(format: &str, data: &Bytes) -> Res<Vec<Value>> {
     read(&layout, data)
 }
 
+/// The records of `iter_unpack`, which the data has to hold a whole number of
+pub fn iter_unpack(format: &str, data: &Bytes) -> Res<Vec<Vec<Value>>> {
+    let layout = layout(format)?;
+    if layout.size == 0 {
+        return Err(struct_error("cannot iteratively unpack with a struct of length 0"));
+    }
+    if data.len() % layout.size != 0 {
+        let text = format!("iterative unpacking requires a buffer of a multiple of {} bytes", layout.size);
+        return Err(struct_error(&text));
+    }
+    data.chunks(layout.size).map(|chunk| read(&layout, chunk)).collect()
+}
+
 pub fn unpack_from(format: &str, data: &Bytes, offset: i64) -> Res<Vec<Value>> {
     let layout = layout(format)?;
     let (size, len) = (layout.size as i128, data.len() as i128);

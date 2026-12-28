@@ -2387,6 +2387,10 @@ pub trait Object: Clone + 'static {
     fn call(&self, name: &str, _args: Vec<Value>) -> Res<Value> {
         Err(no_attribute(self.class_name(), name))
     }
+    /// A method called with named arguments
+    fn call_kw(&self, name: &str, _args: Vec<Value>, _kwargs: Vec<(&str, Value)>) -> Res<Value> {
+        cannot(&format!("keyword arguments for {name}() on a value of unknown type"))
+    }
 }
 
 /// An object from a stand-in library, shared the way Python shares objects
@@ -2541,6 +2545,7 @@ pub trait AnyObject {
     fn hash(&self) -> u64;
     fn attr(&self, name: &str) -> Res<Value>;
     fn call(&self, name: &str, args: Vec<Value>) -> Res<Value>;
+    fn call_kw(&self, name: &str, args: Vec<Value>, kwargs: Vec<(&str, Value)>) -> Res<Value>;
 }
 
 impl<T: Object> AnyObject for Boxed<T> {
@@ -2588,6 +2593,9 @@ impl<T: Object> AnyObject for Boxed<T> {
     }
     fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
         self.0.call(name, args)
+    }
+    fn call_kw(&self, name: &str, args: Vec<Value>, kwargs: Vec<(&str, Value)>) -> Res<Value> {
+        self.0.call_kw(name, args, kwargs)
     }
 }
 
@@ -2766,6 +2774,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("JSONDecodeError", "ValueError"),
     ("UnpicklingError", "Exception"),
     ("struct.error", "Exception"),
+    ("ArgumentTypeError", "Exception"),
     ("binascii.Error", "ValueError"),
     ("Warning", "Exception"),
     ("UserWarning", "Warning"),
@@ -2961,6 +2970,11 @@ impl Object for Exc {
         match (&self.0.user, name) {
             (Some((_, obj)), _) => attr(obj, name),
             (None, "args") => Ok(Value::Tuple(self.args())),
+            (None, "code") if self.is("SystemExit") => Ok(match self.0.args.len() {
+                0 => Value::None,
+                1 => self.0.args[0].clone(),
+                _ => Value::Tuple(self.args()),
+            }),
             (None, "encoding" | "object" | "start" | "end" | "reason") if self.is("UnicodeError") && self.0.args.len() == 5 => {
                 let at = ["encoding", "object", "start", "end", "reason"].iter().position(|n| *n == name);
                 Ok(self.0.args[at.unwrap_or(0)].clone())
@@ -3541,6 +3555,7 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("-", Set(a), Set(b)) => return Ok(Set(a.difference(b))),
         ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
         ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
+        ("/", Str(_), Obj(b)) if b.classes().contains(&"PurePath") => return b.call("__rtruediv__", vec![left.clone()]),
         (_, Obj(a), _) => {
             let name = match op {
                 "+" => "__add__",
@@ -3733,6 +3748,7 @@ pub fn call_kw(value: &Value, name: &str, args: Vec<Value>, kwargs: Vec<(&str, V
             }
             Ok(Value::None)
         }
+        Value::Obj(o) => o.call_kw(name, args, kwargs),
         _ => cannot(&format!("keyword arguments for {name}() on a value of unknown type")),
     }
 }

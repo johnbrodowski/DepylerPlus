@@ -1,0 +1,25 @@
+6
+15
+3 3 (1, 2) [(1, 2), (3, 4), (5, 6)]
+[1, 2, 3, 4, 5, 6]
+1 500
+2 600
+(-1, 0, 7)
+(2, 0)
+[(1.5,), (-2.0,)]
+struct: iterative unpacking requires a buffer of a multiple of 8 bytes
+struct: iterative unpacking requires a buffer of a multiple of 8 bytes
+16 16 b'HDR1\x07\x00\x00\x00\x00\x00\x00\x00abcd'
+b'HDR1\x07\x00\x00\x00\x10\x00\x00\x00abcd'
+15 b'XYZR1\x07\x00\x00\x00\x10\x00\x00\x00ab'
+120 67 b'xYZR1\x07\x00\x00\x00\x10\x00\x00\x00abABC'
+0 False True b''
+3 b'\x00\x00\x00'
+1 False True
+ValueError: byte must be in range(0, 256)
+ValueError: byte must be in range(0, 256)
+IndexError: bytearray index out of range
+True False True False True
+bytearray(b'xYZR1\x07\x00\x00\x00\x10\x00\x00\x00abABC') bytearray(b'') 2
+18
+refused: too large: 18

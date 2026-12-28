@@ -649,6 +649,84 @@ impl Py for Bytes {
     }
 }
 
+/// `bytearray`: bytes that can be changed, shared the way Python shares objects
+#[derive(Clone)]
+pub struct ByteArray(Rc<RefCell<Vec<u8>>>);
+
+fn byte_value(n: i64) -> Res<u8> {
+    u8::try_from(n).map_err(|_| Exc::new("ValueError", "byte must be in range(0, 256)"))
+}
+
+impl ByteArray {
+    pub fn new(data: &Bytes) -> ByteArray {
+        ByteArray(Rc::new(RefCell::new(data.to_vec())))
+    }
+    pub fn bytes(&self) -> Bytes {
+        Bytes::from(&self.0.borrow()[..])
+    }
+    pub fn length(&self) -> i64 {
+        self.0.borrow().len() as i64
+    }
+    pub fn append(&self, byte: i64) -> Res<()> {
+        let byte = byte_value(byte)?;
+        self.0.borrow_mut().push(byte);
+        Ok(())
+    }
+    pub fn extend(&self, data: &Bytes) {
+        self.0.borrow_mut().extend_from_slice(data);
+    }
+    fn index(&self, i: i64) -> Res<usize> {
+        let len = self.length();
+        let at = if i < 0 { i + len } else { i };
+        if at < 0 || at >= len {
+            return Err(Exc::new("IndexError", "bytearray index out of range"));
+        }
+        Ok(at as usize)
+    }
+    pub fn at(&self, i: i64) -> Res<i64> {
+        let at = self.index(i)?;
+        Ok(i64::from(self.0.borrow()[at]))
+    }
+    pub fn put(&self, i: i64, byte: i64) -> Res<()> {
+        let byte = byte_value(byte)?;
+        let at = self.index(i)?;
+        self.0.borrow_mut()[at] = byte;
+        Ok(())
+    }
+    /// `x[a:b] = data`, which may make it longer or shorter
+    pub fn put_slice(&self, start: Option<i64>, stop: Option<i64>, data: &Bytes) {
+        let (a, b) = slice_range(start, stop, self.0.borrow().len());
+        self.0.borrow_mut().splice(a..b.max(a), data.to_vec());
+    }
+}
+
+impl Object for ByteArray {
+    fn class_name(&self) -> &'static str {
+        "bytearray"
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["bytearray"]
+    }
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+    fn obj_repr(&self) -> String {
+        format!("bytearray({})", bytes_repr(&self.bytes()))
+    }
+    fn obj_truthy(&self) -> bool {
+        self.length() > 0
+    }
+    fn obj_eq(&self, other: &Self) -> bool {
+        *self.0.borrow() == *other.0.borrow()
+    }
+    fn obj_hash(&self) -> u64 {
+        panic!("TypeError: unhashable type: 'bytearray'")
+    }
+    fn obj_cmp(&self, other: &Self) -> Res<Ordering> {
+        Ok(self.0.borrow().cmp(&other.0.borrow()))
+    }
+}
+
 /// `bytes(n)`
 pub fn zero_bytes(count: i64) -> Res<Bytes> {
     if count < 0 {

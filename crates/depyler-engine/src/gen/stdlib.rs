@@ -204,26 +204,55 @@ impl Gen {
                 let (format, _) = self.format_of(self.required(slots[0], offset)?, offset)?;
                 Ok(Some(E::atom(self.up(&format!("py::codecs::calcsize({format})")), Ty::Int)))
             }
-            "unpack" | "unpack_from" => {
-                let names: &[&str] = if name == "unpack" { &["format", "buffer"] } else { &["format", "buffer", "offset"] };
+            "unpack" | "unpack_from" | "iter_unpack" => {
+                let names: &[&str] = if name == "unpack_from" { &["format", "buffer", "offset"] } else { &["format", "buffer"] };
                 let slots = self.slots(g, name, names, names.len())?;
-                let (format, items) = self.format_of(self.required(slots[0], offset)?, offset)?;
+                let layout = self.fields_of(self.required(slots[0], offset)?, offset)?;
+                let format = &layout.format;
                 let data = self.arg_as(self.required(slots[1], offset)?, &Ty::Bytes)?.by_ref();
-                let call = if name == "unpack" {
-                    format!("py::codecs::unpack({format}, {data})")
-                } else {
-                    let from = self.int_or(slots[2], "0")?;
-                    format!("py::codecs::unpack_from({format}, {data}, {from})")
+                let call = match name {
+                    "unpack" => format!("py::codecs::unpack({format}, {data})"),
+                    "iter_unpack" => format!("py::codecs::iter_unpack({format}, {data})"),
+                    _ => {
+                        let from = self.int_or(slots[2], "0")?;
+                        format!("py::codecs::unpack_from({format}, {data}, {from})")
+                    }
                 };
-                self.unpacked(&call, &items, offset).map(Some)
+                let values = self.temp("values");
+                let (row, ty) = self.row_of(&values, &layout, offset)?;
+                let call = self.up(&call);
+                if name != "iter_unpack" {
+                    return Ok(Some(E::atom(format!("{{ let {values} = {call}; {row} }}"), ty)));
+                }
+                let (rows, one) = (self.temp("rows"), self.temp("values"));
+                let (row, _) = self.row_of(&one, &layout, offset)?;
+                let kept = self.rust(&ty);
+                let code = format!(
+                    "{{ let mut {rows} = Vec::<{kept}>::new(); for {one} in {call} {{ {rows}.push({row}); }} let mut {rows} = {rows}.into_iter(); py::Iter::from_fn(move || Ok({rows}.next())) }}"
+                );
+                Ok(Some(E::atom(code, Ty::Iter(Box::new(ty)))))
             }
             _ => Ok(None),
         }
     }
 
-    /// The tuple `unpack` gives, with the type of every item
-    fn unpacked(&mut self, call: &str, items: &[Item], offset: u32) -> R<E> {
-        let types: Vec<Ty> = items
+    /// What a format says the values are: written out, or worked out with
+    /// `%d` in it and every field of one kind
+    fn fields_of(&mut self, a: &Arg, offset: u32) -> R<Fields> {
+        if let Some(Expr::BinOp(b)) = a.written().filter(|_| a.written().and_then(text).is_none()) {
+            if let Some(item) = (b.op == rustpython_parser::ast::Operator::Mod).then(|| text(&b.left).and_then(one_kind)).flatten() {
+                let format = self.arg_as(a, &Ty::Str)?.by_ref();
+                return Ok(Fields { format, items: vec![item], many: true });
+            }
+        }
+        let (format, items) = self.format_of(a, offset)?;
+        Ok(Fields { format, items, many: false })
+    }
+
+    /// The tuple made of the values named `v`, with the type of every item
+    fn row_of(&mut self, v: &str, layout: &Fields, offset: u32) -> R<(String, Ty)> {
+        let types: Vec<Ty> = layout
+            .items
             .iter()
             .map(|i| match i {
                 Item::Int => Ty::Int,
@@ -236,13 +265,10 @@ impl Gen {
         if types.is_empty() || (types.len() > 8 && !alike) {
             return self.no(offset, "an unpack that gives no values, or more than 8 of different types");
         }
-        let v = self.temp("values");
-        let call = self.up(call);
-        if types.len() > 8 {
+        if layout.many || types.len() > 8 {
             let item = self.rust(&types[0]);
             let all = self.up(&format!("{v}.iter().map(py::cast::<{item}>).collect::<py::Res<Vec<_>>>()"));
-            let code = format!("{{ let {v} = {call}; py::Tup::new({all}) }}");
-            return Ok(E::atom(code, Ty::VTuple(Box::new(types[0].clone()))));
+            return Ok((format!("py::Tup::new({all})"), Ty::VTuple(Box::new(types[0].clone()))));
         }
         let mut parts = Vec::new();
         for (i, ty) in types.iter().enumerate() {
@@ -250,7 +276,7 @@ impl Gen {
             parts.push(self.up(&format!("py::cast::<{ty}>(&{v}[{i}])")));
         }
         let comma = if parts.len() == 1 { "," } else { "" };
-        Ok(E::atom(format!("{{ let {v} = {call}; ({}{comma}) }}", parts.join(", ")), Ty::Tuple(types)))
+        Ok((format!("({}{comma})", parts.join(", ")), Ty::Tuple(types)))
     }
 
     // --------------------------------------------------------- bisect ----
@@ -738,4 +764,28 @@ impl Gen {
         });
         Ok(types.collect())
     }
+}
+
+
+/// The format of a `struct` call, as code, and what it holds
+struct Fields {
+    format: String,
+    items: Vec<Item>,
+    /// Any number of the one item there is
+    many: bool,
+}
+
+/// The kind of every field of a format with numbers left to fill in
+fn one_kind(pattern: &str) -> Option<Item> {
+    let rest = pattern.replace("%d", "");
+    if rest.contains('%') {
+        return None;
+    }
+    let mut codes = rest.chars().filter(|c| !"<>=!@ ".contains(*c) && !c.is_ascii_digit()).peekable();
+    codes.peek()?;
+    let codes: Vec<char> = codes.collect();
+    if codes.iter().all(|c| "bBhHiIlLqQnN".contains(*c)) {
+        return Some(Item::Int);
+    }
+    codes.iter().all(|c| "efd".contains(*c)).then_some(Item::Float)
 }

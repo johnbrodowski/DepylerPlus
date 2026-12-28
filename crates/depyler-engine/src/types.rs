@@ -53,6 +53,7 @@ pub fn opt(t: Ty) -> Ty {
 
 /// Python name, Rust path
 pub const NATIVES: &[(&str, &str)] = &[
+    ("bytearray", "py::ByteArray"),
     ("file", "py::files::File"),
     ("binary file", "py::files::File"),
     ("path", "py::files::Path"),
@@ -60,8 +61,8 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("regex", "py::regex::Pattern"),
     ("bytes regex", "py::regex::BytesPattern"),
     ("datetime", "py::extra::DateTime"),
-    ("argparser", "py::extra::ArgParser"),
-    ("namespace", "py::extra::Namespace"),
+    ("argparser", "py::argparse::ArgParser"),
+    ("namespace", "py::argparse::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
     ("logger", "py::logging::Logger"),
     ("socket", "py::net::Socket"),
