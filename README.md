@@ -12,7 +12,7 @@
 
 > [!IMPORTANT]
 > **Not a minor fork of Depyler — a completely new engine.**
-> DepylerPlus replaces the core compilation strategy with a **ground-up new conversion engine (`crates/depyler-engine`)** that works fundamentally differently from upstream Depyler (`depyler-core`). Every application benchmark below runs **100% through the new `depyler-engine`** with zero fallback to the legacy engine. The original `depyler-core` is retained only as an optional fallback for standalone, non-executable library modules.
+> DepylerPlus replaces the core compilation strategy with a **ground-up new conversion engine (`crates/depyler-engine`)** that works fundamentally differently from upstream Depyler (`depyler-core`). Every application benchmark below runs **100% through the new `depyler-engine`** with zero fallback to the legacy engine. The original `depyler-core` is kept as a fallback: a file the new engine refuses is tried with it, and the command says so.
 
 ### How the Rebuilt Engine Differs from Upstream Depyler
 
@@ -29,6 +29,7 @@
 - [What's New in DepylerPlus](#whats-new-in-depylerplus)
 - [Why DepylerPlus?](#why-depylerplus)
 - [Verified Test Results](#verified-test-results)
+- [What Does Not Work Yet](#what-does-not-work-yet)
 - [Features](#features)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
@@ -46,7 +47,13 @@
 - **Untyped Application Engine (`depyler-engine`)**: Infers types across functions and classes without requiring type annotations, falling back to a checked dynamic `py::Value` only where a single static type cannot be proven.
 - **Python Runtime Semantics**: Preserves shared references for lists, dicts, and objects; multi-level class inheritance, `super()`, and `isinstance()`; exception propagation across calls (`try`/`except`/`finally`); `yield` generators; closures; and checked 64-bit integer arithmetic.
 - **Stand-In Rust Library Layer**: Converts programs using external Python libraries (such as `pygame`) against native Rust stand-in crates guided by type stubs.
+- **Real programs, one at a time**: five scripts from other people's projects now convert, compile and match Python. See [where the engine stands](docs/engine-status.md).
 - **Recent Fixes**:
+  - **Files**: read as they are asked for instead of whole, so large files work; `tell`, `seek`, `fileno`, `"r+b"` and the like, `sys.stdin`, and Windows error numbers and wording as Python gives them.
+  - **Binary data**: `bytes`, `bytearray`, `struct` (also with a format worked out while running), and `base64`.
+  - **Networking and threads**: TCP sockets, `select`, `socketserver`, `threading`, `queue`.
+  - **Classes**: several parent classes, class constants, operators such as `__add__` and `__radd__`, and exceptions of a program's own.
+  - **Command lines**: `argparse` rewritten to give Python's own usage, help and error text.
   - Built-in `string.*` module constants (`ascii_lowercase`, `digits`, `hexdigits`, etc.) now resolve before unmapped third-party module paths (fixing all 24 `string.*` constant tests).
   - Dynamic `abs()` support on `py::Value` (with overflow and type checks) and `bool`.
   - Ternary expression (`a if cond else b`) type inference no longer forces branches into an incompatible narrower type from an earlier pass.
@@ -88,12 +95,12 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **27 / 27 passed (100%)** | Transpiles, compiles with `rustc`, and matches Python stdout & exit code |
-| **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
+| **`depyler-engine` end-to-end tests** | **88 / 88 passed (100%)** | Run on 2026-12-27. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
 
-All benchmarks were freshly transpiled with `depyler-engine` and compiled with `rustc -O -C overflow-checks=on --edition 2021` into standalone native Windows binaries (zero Python runtime required):
+These figures were measured with an earlier version of the engine; its support code has grown since, so the generated Rust is now longer. On 2026-12-27 `mini_sql.py` and `mini_excel.py` still matched Python exactly, and `mini_git` matched apart from the `unittest` report; the other rows were not rerun. All were transpiled with `depyler-engine` and compiled with `rustc -O -C overflow-checks=on --edition 2021` into standalone native Windows binaries (zero Python runtime required):
 
 | Project / Source | Python Input | Generated Rust | Transpile | Compile (`-O`) | Binary Size | Verification |
 |------------------|-------------:|---------------:|----------:|---------------:|------------:|--------------|
@@ -103,6 +110,18 @@ All benchmarks were freshly transpiled with `depyler-engine` and compiled with `
 | **[examples/mini_sql.py](examples/mini_sql.py)** (Relational SQL engine, untyped) | 1,272 lines (42.3 KB) | 8,165 lines (282.7 KB) | **0.16s** | 14.01s | 1,112 KB | **Exact byte-for-byte match** vs Python (4-table joins, `GROUP BY`, `ROLLBACK`/`COMMIT`, JSON) |
 | **[examples/mini_excel.py](examples/mini_excel.py)** (Multi-sheet reactive spreadsheet, untyped) | 899 lines (29.8 KB) | 7,251 lines (254.5 KB) | **0.14s** | 13.21s | 990 KB | **Exact byte-for-byte match** vs Python (`re`, `tempfile`, `VLOOKUP`, `#CYCLE!`, undo/redo) |
 | **[examples/mini_git/](examples/mini_git/)** (6-file Git-like VCS, untyped) | 449 lines (14.5 KB) | 6,350 lines (222.3 KB) | **0.07s** | 7.93s | 800 KB | **Exact hashes + 2 / 2 `unittest` tests OK** (diamond imports, `Oid(str)`, `CommitMeta(dict)`, 3-way merge) |
+
+### Scripts from Other Projects
+
+Taken one at a time, each fixed until it converted, compiled and matched Python, by changing the converter and never the script:
+
+| Script | Lines | Compared with Python |
+|--------|------:|----------------------|
+| `nnapi-matrix-validate.py` ([OpenUnifiedNPU](https://github.com/quanliew28/OpenUnifiedNPU)) | 419 | Its own self-test; reading a document from a file was not tried |
+| `profile-summary.py` ([baremetal.llm](https://github.com/quanliew28/baremetal.llm)) | 175 | A sample log |
+| `cooperative_sweep_table.py` (OpenUnifiedNPU) | 251 | Sample files |
+| `camtable.py` (baremetal.llm) | 222 | 20 command lines, output files included |
+| `truncate_gguf.py` (baremetal.llm) | 259 | 65 command lines and a 70 MB file, output files byte for byte |
 
 ### Compared with Codon, Nuitka and Shed Skin
 
@@ -143,6 +162,15 @@ Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run
 
 **How this was measured:** Ubuntu 26.04 under WSL2 on Windows, Intel Core i7-1065G7 laptop (8 threads, 5 GB for Ubuntu), whole-program wall-clock time, all setups taking turns. DepylerPlus output was built with `rustc 1.93.1 -O -C overflow-checks=on`, Codon with `codon build -release`, and Shed Skin with `shedskin build`. Nuitka was run two ways: with its default settings on Python 3.14, and on Python 3.12 with `--static-libpython=yes`, which builds the Python interpreter into the program and is faster (Nuitka cannot yet do this with Ubuntu's 3.14). Codon and Shed Skin, which failed on both programs, each also built and ran a small test program correctly. DepylerPlus programs contain no Python. Neither set of Nuitka builds is self-contained: the 3.14 ones need Python 3.14 installed, and the 3.12 ones still load the standard library from an installed Python 3.12. Nuitka's `--standalone` mode, not timed here, bundles Python with the program instead.
 
+## What Does Not Work Yet
+
+The full list, with what was tried, is in [where the engine stands](docs/engine-status.md). The main points:
+
+- **Silent differences:** a few things give a different answer without saying so, such as `round(12345, -2)`, float powers that overflow, and `functools.lru_cache`, which is ignored.
+- **Whole numbers are 64-bit.** A bigger one stops the program with an error.
+- **Refused with a message:** `match`, `async`, `getattr` with a name worked out while running, decorators that pass on `*args, **kwargs`, `subprocess`, `gzip`, `hashlib`, `Decimal`, `datetime.now`, `timedelta`, `os.environ.get`, and text files that are not UTF-8.
+- **Next:** three more scripts, and a chat program built on the `irc` library, which does not convert yet.
+
 ## Features
 
 - **Untyped & Typed Python Transpilation** — Works on unannotated Python apps via `depyler-engine` as well as annotated code via `depyler-core`
@@ -151,7 +179,7 @@ Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run
 - **Memory Safety Analysis** — Infers ownership and borrowing patterns automatically
 - **Semantic Verification** — Property-based and end-to-end testing to verify behavioral equivalence
 - **Single-Command Compilation** — Compile Python to native binaries with `depyler compile`
-- **27+ Stdlib Modules** — Support for common Python standard library modules (`json`, `heapq`, `math`, `re`, `string`, `csv`, `os`, `pathlib`, `collections`, and more)
+- **30+ Stdlib Modules** — The parts of common Python standard library modules that programs use most (`json`, `heapq`, `re`, `os`, `pathlib`, `collections`, `argparse`, `struct`, `socket`, `threading`, and more)
 
 ## Installation
 
@@ -291,20 +319,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Untyped & typed functions | Supported |
 | Basic types (int, float, str, bool, None) | Supported |
 | Shared mutable collections (List, Dict, Tuple, Set) | Supported |
-| Control flow (if, while, for, match, ternary) | Supported |
+| Control flow (if, while, for, ternary) | Supported |
+| `match` | Refused by the new engine, then tried with the previous one |
 | Comprehensions (list, dict, set) | Supported |
 | Generators (`yield`) & generator expressions | Supported |
 | Exception hierarchies (`try`/`except`/`finally`) | Supported |
 | Classes, subclasses, `super()`, `isinstance()` | Supported |
 | Closures & lambdas | Supported |
-| Async/await & context managers | Supported |
+| Context managers | Files, sockets, locks, and one object of the program's own per `with` |
+| Async/await | Refused by the new engine, then tried with the previous one |
+| Multiple inheritance | Supported |
+| Threads & TCP sockets | Supported |
 | Stand-in external libraries (e.g. `pygame`) | Supported |
 
-**Not Supported:** Dynamic code execution (`eval`, `exec`), runtime reflection, multiple inheritance, monkey patching.
+**Not Supported:** Dynamic code execution (`eval`, `exec`), runtime reflection, monkey patching. See also [What Does Not Work Yet](#what-does-not-work-yet).
 
 ## Stdlib Module Support
 
-**27 modules validated** with 151 tests passing (100% coverage).
+**New engine (`depyler-engine`):** parts of these modules work, not the whole of each. Anything missing is refused with a message.
+
+`abc`, `argparse`, `atexit`, `base64`, `binascii`, `bisect`, `collections`, `contextlib`, `dataclasses`, `enum`, `functools`, `heapq`, `itertools`, `json`, `logging`, `math`, `numbers`, `os`, `pathlib`, `queue`, `random`, `re`, `select`, `shlex`, `socket`, `socketserver`, `string`, `struct`, `sys`, `tempfile`, `textwrap`, `threading`, `time`, `typing`, `warnings`
+
+**Previous engine (`depyler-core`):** 27 modules validated with 151 tests passing, in October 2025:
 
 | Category | Modules |
 |----------|---------|
@@ -338,6 +374,7 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 ## Documentation
 
+- [Where the engine stands: what works and what is left](docs/engine-status.md)
 - [API Documentation](https://docs.rs/depyler)
 - [MCP Quickstart](docs/MCP_QUICKSTART.md)
 - [Agent Mode Guide](AGENT.md)
@@ -350,10 +387,10 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **25 / 25 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **88 / 88 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,461** |
-| **Untyped App Verification** | `examples/mini_sql.py` (807 lines) — exact byte-for-byte match vs Python |
+| **Total Unit + Engine Tests** | **23,524** |
+| **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:
 ```bash

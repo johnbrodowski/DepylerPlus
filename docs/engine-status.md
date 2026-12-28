@@ -1,0 +1,123 @@
+# DepylerPlus engine: where it stands
+
+As of 2026-12-27. This covers the new engine, `crates/depyler-engine`. Each
+line under "What does not work" was tried against the current engine that day
+with a small program, unless it says otherwise. It lists what is known, so
+there will be more that nobody has run into yet.
+
+## What works
+
+- **88 of 88** engine tests pass. Most convert a Python program, compile it, and
+  compare what it prints with Python 3.12. The rest check that something
+  unsupported is refused with a clear message.
+- `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
+  prints. `examples/mini_git` does too, apart from the `unittest` report, which
+  goes to standard output and leaves out the time taken.
+- Five scripts from other people's projects were taken one at a time until each
+  converted, compiled and matched Python:
+
+| # | Script | Lines | Compared with Python |
+|---|---|---:|---|
+| 1 | `nnapi-matrix-validate.py`, a JSON document checker | 419 | Its own self-test. Reading a document from a file was not tried |
+| 2 | `profile-summary.py`, a profiling-log summary | 175 | A sample log |
+| 3 | `cooperative_sweep_table.py`, a benchmark table writer | 251 | Sample files |
+| 4 | `camtable.py`, a camera table writer | 222 | 20 command lines, output files included |
+| 5 | `truncate_gguf.py`, which shortens an AI model file | 259 | 65 command lines and a 70 MB file, output files byte for byte |
+
+Scripts 1 and 3 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnifiedNPU),
+the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
+
+## What does not work
+
+### Gives a different answer without saying so
+
+These matter most, because nothing warns you.
+
+| Python | What the converted program does |
+|---|---|
+| `round(12345, -2)` | Ignores the `-2` |
+| `10.0 ** 400` and `0.0 ** -1` | Gives `inf` instead of an error |
+| `-5.0 // float('inf')`, and `divmod` with infinity | Gives `nan` |
+| `/`, and comparing a whole number with a float, above 2^53 | Slightly wrong |
+| `math.floor` and `math.ceil` of a whole number above 2^53 whose type is only known while running | Slightly wrong |
+| `sum()` of floats whose type is only known while running | The last digit can differ |
+| `functools.lru_cache` and `cache` | Ignored, so the function runs every time |
+| `raise ValueError(*parts)` | The parts arrive as one value |
+| Printing a `range` whose type is only known while running | Prints as a tuple |
+
+Also known, and not tried again that day: `struct.pack("c", ...)` accepts a
+`bytearray`; what is written to an `"r+b"` or `"a+b"` file reaches the disk
+sooner than in Python; `io.UnsupportedOperation` is reported as `OSError`; a
+socket held only by a loop variable can close early.
+
+### Converts, then stops while running
+
+- Whole numbers are 64-bit. A bigger one stops the program with
+  `OverflowError`, and a program's own `except OverflowError` catches that. In
+  JSON it is reported as `JSONDecodeError`, and the smallest 64-bit number
+  `// -1` as a division by zero.
+- A loop over an object with its own `__iter__`, when its type is only known
+  while running.
+- `errno` and `strerror` of a program's own subclass of `OSError`.
+- `%` on bytes with names, as in `b"%(a)s"`.
+
+### Converts, but the Rust does not compile
+
+- A plain number above 32 bits used where nothing gives its type, as in
+  `print(5000000000)`.
+- A tuple of more than twelve values.
+- A function inside a function whose default names a module variable.
+
+### Refused with a message
+
+- **Language:** `match`, `async`, `class N(NamedTuple)`, `with a, b:` for the
+  program's own objects, descriptors (`__get__`), a decorator that passes on
+  `*args, **kwargs`, calling a class or object held in a list, exception classes
+  as values, `getattr` with a name worked out while running, and slicing a
+  `bytearray`.
+- **Library:** `os.environ.get`, `gzip`, `subprocess`, `hashlib`, `pickle.loads`,
+  `copy.deepcopy`, `io.StringIO`, `datetime.now`, `timedelta`, `Decimal`, `statistics`, `random.seed`, `zlib.crc32`,
+  `contextlib.contextmanager`, `argparse` subcommands, and text files that are
+  not UTF-8.
+- **Calls:** `d.update(b=2)`, `defaultdict(int, d)`, `get = d.get` then
+  `get(key, other)`, and a `functools.partial` called both with and without an
+  optional argument.
+
+The `depyler transpile` command then tries the previous engine, and says so. What
+that makes of these was not checked.
+
+## What is next
+
+1. Three scripts are left from the list. Each stops here first, and there may be
+   more behind it:
+
+   | Script | Lines | Stops at |
+   |---|---:|---|
+   | `sched-validate.py` | 1,615 | `os.environ.get` |
+   | `trace_summary.py` | 339 | `gzip.open` |
+   | `gen-cjk-font.py` | 161 | A text file that is not UTF-8 |
+
+2. The chat test, a program using the `irc` library, does not convert. It needs
+   descriptors, exception classes as values, passing on `*args, **kwargs`, and
+   subclassing `datetime`.
+3. Fixing the silent differences in the first table above.
+4. Later, once those tests pass: fetching public GitHub projects by itself.
+
+Not run on this work: the `depyler` program's own tests, the full `depyler-core`
+suite, and `clippy`. The engine has not been tried on macOS, and
+only parts of it on Linux.
+
+## Details
+
+What was found and fixed, by piece of work:
+[real programs](bugs/DEPYLER-ENGINE-APPS.md),
+[classes](bugs/DEPYLER-ENGINE-CLASSES.md),
+[after classes](bugs/DEPYLER-ENGINE-REGRESS.md),
+[library shapes](bugs/DEPYLER-ENGINE-LIBSHAPE-review.md),
+[chat test](bugs/DEPYLER-ENGINE-CHAT-review.md),
+[threads](bugs/DEPYLER-ENGINE-THREADS-review.md),
+[sockets](bugs/DEPYLER-ENGINE-NET1-review.md),
+[shared containers](bugs/DEPYLER-ENGINE-ALIAS-review.md),
+[bytes](bugs/DEPYLER-ENGINE-BYTES-review.md),
+[large numbers](bugs/DEPYLER-ENGINE-SHIFT-silent-wrap.md).
+Those were true when written. Where one disagrees with this page, this page is newer.
