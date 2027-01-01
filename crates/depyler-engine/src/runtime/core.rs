@@ -762,7 +762,30 @@ pub fn type_repr<T: Py>(value: &T) -> Str {
     Str::from(value.type_repr())
 }
 pub fn hash<T: Py>(value: &T) -> i64 {
-    (value.py_hash() >> 1) as i64
+    const PRIME: i64 = (1 << 61) - 1;
+    let made = match value.look() {
+        Value::Int(i) => i % PRIME,
+        Value::Bool(b) => i64::from(b),
+        // equal numbers have equal hashes
+        Value::Float(f) if f.fract() == 0.0 && f.abs() < 9e18 => f as i64 % PRIME,
+        _ => (value.py_hash() >> 1) as i64,
+    };
+    own_hash(made)
+}
+/// What `hash()` makes of the answer of a `__hash__`
+pub fn own_hash(made: i64) -> i64 {
+    if made == -1 { -2 } else { made }
+}
+/// `hash()` of a value of unknown type, which may have a `__hash__`
+pub fn hash_any(value: &Value) -> Res<i64> {
+    if let Value::Obj(v) = value {
+        match v.call("__hash__", Vec::new()) {
+            Ok(made) => return Ok(own_hash(i64::from_value(&made)?)),
+            Err(e) if e.is("AttributeError") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hash(value))
 }
 
 fn wrong_type<T>(want: &str, got: &Value) -> Res<T> {
@@ -3501,11 +3524,24 @@ impl Value {
             Value::Dict(v) => v.length(),
             Value::Set(v) => v.length(),
             Value::Deque(v) => v.length(),
-            Value::Obj(v) => i64::from_value(&v.call("__len__", Vec::new())?)?,
+            Value::Obj(v) => match self.path_parents() {
+                Some(all) => all.length()?,
+                None => i64::from_value(&v.call("__len__", Vec::new())?)?,
+            },
             _ => return Err(Exc::new("TypeError", &format!("object of type '{}' has no len()", self.type_name()))),
         })
     }
+    /// `p.parents`, which is walked as a tuple, as one
+    fn path_parents(&self) -> Option<Value> {
+        match self {
+            Value::Obj(v) if v.classes().first() == Some(&"_PathParents") => v.call("as a tuple", Vec::new()).ok(),
+            _ => None,
+        }
+    }
     pub fn iter(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
+        if let Some(all) = self.path_parents() {
+            return all.iter();
+        }
         Ok(match self {
             Value::Str(v) => Box::new(v.iter().map(Value::Str)),
             Value::Bytes(v) => Box::new(v.iter().map(Value::Int)),
@@ -3561,6 +3597,9 @@ impl Value {
         }
     }
     pub fn has(&self, item: &Value) -> Res<bool> {
+        if let Some(all) = self.path_parents() {
+            return all.has(item);
+        }
         Ok(match (self, item) {
             (Value::Str(text), Value::Str(part)) => text.has(part),
             (Value::Bytes(data), Value::Bytes(part)) => data.has(part),
@@ -3623,6 +3662,9 @@ impl Value {
         }
     }
     pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Value> {
+        if let Some(all) = self.path_parents() {
+            return all.slice(start, stop, step);
+        }
         Ok(match self {
             Value::Str(v) => Value::Str(v.slice(start, stop, step)?),
             Value::Bytes(v) => Value::Bytes(v.slice(start, stop, step)?),
@@ -4329,6 +4371,24 @@ pub fn shift_right(a: i64, b: i64) -> Res<i64> {
 }
 
 pub fn int_from_str(text: &Str, base: i64) -> Res<i64> {
+    let (negative, radix, digits) = int_digits(text, base)?;
+    let signed = format!("{}{digits}", if negative { "-" } else { "" });
+    i64::from_str_radix(&signed, radix).map_err(|_| Exc::new("OverflowError", "whole number too large for the converted program"))
+}
+/// `int(text, base) % n`: what is left of a number of any size, such as a whole
+/// digest, which is small again
+pub fn int_from_str_mod(text: &Str, base: i64, n: i64) -> Res<i64> {
+    let (negative, radix, digits) = int_digits(text, base)?;
+    if n == 0 {
+        return Err(Exc::new("ZeroDivisionError", "integer modulo by zero"));
+    }
+    let by = i128::from(n);
+    let left = digits.chars().filter_map(|c| c.to_digit(radix)).fold(0, |left, d| (left * i128::from(radix) + i128::from(d)) % by.abs());
+    let left = if negative { -left } else { left };
+    Ok(((left % by + by) % by) as i64)
+}
+/// Whether a number in a text is below zero, its base, and its digits
+fn int_digits(text: &Str, base: i64) -> Res<(bool, u32, String)> {
     if base != 0 && !(2..=36).contains(&base) {
         return Err(Exc::new("ValueError", "int() base must be >= 2 and <= 36, or 0"));
     }
@@ -4359,8 +4419,7 @@ pub fn int_from_str(text: &Str, base: i64) -> Res<i64> {
     if base == 0 && named.is_none() && digits.starts_with('0') && digits.chars().any(|c| c != '0' && c != '_') {
         return Err(bad());
     }
-    let signed = format!("{}{}", if negative { "-" } else { "" }, digits.replace('_', ""));
-    i64::from_str_radix(&signed, radix).map_err(|_| Exc::new("OverflowError", "whole number too large for the converted program"))
+    Ok((negative, radix, digits.replace('_', "")))
 }
 /// `int(x, base)` when the type of `x` is only known at run time
 pub fn int_with_base(value: &Value, base: i64) -> Res<i64> {

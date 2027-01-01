@@ -1,0 +1,21 @@
+{"b": "b'x'", "n": [1, {"s": "{3}"}], "p": "a"}
+{
+ "p": 1,
+ "n": [
+  1,
+  {
+   "s": 3
+  }
+ ],
+ "b": 4
+}
+[{"x": 1, "y": {"x": [1, 2], "y": null}}]
+TypeError no form for bytes
+TypeError Object of type bytes is not JSON serializable
+TypeError no form for bytes
+TypeError Object of type bytes is not JSON serializable
+[null, 2, [null]] ['set', 'bytes']
+ValueError Circular reference detected
+[1, 2] 2 {"a": 1}
+{"at": "x", "c": {"a": 2, "b": 1}}
+TypeError keys must be str, int, float, bool or None, not tuple

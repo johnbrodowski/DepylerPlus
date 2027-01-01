@@ -1,4 +1,4 @@
-//! `base64`, `struct`, `bisect`, `functools.partial`, `textwrap`, `warnings`
+//! `base64`, `hashlib`, `struct`, `bisect`, `functools.partial`, `textwrap`, `warnings`
 //! and `logging`
 use super::builtins::Given;
 use super::call::Arg;
@@ -115,6 +115,7 @@ impl Gen {
     pub(super) fn stdlib(&mut self, module: &str, name: &str, g: &Given, whole: X, want: &Ty) -> R<Option<E>> {
         match module {
             "base64" => self.base64(name, g),
+            "hashlib" => self.hashlib(name, g),
             "struct" => self.structure(name, g),
             "bisect" => self.bisect(name, g),
             "textwrap" if name == "dedent" => {
@@ -172,6 +173,75 @@ impl Gen {
             format!("py::codecs::b64encode({data}, {altchars})")
         };
         Ok(Some(E::atom(self.up(&code), Ty::Bytes)))
+    }
+
+    // -------------------------------------------------------- hashlib ----
+
+    /// What is to be hashed. Python refuses text and the like while running
+    fn hashed(&mut self, a: &Arg) -> R<String> {
+        let made = self.arg(a, &Ty::Bytes)?;
+        match self.full(&made.ty) {
+            Ty::Bytes | Ty::Unknown | Ty::Never | Ty::Native("bytearray") => Ok(self.held_bytes(made)?.by_ref()),
+            _ => {
+                let value = self.coerce(made, &Ty::Any)?;
+                Ok(format!("&{}", self.up(&format!("py::hashes::data({})", value.by_ref()))))
+            }
+        }
+    }
+
+    fn hashlib(&mut self, name: &str, g: &Given) -> R<Option<E>> {
+        if name == "file_digest" {
+            return self.file_digest(g).map(Some);
+        }
+        let hash = |code: String| E::atom(code, Ty::Native("hash"));
+        // the last is for how the hash is used, and changes nothing
+        let (names, data): (&[&str], usize) = match name {
+            "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512" => (&["string", "usedforsecurity"], 0),
+            "new" => (&["name", "data", "usedforsecurity"], 1),
+            _ => return Ok(None),
+        };
+        let slots = self.slots(g, name, names, data + 1)?;
+        let which = match name {
+            "new" => self.arg_as(self.required(slots[0], g.offset)?, &Ty::Str)?.by_ref(),
+            _ => format!("{name:?}"),
+        };
+        if let Some(a) = slots[data + 1] {
+            if !matches!(a.written(), Some(Expr::Constant(_))) {
+                return self.no(g.offset, "a usedforsecurity= that is worked out");
+            }
+        }
+        let data = match slots[data] {
+            Some(a) => self.hashed(a)?,
+            None => "&py::b(b\"\")".to_string(),
+        };
+        Ok(Some(hash(self.up(&format!("py::hashes::Hash::new({which}, {data})")))))
+    }
+
+    /// `hashlib.file_digest(f, "sha256")`, or with `hashlib.sha256` itself
+    fn file_digest(&mut self, g: &Given) -> R<E> {
+        let slots = self.slots(g, "file_digest", &["fileobj", "digest"], 2)?;
+        let file = self.arg_as(self.required(slots[0], g.offset)?, &Ty::Native("binary file"))?;
+        let digest = self.required(slots[1], g.offset)?;
+        let named = digest.written().and_then(|e| self.path(e)).and_then(|p| p.strip_prefix("hashlib.").map(str::to_string));
+        let which = match named {
+            Some(name) => format!("{name:?}"),
+            None => self.arg_as(digest, &Ty::Str)?.by_ref(),
+        };
+        Ok(E::atom(self.up(&format!("py::hashes::Hash::of_file({}, {which})", file.by_ref())), Ty::Native("hash")))
+    }
+
+    pub(super) fn hash_method(&mut self, obj: &E, name: &str, g: &Given) -> R<Option<E>> {
+        let me = obj.head();
+        Ok(Some(match name {
+            "update" => {
+                let data = self.hashed(g.need(0)?)?;
+                E::atom(format!("{me}.update({data})"), Ty::None)
+            }
+            "digest" => E::atom(format!("{me}.digest()"), Ty::Bytes),
+            "hexdigest" => E::atom(format!("{me}.hexdigest()"), Ty::Str),
+            "copy" => E::atom(format!("{me}.copy()"), Ty::Native("hash")),
+            _ => return Ok(None),
+        }))
     }
 
     // --------------------------------------------------------- struct ----

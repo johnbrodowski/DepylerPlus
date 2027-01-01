@@ -202,6 +202,9 @@ impl Gen {
                 if let Some((shift, mask, mask_first)) = masked(b) {
                     return self.masked_shift(shift, mask, mask_first, want, at(e));
                 }
+                if let Some(made) = self.int_text_mod(b)? {
+                    return Ok(made);
+                }
                 let l = self.expr(&b.left, want)?;
                 // a fixed tuple stops at twelve values; `%` takes any number
                 let many = b.op == Operator::Mod && matches!(self.full(&l.ty), Ty::Str) && matches!(&*b.right, Expr::Tuple(t) if t.elts.len() > 12);
@@ -624,11 +627,42 @@ impl Gen {
             }
             Expr::UnaryOp(u) if u.op == UnaryOp::Not => Ok(negate(&self.cond(&u.operand)?)),
             Expr::Compare(c) => self.comparison(c, at(e)),
+            _ if self.imported(e) => Ok("true".to_string()),
             _ => {
                 let made = self.value(e)?;
                 Ok(self.truth(&made))
             }
         }
+    }
+
+    /// `int(text, 16) % n`, where the number itself may not fit in 64 bits
+    fn int_text_mod(&mut self, b: &'static ast::ExprBinOp) -> R<Option<E>> {
+        let Expr::Call(c) = &*b.left else { return Ok(None) };
+        let plain = b.op == Operator::Mod && c.keywords.is_empty() && matches!(c.args.len(), 1 | 2);
+        if !plain || self.path(&c.func).as_deref() != Some("int") || matches!(c.args[0], Expr::Starred(_)) {
+            return Ok(None);
+        }
+        let text = self.value(&c.args[0])?;
+        if self.full(&text.ty) != Ty::Str {
+            return Ok(None);
+        }
+        let base = match c.args.get(1) {
+            Some(base) => self.as_type(base, &Ty::Int)?.own(),
+            None => "10".to_string(),
+        };
+        let n = self.value(&b.right)?;
+        if self.full(&n.ty) != Ty::Int {
+            return Ok(None);
+        }
+        Ok(Some(E::atom(self.up(&format!("py::int_from_str_mod({}, {base}, {})", text.by_ref(), n.own())), Ty::Int)))
+    }
+
+    /// A library, or a function or class of one, which an `import` in a `try`
+    /// gave its name: it is there
+    fn imported(&mut self, e: X) -> bool {
+        let Expr::Name(n) = e else { return false };
+        let name = n.id.as_str();
+        self.m.imports.contains_key(name) && self.path(e).is_some_and(|path| self.library_value(&path).is_none())
     }
 
     /// After `a and b` only names set by `a` are certain to have a value
@@ -678,6 +712,9 @@ impl Gen {
         }
         if let (true, Some(class)) = (matches!(op, CmpOp::Is | CmpOp::Eq | CmpOp::IsNot | CmpOp::NotEq), self.type_test(left, right)?) {
             return Ok(if matches!(op, CmpOp::Is | CmpOp::Eq) { class } else { negate(&class) });
+        }
+        if matches!(op, CmpOp::Is | CmpOp::IsNot) && is_none(right) && self.imported(left) {
+            return Ok((op == CmpOp::IsNot).to_string());
         }
         let tested = name_of(left).filter(|n| matches!(op, CmpOp::Is | CmpOp::IsNot) && is_none(right) && self.only_tested(n));
         let l = match tested {
@@ -864,6 +901,7 @@ impl Gen {
         }
         let r = self.value(right)?;
         let r = self.unopt(r);
+        let r = self.as_sequence(r);
         let seen = self.t.see(&r.ty);
         Ok(match (&seen, self.full(&seen)) {
             (_, Ty::Unknown) => "true && true".to_string(),
@@ -882,7 +920,13 @@ impl Gen {
             (Ty::List(t) | Ty::Set(t) | Ty::Deque(t) | Ty::VTuple(t) | Ty::Dict(t, _), _) => {
                 // Looking for a value teaches nothing about what is stored
                 let (have, item) = (self.full(&l.ty), self.full(t));
-                if self.fits(&have, &item) && !matches!(have, Ty::Opt(_)) {
+                if have == Ty::Any && !matches!(item, Ty::Any | Ty::Unknown) {
+                    // a value of another type is not in it, unless it is equal
+                    // all the same, as 1.0 and 1 are
+                    let (v, all, x) = (self.temp("v"), self.temp("all"), self.temp("x"));
+                    let scan = format!("{all}.iter().any(|x| py::eq(&py::look(&x), &{v}))");
+                    format!("{{ let ({v}, {all}) = ({}, {}); match py::cast::<{}>(&{v}) {{ Ok({x}) => {all}.has(&{x}), Err(_) => {scan} }} }}", l.own(), r.own(), self.rust(&item))
+                } else if self.fits(&have, &item) && !matches!(have, Ty::Opt(_)) {
                     let l = self.coerce(l, &item)?;
                     format!("{}.has({})", r.head(), typed_ref(&l))
                 } else {
@@ -1263,6 +1307,7 @@ impl Gen {
 
     pub fn index(&mut self, obj: E, slice: X) -> R<E> {
         let offset = at(slice);
+        let obj = if matches!(slice, Expr::Slice(_)) { self.as_sequence(obj) } else { obj };
         let seen = self.t.see(&obj.ty);
         if let Expr::Slice(s) = slice {
             return self.slice(obj, seen, s, offset);
@@ -1276,6 +1321,10 @@ impl Gen {
             Ty::Str => {
                 let i = self.as_type(slice, &Ty::Int)?;
                 Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Str))
+            }
+            Ty::Native("path parents") => {
+                let i = self.as_type(slice, &Ty::Int)?;
+                Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Native("path")))
             }
             Ty::Bytes | Ty::Native("bytearray") => {
                 let i = self.as_type(slice, &Ty::Int)?;

@@ -320,6 +320,7 @@ impl Gen {
                 Ty::Bytes => Ty::Native("bytes regex"),
                 _ => Ty::Native("regex"),
             },
+            _ if matches!(full.as_str(), "hashlib._Hash" | "_hashlib.HASH") => Ty::Native("hash"),
             "BinaryIO" => Ty::Native("binary file"),
             "IO" if matches!(whole, Expr::Subscript(_)) && part(self, 0)? == Ty::Bytes => Ty::Native("binary file"),
             "TextIO" | "IO" | "TextIOWrapper" => Ty::Native("file"),
