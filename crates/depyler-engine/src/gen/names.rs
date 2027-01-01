@@ -108,7 +108,8 @@ impl Gen {
         let (code, ty) = (self.local_name(name), self.fact(&key));
         let id = (func, name.to_string());
         if self.shared.contains(&id) {
-            let read = self.up(&format!("{code}.get({name:?})"));
+            let read = if func == 0 { "get_defined" } else { "get" };
+            let read = self.up(&format!("{code}.{read}({name:?})"));
             return self.narrowed(name, E::atom(read, ty));
         }
         let ready = func != self.cx.func || self.cx.assigned.as_ref().is_none_or(|a| a.contains(name));
@@ -116,7 +117,8 @@ impl Gen {
             self.note_maybe(func, name);
         }
         if self.maybe.contains(&id) {
-            let read = self.up(&format!("py::bound(&{code}, {name:?})"));
+            let read = if func == 0 { "defined" } else { "bound" };
+            let read = self.up(&format!("py::{read}(&{code}, {name:?})"));
             return self.narrowed(name, E::atom(read, ty));
         }
         self.narrowed(name, E::place(code, ty))
@@ -325,6 +327,7 @@ impl Gen {
             _ if crate::runtime::is_exception(&short) => Ty::Exc,
             _ => match self.layer.as_ref().and_then(|l| l.type_at(&full)) {
                 Some(ty) => ty,
+                None if written.split('.').next().is_some_and(|first| self.m.absent.contains(first)) => Ty::Any,
                 None => return self.no(at(whole), format!("the type {written}")),
             },
         })

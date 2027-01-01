@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **92 of 92** engine tests pass. Most convert a Python program, compile it, and
+- **95 of 95** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -49,7 +49,7 @@ These matter most, because nothing warns you.
 | `functools.lru_cache` and `cache` | Ignored, so the function runs every time |
 | `raise ValueError(*parts)` | The parts arrive as one value |
 | Printing a `range` whose type is only known while running | Prints as a tuple |
-| `try: import x` for a library that is not there | Counts as having worked, so `except ImportError` never runs |
+| An import that fails where nothing in the program catches `ImportError` | Counts as having worked, where Python stops |
 | A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]` | Becomes a float, and prints as `1.0` |
 | `itertools.chain(*lists)` | Ignores the `*` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
@@ -92,6 +92,13 @@ socket held only by a loop variable can close early.
   `*args, **kwargs`, calling a class or object held in a list, exception classes
   as values, `getattr` with a name worked out while running, and slicing a
   `bytearray`.
+- **Missing libraries:** using one without a `try` that catches `ImportError`, and
+  a class based on one outside that `try`.
+- **Values whose type is only known while running**, which includes all that a missing
+  library would have made: using one in `with`, calling it, and setting an attribute on
+  it, as in `with torch.no_grad():` and `model(x)`.
+- **Values:** a dict holding functions and `None` together stops when it runs,
+  and `e.__class__` does too.
 - **Library:** `os.environ.get`, `gzip`, `subprocess`, `hashlib`, `pickle.loads`,
   `copy.deepcopy`, `io.StringIO`, `datetime.now`, `timedelta`, `Decimal`, `statistics`, `random.seed`, `zlib.crc32`,
   `contextlib.contextmanager`, `argparse` subcommands, and text files that are

@@ -1,0 +1,15 @@
+False
+plain
+{"a": [1]} null
+4.0
+string 0123456789
+ModuleNotFoundError No module named 'no_such_console' no_such_console
+looked
+* numbers
+False ModuleNotFoundError: No module named 'no_such_thing' not wanted
+No module named 'no_such_second' 2
+cleaned up
+outer No module named 'no_such_inner'
+gone True
+itertools
+False True

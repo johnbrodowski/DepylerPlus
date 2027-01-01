@@ -464,6 +464,9 @@ pub fn transpile_command(
         Ok(made) => {
             let output_path = output.unwrap_or_else(|| input.with_extension("rs"));
             made.write(&input, &output_path)?;
+            if !made.missing.is_empty() {
+                println!("note: these will not be there when it runs, so it does what it has for that case: {}", made.missing.join(", "));
+            }
             println!("{} {}", "✓".green(), output_path.display());
             println!("{} {}", "✓".green(), output_path.with_file_name("Cargo.toml").display());
             return Ok(());

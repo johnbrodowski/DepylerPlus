@@ -175,7 +175,17 @@ impl Gen {
     }
 
     pub fn value(&mut self, e: X) -> R<E> {
-        self.expr(e, &Ty::Unknown)
+        let made = self.expr(e, &Ty::Unknown)?;
+        Ok(self.some_value(made))
+    }
+    /// What only ever raises has no type of its own. Used as a value, it could
+    /// be anything
+    pub fn some_value(&self, e: E) -> E {
+        match (self.t.see(&e.ty), e.kind) {
+            (Ty::Never, Kind::Place) => E::atom("py::Value::None", Ty::Any),
+            (Ty::Never, _) => E::atom(format!("{{ let made: py::Value = {}; made }}", e.code), Ty::Any),
+            _ => e,
+        }
     }
     /// The expression converted to exactly this type
     pub fn as_type(&mut self, e: X, to: &Ty) -> R<E> {
@@ -314,6 +324,7 @@ impl Gen {
         match (&lt, &rt) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(E::unknown()),
             (Ty::Never, _) => Ok(l),
+            (_, Ty::Never) => Ok(E::atom(format!("{{ let _ = {}; {} }}", l.own(), r.code), Ty::Never)),
             (Ty::Class(c), _) if self.class_op(*c, op, false).is_some() => self.operator_method(*c, op, false, l, r, offset),
             (_, Ty::Class(c)) if self.class_op(*c, op, true).is_some() => self.operator_method(*c, op, true, r, l, offset),
             (Ty::Ext(_), _) | (_, Ty::Ext(_)) => self.layer_op(op, l, r, offset),

@@ -182,6 +182,9 @@ pub struct Model {
     pub by_node: HashMap<usize, usize>,
     pub imports: HashMap<String, String>,
     pub aliases: HashMap<String, X>,
+    /// Names that only failing imports would have given: in an annotation they
+    /// say nothing
+    pub absent: HashSet<String>,
     /// Protocol classes, which only annotations may name
     pub protocols: HashSet<String>,
     /// Module-level names that functions use
@@ -442,8 +445,9 @@ pub fn params(args: &'static ast::Arguments) -> Vec<Param> {
 }
 
 impl Model {
-    pub fn read(body: Body) -> R<Model> {
-        let mut m = Model::default();
+    /// `absent`: the names that only failing imports would have given
+    pub fn read(body: Body, absent: HashSet<String>) -> R<Model> {
+        let mut m = Model { absent, ..Model::default() };
         m.collect_imports(body);
         m.collect_namedtuples(body);
         m.identity = identity_decorators(body);
@@ -458,6 +462,13 @@ impl Model {
         }).collect();
         m.aliases = body.iter().filter_map(|s| m.alias(s)).collect();
         Ok(m)
+    }
+
+    /// Imports that run in place of others: a name those gave stays
+    fn second_choice(&mut self, bodies: impl IntoIterator<Item = Body>) {
+        let first = self.imports.clone();
+        bodies.into_iter().for_each(|b| self.collect_imports(b));
+        self.imports.extend(first);
     }
 
     fn collect_imports(&mut self, body: Body) {
@@ -480,8 +491,20 @@ impl Model {
                         self.imports.insert(name, format!("{module}.{}", a.name));
                     }
                 }
-                Stmt::Try(x) => self.collect_imports(&x.body),
-                Stmt::If(x) => self.collect_imports(&x.body),
+                Stmt::Try(x) => {
+                    self.collect_imports(&x.body);
+                    let handlers = x.handlers.iter().map(|ast::ExceptHandler::ExceptHandler(h)| h.body.as_slice());
+                    self.second_choice(handlers.chain([x.orelse.as_slice()]));
+                    self.collect_imports(&x.finalbody);
+                }
+                Stmt::If(x) => {
+                    self.collect_imports(&x.body);
+                    self.second_choice([x.orelse.as_slice()]);
+                }
+                Stmt::For(x) => self.collect_imports(&x.body),
+                Stmt::While(x) => self.collect_imports(&x.body),
+                Stmt::With(x) => self.collect_imports(&x.body),
+                Stmt::ClassDef(x) => self.collect_imports(&x.body),
                 Stmt::FunctionDef(x) => self.collect_imports(&x.body),
                 _ => {}
             }

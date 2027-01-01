@@ -34,7 +34,12 @@ fn main() -> ExitCode {
     let libraries = find_libraries();
     let done = depyler_engine::convert_file(Path::new(&input), libraries.as_deref())
         .map_err(|e| e.to_string())
-        .and_then(|made| made.write(Path::new(&input), Path::new(&output)).map_err(|e| e.to_string()));
+        .and_then(|made| {
+            if !made.missing.is_empty() {
+                eprintln!("{input}: note: these will not be there when it runs, so it does what it has for that case: {}", made.missing.join(", "));
+            }
+            made.write(Path::new(&input), Path::new(&output)).map_err(|e| e.to_string())
+        });
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {

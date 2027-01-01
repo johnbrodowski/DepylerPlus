@@ -1,0 +1,5 @@
+attempted relative import with no known parent package
+program 8 False 1.5 plain [1] 0.0.0 ['plain']
+ModuleNotFoundError No module named 'no_such_torch' no_such_torch
+False
+None

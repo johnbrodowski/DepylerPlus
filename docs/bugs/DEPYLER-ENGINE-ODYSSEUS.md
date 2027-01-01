@@ -104,4 +104,5 @@ code, now fixed and in the test, they led to these older ones:
 | A function defined twice in one scope: the first was used, or the Rust did not compile | Fixed. The name is a variable that holds the latest (`model.rs` `define`). Test: `p67_defined_again` |
 | `sum()` of floats whose type is only known while running: last digit | Fixed (`core.rs` `sum_value`) |
 | `f.read(n)` and similar, where `n` may be `None`, stopped | Fixed (`library.rs` `maybe_int`) |
-| `try: import x` counts as having worked when `x` is not there, and ten smaller ones | Not fixed, listed in [the status page](../engine-status.md) |
+| `try: import x` counted as having worked when `x` is not there | Fixed later the same day, see [the note](DEPYLER-ENGINE-IMPORTS.md) |
+| Ten smaller ones | Not fixed, listed in [the status page](../engine-status.md) |
