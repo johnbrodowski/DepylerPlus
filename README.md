@@ -95,7 +95,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **88 / 88 passed (100%)** | Run on 2026-12-27. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **92 / 92 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -387,7 +387,7 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **88 / 88 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **92 / 92 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
 | **Total Unit + Engine Tests** | **23,524** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |

@@ -378,6 +378,10 @@ impl Gen {
                 };
                 Ok(E::atom(format!("{}.{name}({})", l.head(), r.by_ref()), self.t.fresh(&ty)))
             }
+            (Ty::Dict(..), Ty::Dict(..)) if "+-&|".contains(op) && (self.t.may_count(&l.ty) || self.t.may_count(&r.ty)) => {
+                let ty = self.t.join(&l.ty, &r.ty);
+                Ok(E::atom(self.up(&format!("{}.counted({op:?}, &{})", l.head(), r.head())), ty))
+            }
             (Ty::Dict(..), Ty::Dict(..)) if op == "|" => {
                 let ty = self.t.join(&l.ty, &r.ty);
                 Ok(E::atom(format!("{}.merged(&{})", l.head(), r.head()), self.t.fresh(&ty)))
@@ -1497,7 +1501,11 @@ impl Gen {
                     code.push(if spread { format!("d.put({k}, {v});") } else { format!("({k}, {v})") });
                 }
                 None => {
-                    let other = self.as_type(v, &ty)?;
+                    let mut other = self.expr(v, &ty)?;
+                    if self.t.may_count(&other.ty) {
+                        other = E::atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
+                    }
+                    let other = self.coerce(other, &ty).map_err(|err| if err.offset == 0 { Unsupported { offset: at(v), ..err } } else { err })?;
                     code.push(format!("d.update({}.items());", other.head()));
                 }
             }

@@ -114,6 +114,8 @@ impl Ty {
 /// A container whose annotation says it holds `int`, and one that says `float`
 const SAYS_INT: u8 = 1;
 const SAYS_FLOAT: u8 = 2;
+/// The counts of a `Counter`, or of a dict that may be one
+const COUNTS: u8 = 4;
 
 fn said(ty: &Ty) -> u8 {
     match ty {
@@ -207,6 +209,24 @@ impl Types {
         } else {
             ty.children().into_iter().for_each(|t| self.declare(t));
         }
+    }
+    /// The type of the `Counter` written at `site`: a dict with marked counts
+    pub fn counter(&mut self, keys: Ty, site: usize) -> Ty {
+        let counts = self.site(site, 1);
+        self.merge(&counts, &Ty::Int);
+        if let Ty::Var(v) = counts {
+            let root = self.root(v);
+            self.says[root] |= SAYS_INT | COUNTS;
+        }
+        dict(keys, counts)
+    }
+    /// Whether a dict of this type may be a `Counter` when the program runs
+    pub fn may_count(&self, ty: &Ty) -> bool {
+        matches!(self.see(ty), Ty::Dict(_, v) if matches!(*v, Ty::Var(v) if self.says[self.root(v)] & COUNTS != 0))
+    }
+    /// The type of a dict given this dict's items, which is not a `Counter`
+    pub fn plain(&self, ty: &Ty) -> Ty {
+        if self.may_count(ty) { self.fresh(&self.see(ty)) } else { ty.clone() }
     }
     /// The type of a copy: a container of its own, holding the same items
     pub fn fresh(&self, ty: &Ty) -> Ty {

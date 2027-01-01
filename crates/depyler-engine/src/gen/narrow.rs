@@ -186,6 +186,13 @@ impl Gen {
         let mut alias = None;
         if let Some(path) = self.path(class) {
             if let Some((module, kind)) = path.rsplit_once('.') {
+                // whatever name the program imported it by
+                alias = match path.as_str() {
+                    "collections.Counter" => Some("Counter"),
+                    "collections.defaultdict" => Some("defaultdict"),
+                    "collections.deque" => Some("deque"),
+                    _ => None,
+                };
                 if matches!(module, "collections.abc" | "typing" | "numbers" | "types") {
                     alias = match (module, kind) {
                         ("typing", "List") => Some("list"),
@@ -262,6 +269,7 @@ impl Gen {
                 }
             }
             (Ty::Dict(..), _) if short == "defaultdict" => format!("{}.is_defaulting()", e.head()),
+            (Ty::Dict(..), _) if short == "Counter" => format!("{}.is_counter()", e.head()),
             (known, _) => {
                 let same = match (known, short.as_str()) {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,

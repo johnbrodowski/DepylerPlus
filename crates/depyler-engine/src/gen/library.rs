@@ -67,7 +67,14 @@ impl Gen {
     /// An optional whole number, `None` when left out
     pub(super) fn maybe_int(&mut self, a: Option<&Arg>) -> R<String> {
         match a {
-            Some(a) if !a.written().is_some_and(is_none) => Ok(format!("Some({})", typed(&self.arg_as(a, &Ty::Int)?))),
+            Some(a) if !a.written().is_some_and(is_none) => {
+                let made = self.arg(a, &Ty::Unknown)?;
+                // one that may be `None` says so when the program runs
+                if matches!(self.t.see(&made.ty), Ty::Opt(_) | Ty::None | Ty::Any) {
+                    return Ok(typed(&self.coerce(made, &Ty::Opt(Box::new(Ty::Int)))?));
+                }
+                Ok(format!("Some({})", typed(&self.arg_as(a, &Ty::Int)?)))
+            }
             _ => Ok("None".to_string()),
         }
     }
@@ -607,25 +614,34 @@ impl Gen {
         }))
     }
 
-    fn json_options(&mut self, g: &Given) -> R<(String, String, String)> {
+    /// What follows the value, and the file, in `dumps` and `dump`
+    fn json_options(&mut self, g: &Given) -> R<String> {
+        // one left out without a word would change what is written
+        if let Some(name) = g.named.iter().filter_map(|a| a.name.as_deref()).find(|n| matches!(*n, "allow_nan" | "cls" | "skipkeys")) {
+            return self.no(g.offset, format!("{name}= in json.dumps"));
+        }
         let indent = self.maybe_int(g.named("indent"))?;
         let sort = self.flag(g, "sort_keys", false)?;
         let ascii = self.flag(g, "ensure_ascii", true)?;
-        Ok((indent, sort, ascii))
+        let separators = match g.named("separators").filter(|a| !a.written().is_some_and(is_none)) {
+            Some(a) => typed(&self.arg_as(a, &Ty::Opt(Box::new(tuple(vec![Ty::Str, Ty::Str]))))?),
+            None => "None".to_string(),
+        };
+        Ok(format!("{indent}, {sort}, {ascii}, {separators}"))
     }
 
     fn json(&mut self, name: &str, g: &Given) -> R<Option<E>> {
         Ok(Some(match name {
             "dumps" => {
                 let value = self.read_at(g, 0)?;
-                let (indent, sort, ascii) = self.json_options(g)?;
-                atom(self.up(&format!("py::json::dumps({}, {indent}, {sort}, {ascii})", value.by_ref())), Ty::Str)
+                let options = self.json_options(g)?;
+                atom(self.up(&format!("py::json::dumps({}, {options})", value.by_ref())), Ty::Str)
             }
             "dump" => {
                 let value = self.read_at(g, 0)?;
                 let file = self.arg_as(g.need(1)?, &FILE)?;
-                let (indent, sort, ascii) = self.json_options(g)?;
-                atom(self.up(&format!("py::json::dump({}, {}, {indent}, {sort}, {ascii})", value.by_ref(), file.by_ref())), Ty::None)
+                let options = self.json_options(g)?;
+                atom(self.up(&format!("py::json::dump({}, {}, {options})", value.by_ref(), file.by_ref())), Ty::None)
             }
             "load" => {
                 let file = self.arg(g.need(0)?, &FILE)?;
@@ -788,7 +804,13 @@ impl Gen {
             let shown = format!("<class '{kind}'>");
             return Ok(atom(format!("{types}::defaulting({shown:?}, || Ok({}))", typed(&made)), ty));
         }
-        let deque = self.path(factory).as_deref() == Some("collections.deque");
+        let full = self.path(factory);
+        if full.as_deref() == Some("collections.Counter") {
+            let made = self.counter(&Given::new(Vec::new(), g.offset), factory as *const Expr as usize)?;
+            let made = self.put_made(made, &v)?;
+            return Ok(atom(format!("{types}::defaulting(\"<class 'collections.Counter'>\", || Ok({}))", typed(&made)), ty));
+        }
+        let deque = full.as_deref() == Some("collections.deque");
         let shown = match name {
             _ if deque => "<class 'collections.deque'>".to_string(),
             Some(n) if self.m.class_ids.contains_key(n) => format!("<class '__main__.{n}'>"),
@@ -801,6 +823,123 @@ impl Gen {
         let made = self.put_made(made, &v)?;
         let code = format!("{{ let {local} = {}; {types}::defaulting({shown:?}, move || Ok({})) }}", f.own(), typed(&made));
         Ok(atom(code, ty))
+    }
+
+    /// `Counter(...)`
+    fn counter(&mut self, g: &Given, site: usize) -> R<E> {
+        let k = self.t.site(site, 0);
+        let ty = self.t.counter(k.clone(), site);
+        let Ty::Dict(_, v) = &ty else { return Ok(E::unknown()) };
+        if !matches!(self.full(v), Ty::Int | Ty::Any) {
+            return self.no(g.offset, "a Counter holding anything but numbers");
+        }
+        let zero = self.coerce(atom("0i64", Ty::Int), v)?;
+        let made = format!("py::Dict::<{}, {}>::counting({})", self.rust(&k), self.rust(v), typed(&zero));
+        if g.at.is_empty() && g.named.is_empty() {
+            return Ok(atom(made, ty));
+        }
+        let out = self.temp("counter");
+        let steps = self.count_into(&out, &ty, "+", "Counter()", g)?;
+        Ok(atom(format!("{{ let {out} = {made}; {steps}{out} }}"), ty))
+    }
+
+    /// Add what is given to the `Counter` in the variable `out`, or take it away
+    fn count_into(&mut self, out: &str, ty: &Ty, op: &str, what: &str, g: &Given) -> R<String> {
+        let Ty::Dict(k, v) = ty else { return Ok(String::new()) };
+        if g.at.len() > 1 || g.at.iter().any(|a| a.star) {
+            return self.no(g.offset, format!("these arguments for {what}"));
+        }
+        let mut steps = String::new();
+        if let Some(a) = g.at.first().filter(|a| !a.written().is_some_and(is_none)) {
+            let from = self.arg(a, &Ty::Unknown)?;
+            let call = match self.t.see(&from.ty) {
+                Ty::Unknown => return Ok(steps),
+                // the counts are copied: what they come from need not be a Counter
+                Ty::Dict(..) => {
+                    let copy = atom(format!("py::Dict::collect({}.items())", from.head()), self.t.fresh(&self.t.see(&from.ty)));
+                    format!("count_all({op:?}, {}.items())", self.coerce(copy, ty)?.head())
+                }
+                Ty::Any => {
+                    self.t.flow(&Ty::Any, k);
+                    format!("count_value({op:?}, {}, {})", from.by_ref(), self.item_closure(&Ty::Any, k)?)
+                }
+                Ty::Opt(_) => return self.no(g.offset, format!("{what} of a value that may be None")),
+                _ => {
+                    steps.push_str(&self.count_loop(out, k, op, a)?);
+                    String::new()
+                }
+            };
+            if !call.is_empty() {
+                steps.push_str(&format!("{}; ", self.up(&format!("{out}.{call}"))));
+            }
+        }
+        for a in &g.named {
+            let Some(name) = &a.name else { return self.no(g.offset, format!("** in {what}")) };
+            let key = self.put_made(E::text(name), k)?;
+            let count = self.item(a, v)?;
+            steps.push_str(&format!("{}; ", self.up(&format!("{out}.count_all({op:?}, std::iter::once(({}, {})))", typed(&key), typed(&count)))));
+        }
+        Ok(steps)
+    }
+
+    /// Count each item as it comes, which a generator may look at
+    fn count_loop(&mut self, out: &str, k: &Ty, op: &str, a: &Arg) -> R<String> {
+        let start = format!("{}; ", self.up(&format!("{out}.count_each({op:?}, std::iter::empty())")));
+        if let Some(Expr::GeneratorExp(x)) = a.written() {
+            let body = self.loops(&x.generators, "", &mut |g| {
+                let key = g.put(&x.elt, k)?;
+                Ok(format!("{};", g.up(&format!("{out}.count_one({op:?}, {})", typed(&key)))))
+            })?;
+            return Ok(format!("{start}{body} "));
+        }
+        if a.written().is_some_and(|e| matches!(e, Expr::List(_) | Expr::ListComp(_))) {
+            let keys = self.iter_arg_as(a, k)?;
+            return Ok(format!("{start}{}; ", self.up(&format!("{out}.count_each({op:?}, {keys})"))));
+        }
+        self.header = true;
+        let (items, ty) = self.iter_arg(a)?;
+        let v = self.temp("item");
+        let key = self.put_made(E::atom(v.clone(), ty), k)?;
+        let body = self.up(&format!("{out}.count_one({op:?}, {})", typed(&key)));
+        Ok(format!("{start}for {v} in {items} {{ {body}; }}{} ", self.check_generator()))
+    }
+
+    /// Pairs given to `update` of a dict that only may be a `Counter`, and
+    /// whose keys are not pairs
+    fn gives_entries(&mut self, k: &Ty, g: &Given) -> R<bool> {
+        let (Some(a), false) = (g.at.first(), matches!(self.full(k), Ty::Unknown | Ty::Any | Ty::Tuple(_) | Ty::VTuple(_))) else { return Ok(false) };
+        let from = self.arg(a, &Ty::Unknown)?;
+        Ok(match self.t.see(&from.ty) {
+            Ty::List(t) | Ty::Set(t) | Ty::Iter(t) | Ty::VTuple(t) | Ty::Deque(t) => matches!(self.t.see(&t), Ty::Tuple(two) if two.len() == 2),
+            _ => false,
+        })
+    }
+
+    /// What a `Counter` has, or does differently from other dicts
+    fn counter_method(&mut self, obj: &E, ty: &Ty, name: &str, g: &Given) -> R<Option<E>> {
+        let Ty::Dict(k, v) = ty else { return Ok(None) };
+        let c = obj.head();
+        let most = match name {
+            "update" if g.named.is_empty() && self.gives_entries(k, g)? => return Ok(None),
+            "update" | "subtract" => {
+                let out = self.temp("counter");
+                let steps = self.count_into(&out, ty, if name == "update" { "+" } else { "-" }, &format!("Counter.{name}"), g)?;
+                return Ok(Some(atom(format!("{{ let {out} = {}; {steps}}}", obj.own()), Ty::None)));
+            }
+            "most_common" => 1,
+            "elements" | "total" | "copy" => 0,
+            _ => return Ok(None),
+        };
+        self.check_taken(g, &format!("Counter.{name}"), most, 0, &["n"][..most])?;
+        Ok(Some(match name {
+            "most_common" => {
+                let n = self.maybe_int(g.get(0, "n"))?;
+                atom(self.up(&format!("{c}.most_common({n})")), list(tuple(vec![self.t.see(k), self.t.see(v)])))
+            }
+            "elements" => atom(self.up(&format!("{c}.elements()")), Ty::Iter(Box::new(self.t.see(k)))),
+            "total" => atom(self.up(&format!("{c}.total()")), self.t.see(v)),
+            _ => atom(format!("{c}.copy()"), ty.clone()),
+        }))
     }
 
     fn other_module(&mut self, path: &str, g: &Given, whole: X) -> R<Option<E>> {
@@ -820,6 +959,7 @@ impl Gen {
                 atom(format!("{{ {} {out} }}", steps.join(" ")), dty)
             }
             "collections.defaultdict" => self.defaultdict(g, site)?,
+            "collections.Counter" => self.counter(g, site)?,
             "collections.deque" => {
                 let part = self.t.site(site, 0);
                 let items = match g.get(0, "iterable") {
@@ -916,6 +1056,11 @@ impl Gen {
     pub fn library_method(&mut self, obj: E, ty: Ty, name: &str, args: Vec<Arg>, whole: X, want: &Ty) -> R<E> {
         let offset = at(whole);
         let g = Given::new(args, offset);
+        if self.t.may_count(&ty) {
+            if let Some(made) = self.counter_method(&obj, &ty, name, &g)? {
+                return Ok(made);
+            }
+        }
         if let Some((kind, most, names)) = signature(&ty, name) {
             // the names stand for the last of the positional arguments
             self.check_taken(&g, &format!("{kind}.{name}"), most, most.saturating_sub(names.len()), names)?;
@@ -1223,13 +1368,14 @@ impl Gen {
                 let mut steps = Vec::new();
                 if let Some(a) = g.at.first() {
                     let hint = obj.ty.clone();
-                    let other = self.arg(a, &hint)?;
-                    let code = match self.t.see(&other.ty) {
-                        Ty::Dict(..) => format!("{}.items()", self.coerce(other, &hint)?.head()),
-                        Ty::Any => format!("{}.items()", self.coerce(other, &hint)?.head()),
-                        _ => self.iter_arg_as(a, &tuple(vec![k.clone(), v.clone()]))?,
-                    };
-                    steps.push(format!("{d}.update({code});"));
+                    let mut other = self.arg(a, &hint)?;
+                    if self.t.may_count(&other.ty) && !self.t.may_count(&hint) {
+                        other = atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
+                    }
+                    steps.push(match self.t.see(&other.ty) {
+                        Ty::Dict(..) | Ty::Any => format!("{d}.update({}.items());", self.coerce(other, &hint)?.head()),
+                        _ => format!("{d}.update_pairs({});", self.iter_arg_as(a, &tuple(vec![k.clone(), v.clone()]))?),
+                    });
                 }
                 atom(format!("{{ {} }}", steps.join(" ")), Ty::None)
             }

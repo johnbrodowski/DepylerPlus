@@ -265,7 +265,10 @@ impl Gen {
             "set" | "Set" | "frozenset" | "FrozenSet" | "AbstractSet" => Ty::Set(Box::new(part(self, 0)?)),
             "deque" | "Deque" => Ty::Deque(Box::new(part(self, 0)?)),
             "Iterator" | "Generator" => Ty::Iter(Box::new(part(self, 0)?)),
-            "Counter" => dict(part(self, 0)?, Ty::Int),
+            "Counter" => {
+                let keys = part(self, 0)?;
+                self.t.counter(keys, site)
+            }
             "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" => {
                 dict(part(self, 0)?, part(self, 1)?)
             }

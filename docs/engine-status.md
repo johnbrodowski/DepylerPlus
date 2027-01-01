@@ -1,13 +1,13 @@
 # DepylerPlus engine: where it stands
 
-As of 2026-12-27. This covers the new engine, `crates/depyler-engine`. Each
-line under "What does not work" was tried against the current engine that day
-with a small program, unless it says otherwise. It lists what is known, so
+As of 2027-01-01. This covers the new engine, `crates/depyler-engine`. Each
+line under "What does not work" was tried with a small program on 2026-12-27
+or 2027-01-01, unless it says otherwise. It lists what is known, so
 there will be more that nobody has run into yet.
 
 ## What works
 
-- **88 of 88** engine tests pass. Most convert a Python program, compile it, and
+- **92 of 92** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -27,6 +27,12 @@ there will be more that nobody has run into yet.
 Scripts 1 and 3 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnifiedNPU),
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
+A large web app, odysseus, was also tried to see how far it gets. Its main
+program is refused. Of its 116 scripts that run on their own, 6 convert and
+compile. Three of them match Python on made-up files, in 27 command lines, and
+the other three have not been run. See
+[the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
+
 ## What does not work
 
 ### Gives a different answer without saying so
@@ -40,10 +46,14 @@ These matter most, because nothing warns you.
 | `-5.0 // float('inf')`, and `divmod` with infinity | Gives `nan` |
 | `/`, and comparing a whole number with a float, above 2^53 | Slightly wrong |
 | `math.floor` and `math.ceil` of a whole number above 2^53 whose type is only known while running | Slightly wrong |
-| `sum()` of floats whose type is only known while running | The last digit can differ |
 | `functools.lru_cache` and `cache` | Ignored, so the function runs every time |
 | `raise ValueError(*parts)` | The parts arrive as one value |
 | Printing a `range` whose type is only known while running | Prints as a tuple |
+| `try: import x` for a library that is not there | Counts as having worked, so `except ImportError` never runs |
+| A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]` | Becomes a float, and prints as `1.0` |
+| `itertools.chain(*lists)` | Ignores the `*` |
+| A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
+| Printing `d.keys()`, `d.values()` or a `frozenset` | Prints a plain list or set |
 
 Also known, and not tried again that day: `struct.pack("c", ...)` accepts a
 `bytearray`; what is written to an `"r+b"` or `"a+b"` file reaches the disk
@@ -59,6 +69,10 @@ socket held only by a loop variable can close early.
 - A loop over an object with its own `__iter__`, when its type is only known
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
+- `"{} {}".format(*values)`, with `IndexError`.
+- `|` between a dict read from JSON and another dict.
+- A list used as a key or set member: Python's `TypeError` cannot be caught.
+- `csv.writer` kept in a name that held something else before.
 - `%` on bytes with names, as in `b"%(a)s"`.
 - An unsigned 64-bit field of 2^63 or more, read with `struct`.
 
@@ -67,6 +81,8 @@ socket held only by a loop variable can close early.
 - A plain number above 32 bits used where nothing gives its type, as in
   `print(5000000000)`.
 - A tuple of more than twelve values.
+- `sum()` of tuples with `()` to start from.
+- A class defined twice, or a function whose name is later given another value.
 - A function inside a function whose default names a module variable.
 
 ### Refused with a message
@@ -80,7 +96,8 @@ socket held only by a loop variable can close early.
   `copy.deepcopy`, `io.StringIO`, `datetime.now`, `timedelta`, `Decimal`, `statistics`, `random.seed`, `zlib.crc32`,
   `contextlib.contextmanager`, `argparse` subcommands, and text files that are
   not UTF-8.
-- **Calls:** `d.update(b=2)`, `defaultdict(int, d)`, `get = d.get` then
+- **Calls:** `d.update(b=2)`, `defaultdict(int, d)`, `Counter(**names)`, `allow_nan=`, `cls=` and
+  `skipkeys=` in `json.dumps`, `get = d.get` then
   `get(key, other)`, and a `functools.partial` called both with and without an
   optional argument.
 
@@ -102,7 +119,8 @@ Written down when they were found, and not tried again on 2026-12-27.
   command-line argument value; two
   threads running the same generator; a `__repr__` that loops while another thread
   changes the container being printed.
-- **Different from Python:** text files are always read as UTF-8, where Python
+- **Different from Python:** on Windows, printed lines end in `\n` where Python
+  writes `\r\n`; text files are always read as UTF-8, where Python
   3.12 on Windows uses the system's own encoding unless told; error reports have no
   file and line; every class says it belongs to `__main__`; an unused definition is
   left out, so a mistake in it is not reported; `len()` of a list while another

@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -262,8 +262,8 @@ fn leaves_a_module_with_nothing_to_run_to_the_previous_engine() {
 
 #[test]
 fn says_what_it_does_not_support_and_where() {
-    let said = refusal("import collections\n\nprint(collections.Counter('aa'))\n");
-    assert!(said.starts_with("line 3: ") && said.contains("Counter"), "{said}");
+    let said = refusal("import collections\n\nprint(collections.UserList('aa'))\n");
+    assert!(said.starts_with("line 3: ") && said.contains("UserList"), "{said}");
 }
 
 /// Found by review: a call that would be run without some of its arguments, or
@@ -289,6 +289,9 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
         ),
         ("from functools import partial\ndef f(a, b=2):\n    return a, b\ng = partial(f, 1)\nprint(g(), g(3))\n", "calling a function value"),
         ("def f():\n    try:\n        pass\n    finally:\n        raise\nf()\n", "a bare raise here"),
+        ("from collections import Counter\nprint(Counter(\"a\", \"b\"))\n", "these arguments for Counter()"),
+        ("import json\nprint(json.dumps([1.5], allow_nan=False))\n", "allow_nan= in json.dumps"),
+        ("from collections import Counter\nprint(Counter(**{\"a\": 1}))\n", "** in Counter()"),
     ];
     for (source, about) in cases {
         let said = refusal(source);
@@ -330,6 +333,21 @@ fn a_whole_number_too_long_to_read_stops_the_program() {
     let made = depyler_engine::convert(source, None).expect("converts");
     let out = build(&work("long_text"), &made.code, &[]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("OverflowError"), "{out:?}");
+}
+
+/// A large program imports files that import files, hundreds deep. Following
+/// them once ran out of stack and ended the converter without a message.
+#[test]
+fn a_long_chain_of_imports_is_followed() {
+    let dir = work("modules_chain");
+    let last = 800;
+    for i in 0..last {
+        std::fs::write(dir.join(format!("m{i}.py")), format!("import m{}\n", i + 1)).unwrap();
+    }
+    std::fs::write(dir.join(format!("m{last}.py")), "value = 7\n").unwrap();
+    std::fs::write(dir.join("main.py"), format!("import m0\nfrom m{last} import value\nprint(value)\n")).unwrap();
+    let made = depyler_engine::convert_file(&dir.join("main.py"), None).unwrap();
+    assert_eq!(run(&dir, &made.code, &[]), "7\n");
 }
 
 /// Several modules: the same names in two of them, packages, `import *`, and
