@@ -68,7 +68,7 @@ impl Converted {
 
 /// Convert a Python file, bundling any local sibling/package `.py` modules it imports.
 pub fn convert_file(input: &Path, libraries: Option<&Path>) -> Result<Converted, Problem> {
-    let program = link::link(input)?;
+    let program = on_deep_stack(|| link::link(input))?;
     let mut made = convert(&program.source, libraries).map_err(|p| program.locate(p))?;
     made.code = link::restore(&made.code);
     Ok(made)
@@ -77,9 +77,14 @@ pub fn convert_file(input: &Path, libraries: Option<&Path>) -> Result<Converted,
 /// Convert a Python program. `libraries` is a folder holding one stand-in crate
 /// per library that is not built into Python, such as `libraries/pygame`.
 pub fn convert(source: &str, libraries: Option<&Path>) -> Result<Converted, Problem> {
-    // The generator follows the nesting of the program, which needs a deep stack
+    on_deep_stack(|| generate(source, libraries))
+}
+
+/// Following the nesting of a program, or its imports from file to file, needs
+/// more stack than a thread starts with
+fn on_deep_stack<T: Send>(work: impl FnOnce() -> Result<T, Problem> + Send) -> Result<T, Problem> {
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || generate(source, libraries));
+        let worker = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, work);
         match worker.map(std::thread::ScopedJoinHandle::join) {
             Ok(Ok(result)) => result,
             Ok(Err(panic)) => std::panic::resume_unwind(panic),

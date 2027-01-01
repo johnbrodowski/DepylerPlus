@@ -39,7 +39,7 @@ impl Gen {
     }
 
     /// `|v| Ok(<v as the other type>)`
-    fn item_closure(&mut self, from: &Ty, to: &Ty) -> R<String> {
+    pub(super) fn item_closure(&mut self, from: &Ty, to: &Ty) -> R<String> {
         let v = self.temp("v");
         let ty = self.rust(from);
         let body = self.in_closure(|g| g.coerce(E::atom(v.clone(), from.clone()), to))?;

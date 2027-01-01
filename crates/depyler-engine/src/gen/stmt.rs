@@ -705,9 +705,9 @@ impl Gen {
                 let some = self.up(&format!("py::some({})", cur.own()));
                 return self.in_place(&E::atom(some, *inner), op, value);
             }
-            (Ty::Dict(..), "|") => {
+            (Ty::Dict(..), "|" | "+" | "-" | "&") if op == "|" || self.t.may_count(&cur.ty) => {
                 let other = self.as_type(value, &cur.ty.clone())?;
-                format!("{}.update({}.items());", cur.head(), other.head())
+                format!("{};", self.up(&format!("{}.combine({op:?}, &{})", cur.head(), other.head())))
             }
             (ty @ (Ty::Str | Ty::Bytes), "+") if cur.kind == Kind::Place => {
                 let other = self.as_type(value, &ty)?;

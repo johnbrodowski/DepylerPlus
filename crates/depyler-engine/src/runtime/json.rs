@@ -98,11 +98,12 @@ impl Writer {
     }
 }
 
-pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool) -> Res<Str> {
-    let item_sep = if indent.is_some() { "," } else { ", " }.to_string();
+pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>) -> Res<Str> {
+    let usual = if indent.is_some() { "," } else { ", " };
+    let (item_sep, key_sep) = separators.map_or((usual.to_string(), ": ".to_string()), |(item, key)| (item.to_string(), key.to_string()));
     let indent = indent.map(|n| " ".repeat(n.max(0) as usize));
     let mut out = String::new();
-    Writer { indent, sort, ascii, item_sep, key_sep: ": ".to_string() }.value(value, 0, &mut out)?;
+    Writer { indent, sort, ascii, item_sep, key_sep }.value(value, 0, &mut out)?;
     Ok(Str::from(out))
 }
 
@@ -261,8 +262,8 @@ impl Reader<'_> {
     }
 }
 
-pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool) -> Res<()> {
-    file.write(&dumps(value, indent, sort, ascii)?).map(|_| ())
+pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>) -> Res<()> {
+    file.write(&dumps(value, indent, sort, ascii, separators)?).map(|_| ())
 }
 
 pub fn load(file: &super::files::File) -> Res<Value> {

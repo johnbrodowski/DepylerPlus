@@ -592,6 +592,11 @@ impl Gen {
             }
             other => {
                 let Some(start) = start else { return self.no(g.offset, format!("sum of {}", self.show(&other))) };
+                // the full type does not tell a Counter from other dicts
+                let (other, start) = match self.t.may_count(&ty) {
+                    true => (self.t.see(&ty), self.coerce(start, &ty)?),
+                    false => (other, start),
+                };
                 let (all, x) = (self.temp("all"), self.temp("x"));
                 let step = self.binop("+", E::place(all.clone(), other.clone()), E::place(x.clone(), other), g.offset)?;
                 return Ok(E::atom(format!("{{ let mut {all} = {}; for {x} in {items} {{ {all} = {}; }} {all} }}", start.own(), step.own()), step.ty));
@@ -709,7 +714,7 @@ impl Gen {
                     Ty::Dict(..) => {
                         let from = made;
                         // a plain dict, also from a defaultdict
-                        let copy = E::atom(format!("py::Dict::collect({}.items())", from.head()), from.ty.clone());
+                        let copy = E::atom(format!("py::Dict::collect({}.items())", from.head()), self.t.plain(&from.ty));
                         self.coerce(copy, &ty)?.code
                     }
                     Ty::Unknown => return Ok(E::unknown()),

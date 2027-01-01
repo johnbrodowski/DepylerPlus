@@ -750,9 +750,13 @@ fn sole<T>(shared: Rc<T>, what: &str) -> T {
 pub fn type_name<T: Py>(value: &T) -> Str {
     Str::from(value.type_name())
 }
-/// `type(value).__name__`, where a defaultdict is not called a dict
+/// `type(value).__name__`, where a defaultdict or Counter is not called a dict
 pub fn class_name<T: Py>(value: &T) -> Str {
-    if value.type_repr() == "collections.defaultdict" { Str::from("defaultdict") } else { type_name(value) }
+    match value.type_repr().as_str() {
+        "collections.defaultdict" => Str::from("defaultdict"),
+        "collections.Counter" => Str::from("Counter"),
+        _ => type_name(value),
+    }
 }
 pub fn type_repr<T: Py>(value: &T) -> Str {
     Str::from(value.type_repr())
@@ -1883,6 +1887,9 @@ impl std::hash::Hasher for PassHash {
 /// What a `defaultdict` makes for a key it lacks, after how that maker prints
 type Maker<V> = (&'static str, Option<Rc<dyn Fn() -> Res<V>>>);
 
+/// Stands where a maker's print does in a `Counter`, whose maker makes the 0
+const COUNTER: &str = "Counter";
+
 /// Keeps keys in the order they were added
 pub struct Table<K, V> {
     missing: Option<Maker<V>>,
@@ -1968,11 +1975,13 @@ impl<K: Py, V: Py> Dict<K, V> {
         if let Some(found) = self.get(key) {
             return Ok(found);
         }
-        let Some((_, Some(make))) = self.0.borrow().missing.clone() else {
+        let Some((shown, Some(make))) = self.0.borrow().missing.clone() else {
             return Err(Exc::with_args("KeyError", vec![key.to_value()]));
         };
         let value = make()?;
-        self.put(key.clone(), value.clone());
+        if shown != COUNTER {
+            self.put(key.clone(), value.clone());
+        }
         Ok(value)
     }
     /// `defaultdict(make)`
@@ -1988,12 +1997,14 @@ impl<K: Py, V: Py> Dict<K, V> {
         dict
     }
     pub fn is_defaulting(&self) -> bool {
-        self.0.borrow().missing.is_some()
+        self.0.borrow().missing.is_some() && !self.is_counter()
     }
     /// `a | b`: a defaultdict when either side is one
     pub fn merged(&self, other: &Self) -> Self {
         let dict = Dict::collect(self.items().chain(other.items()));
-        let missing = self.0.borrow().missing.clone().or_else(|| other.0.borrow().missing.clone());
+        // a Counter makes a Counter only with another one
+        let maker = |d: &Self| if d.is_counter() { None } else { d.0.borrow().missing.clone() };
+        let missing = maker(self).or_else(|| maker(other));
         dict.0.borrow_mut().missing = missing;
         dict
     }
@@ -2010,7 +2021,8 @@ impl<K: Py, V: Py> Dict<K, V> {
         self.0.borrow().get(key).is_some()
     }
     pub fn delete(&self, key: &K) -> Res<()> {
-        self.pop(key).map(|_| ())
+        let gone = self.pop(key).map(|_| ());
+        if self.is_counter() { Ok(()) } else { gone }
     }
     pub fn pop(&self, key: &K) -> Res<V> {
         let gone = self.0.borrow_mut().remove(key);
@@ -2040,9 +2052,20 @@ impl<K: Py, V: Py> Dict<K, V> {
     pub fn items(&self) -> std::vec::IntoIter<(K, V)> {
         self.0.borrow().iter().cloned().collect::<Vec<(K, V)>>().into_iter()
     }
+    /// `d.update(mapping)`, which adds the numbers up in a `Counter`
     pub fn update(&self, items: impl Iterator<Item = (K, V)>) {
         let items: Vec<(K, V)> = items.collect();
+        if self.is_counter() {
+            return self.count_all("+", items.into_iter()).unwrap_or_else(|_| cannot("adding these counts to a Counter"));
+        }
         items.into_iter().for_each(|(k, v)| self.put(k, v));
+    }
+    /// `d.update(pairs)`, each of which a `Counter` would count as one key
+    pub fn update_pairs(&self, items: impl Iterator<Item = (K, V)>) {
+        if self.is_counter() {
+            cannot("counting pairs in a Counter that came here as a dict");
+        }
+        self.update(items);
     }
     pub fn clear(&self) {
         let mut table = self.0.borrow_mut();
@@ -2096,14 +2119,204 @@ impl<K: Py, V: Py> Dict<K, V> {
     }
     pub fn convert<A: Py, B: Py>(&self, change: impl FnMut((K, V)) -> Res<(A, B)>) -> Res<Dict<A, B>> {
         if self.0.borrow().missing.is_some() {
-            cannot("using a defaultdict as a dict of another type");
+            cannot("using a defaultdict or Counter as a dict of another type");
         }
         Ok(Dict::new(self.items().map(change).collect::<Res<Vec<(A, B)>>>()?))
+    }
+
+    // `Counter`: a dict whose counts of what it lacks are 0
+
+    pub fn counting(zero: V) -> Self {
+        let dict = Dict::new(Vec::new());
+        dict.0.borrow_mut().missing = Some((COUNTER, Some(Rc::new(move || Ok(zero.clone())))));
+        dict
+    }
+    pub fn is_counter(&self) -> bool {
+        self.0.borrow().missing.as_ref().is_some_and(|(shown, _)| *shown == COUNTER)
+    }
+    /// A plain dict may come where a `Counter` is used as one
+    fn only_counter(&self, method: &str) -> Res<()> {
+        let class = if self.is_defaulting() { "collections.defaultdict" } else { "dict" };
+        if self.is_counter() { Ok(()) } else { Err(no_attribute(class, method)) }
+    }
+    fn arithmetic(op: &str, a: &V, b: &V) -> Res<V> {
+        V::from_value(&binary(op, &a.to_value(), &b.to_value())?)
+    }
+    fn is_positive(count: &V) -> Res<bool> {
+        gt(&count.to_value(), &Value::Int(0))
+    }
+    /// Add or take away the counts of a mapping
+    pub fn count_all(&self, op: &str, items: impl Iterator<Item = (K, V)>) -> Res<()> {
+        if !self.is_counter() {
+            // a plain dict where a Counter may come: `update` replaces
+            if op == "-" {
+                self.only_counter("subtract")?;
+            }
+            items.collect::<Vec<(K, V)>>().into_iter().for_each(|(k, v)| self.put(k, v));
+            return Ok(());
+        }
+        let fresh = op == "+" && self.is_empty();
+        for (key, count) in items.collect::<Vec<(K, V)>>() {
+            let count = match op {
+                _ if fresh => count,
+                "+" => Self::arithmetic(op, &count, &self.at(&key)?)?,
+                _ => Self::arithmetic(op, &self.at(&key)?, &count)?,
+            };
+            self.put(key, count);
+        }
+        Ok(())
+    }
+    /// Add or take away one for each key
+    pub fn count_each(&self, op: &str, keys: impl Iterator<Item = K>) -> Res<()> {
+        if !self.is_counter() {
+            if op == "-" {
+                self.only_counter("subtract")?;
+            }
+            cannot("counting into a dict that is not a Counter");
+        }
+        keys.into_iter().try_for_each(|key| self.count_one(op, key))
+    }
+    pub fn count_one(&self, op: &str, key: K) -> Res<()> {
+        if !self.is_counter() {
+            cannot("counting into a dict that is not a Counter");
+        }
+        let count = Self::arithmetic(op, &self.at(&key)?, &V::from_value(&Value::Int(1))?)?;
+        self.put(key, count);
+        Ok(())
+    }
+    /// The same from a value only known at run time: a mapping or keys
+    pub fn count_value(&self, op: &str, from: &Value, mut key: impl FnMut(Value) -> Res<K>) -> Res<()> {
+        match from {
+            Value::None if self.is_counter() => Ok(()),
+            Value::Dict(dict) => {
+                let items = dict.items().map(|(k, v)| Ok((key(k)?, V::from_value(&v)?))).collect::<Res<Vec<(K, V)>>>()?;
+                self.count_all(op, items.into_iter())
+            }
+            _ => {
+                self.count_each(op, std::iter::empty())?;
+                let keys = from.walker()?;
+                while let Some(next) = keys.step()? {
+                    self.count_one(op, key(next)?)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    /// Highest count first; equal ones stay in the order they were added
+    pub fn most_common(&self, most: Option<i64>) -> Res<List<(K, V)>> {
+        self.only_counter("most_common")?;
+        let all = sorted_by(self.items(), |(_, count)| Ok(count), true)?;
+        let most = most.map_or(usize::MAX, |n| n.max(0) as usize);
+        Ok(List::collect(all.iter().take(most)))
+    }
+    pub fn elements(&self) -> Res<Iter<K>> {
+        self.only_counter("elements")?;
+        let (items, mut key, mut left) = (self.walk_items(), None, 0);
+        Ok(Iter::from_fn(move || {
+            while left <= 0 {
+                let Some((next, count)) = items.step()? else { return Ok(None) };
+                let whole = i64::from_value(&count.to_value());
+                let refused = |_| Exc::new("TypeError", &format!("'{}' object cannot be interpreted as an integer", type_name(&count)));
+                (key, left) = (Some(next), whole.map_err(refused)?);
+            }
+            left -= 1;
+            Ok(key.clone())
+        }))
+    }
+    pub fn total(&self) -> Res<V> {
+        self.only_counter("total")?;
+        V::from_value(&sum_value(self.items().map(|(_, count)| count.to_value()), Value::Int(0))?)
+    }
+    /// `a + b`, `a - b`, `a | b` and `a & b`, which keep only counts above 0
+    pub fn counted(&self, op: &str, other: &Self) -> Res<Self> {
+        if !self.is_counter() || !other.is_counter() {
+            if op == "|" {
+                return Ok(self.merged(other));
+            }
+            return Err(Exc::new("TypeError", &format!("unsupported operand type(s) for {op}: '{}' and '{}'", class_name(self), class_name(other))));
+        }
+        let zero = V::from_value(&Value::Int(0))?;
+        let out = Dict::counting(zero.clone());
+        for (key, a) in self.items() {
+            let b = other.at(&key)?;
+            let count = match op {
+                "+" | "-" => Self::arithmetic(op, &a, &b)?,
+                "|" => if lt(&a, &b)? { b } else { a },
+                _ => if lt(&a, &b)? { a } else { b },
+            };
+            if Self::is_positive(&count)? {
+                out.put(key, count);
+            }
+        }
+        for (key, b) in other.items() {
+            if op == "&" || self.has(&key) {
+                continue;
+            }
+            let count = if op == "-" { Self::arithmetic("-", &zero, &b)? } else { b };
+            if Self::is_positive(&count)? {
+                out.put(key, count);
+            }
+        }
+        Ok(out)
+    }
+    /// `a <op>= b`, which changes `a` itself
+    pub fn combine(&self, op: &str, other: &Self) -> Res<()> {
+        if !self.is_counter() {
+            if op == "|" {
+                self.update(other.items());
+                return Ok(());
+            }
+            return Err(Exc::new("TypeError", &format!("unsupported operand type(s) for {op}=: '{}' and '{}'", class_name(self), class_name(other))));
+        }
+        let theirs = if op == "&" { self.items() } else { other.items() };
+        for (key, b) in theirs {
+            let (a, b) = if op == "&" { (b, other.at(&key)?) } else { (self.at(&key)?, b) };
+            match op {
+                "+" | "-" => self.put(key, Self::arithmetic(op, &a, &b)?),
+                "|" if lt(&a, &b)? => self.put(key, b),
+                "&" if lt(&b, &a)? => self.put(key, b),
+                _ => {}
+            }
+        }
+        for (key, count) in self.items() {
+            if !Self::is_positive(&count)? {
+                self.pop(&key)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl<K: Py, V: Py> Py for Dict<K, V> {
+    /// A `Counter` is below another when none of its counts is above the other's
+    fn py_rich(&self, op: Cmp, other: &Self) -> Res<bool> {
+        if !self.is_counter() || !other.is_counter() {
+            return Err(op.refused(&class_name(self), &class_name(other)));
+        }
+        let (small, big, strict) = match op {
+            Cmp::Lt => (self, other, true),
+            Cmp::Le => (self, other, false),
+            Cmp::Gt => (other, self, true),
+            Cmp::Ge => (other, self, false),
+        };
+        for key in small.iter().chain(big.iter()) {
+            if !le(&small.at(&key)?, &big.at(&key)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(!strict || !small.py_eq(big))
+    }
     fn repr(&self) -> String {
+        if self.is_counter() {
+            if self.is_empty() {
+                return "Counter()".to_string();
+            }
+            return show_once(&self.0, "...", || {
+                let items = self.most_common(None).map_or_else(|_| self.items().collect(), |sorted| sorted.to_vec());
+                let parts: Vec<String> = items.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
+                format!("Counter({{{}}})", parts.join(", "))
+            });
+        }
         let entries = show_once(&self.0, "{...}", || {
             let table = self.0.borrow();
             let parts: Vec<String> = table.iter().map(|(k, v)| format!("{}: {}", k.repr(), v.repr())).collect();
@@ -2115,12 +2328,20 @@ impl<K: Py, V: Py> Py for Dict<K, V> {
         }
     }
     fn type_repr(&self) -> String {
-        if self.0.borrow().missing.is_some() { "collections.defaultdict".to_string() } else { self.type_name() }
+        match &self.0.borrow().missing {
+            Some((COUNTER, _)) => "collections.Counter".to_string(),
+            Some(_) => "collections.defaultdict".to_string(),
+            None => self.type_name(),
+        }
     }
     fn truthy(&self) -> bool {
         !self.is_empty()
     }
     fn py_eq(&self, other: &Self) -> bool {
+        // between two Counters, what one lacks is the same as a count of 0
+        if self.is_counter() && other.is_counter() {
+            return self.iter().chain(other.iter()).all(|k| matches!((self.at(&k), other.at(&k)), (Ok(a), Ok(b)) if a.py_eq(&b)));
+        }
         let table = self.0.borrow();
         table.len() == other.0.borrow().len()
             && table.iter().all(|(k, v)| other.0.borrow().get(k).is_some_and(|w| v.py_eq(w)))
@@ -3185,6 +3406,7 @@ impl Value {
             (_, "object") => true,
             (Value::Bool(_), "bool" | "int") => true,
             (Value::Dict(dict), "defaultdict") => dict.is_defaulting(),
+            (Value::Dict(dict), "Counter") => dict.is_counter(),
             (Value::Obj(obj), _) => match obj.any().downcast_ref::<Exc>() {
                 Some(exc) => exc.is(class),
                 None => obj.classes().contains(&class),
@@ -3518,6 +3740,9 @@ impl Py for Value {
         }
     }
     fn py_rich(&self, op: Cmp, other: &Value) -> Res<bool> {
+        if let (Value::Dict(a), Value::Dict(b)) = (self, other) {
+            return a.py_rich(op, b);
+        }
         if let (Value::Obj(a), Value::Obj(b)) = (self, other) {
             if let Some(answer) = a.rich(op, &**b) {
                 return answer;
@@ -3612,6 +3837,8 @@ impl Py for Value {
 pub fn attr(value: &Value, name: &str) -> Res<Value> {
     match value {
         Value::Obj(obj) => obj.attr(name),
+        Value::Dict(v) if v.is_counter() => Err(no_attribute("Counter", name)),
+        Value::Dict(_) => Err(no_attribute(&value.type_repr(), name)),
         _ => Err(no_attribute(&value.type_name(), name)),
     }
 }
@@ -3637,6 +3864,7 @@ pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("-", Set(a), Set(b)) => return Ok(Set(a.difference(b))),
         ("|", Set(a), Set(b)) => return Ok(Set(a.union(b))),
         ("&", Set(a), Set(b)) => return Ok(Set(a.intersection(b))),
+        ("+" | "-" | "&" | "|", Dict(a), Dict(b)) if a.is_counter() && b.is_counter() => return Ok(Dict(a.counted(op, b)?)),
         ("/", Str(_), Obj(b)) if b.classes().contains(&"PurePath") => return b.call("__rtruediv__", vec![left.clone()]),
         ("%", Str(text), _) => return Ok(Str(modulo_text(text, right)?)),
         (_, Obj(_), _) | (_, _, Obj(_)) => {
@@ -3713,7 +3941,8 @@ pub fn augmented(op: &str, left: &Value, right: &Value) -> Res<Value> {
         ("&", Value::Set(a), Value::Set(b)) => a.intersection_update(b),
         ("-", Value::Set(a), Value::Set(b)) => a.difference_update(b),
         ("^", Value::Set(a), Value::Set(b)) => a.symmetric_difference_update(b),
-        ("|", Value::Dict(a), Value::Dict(b)) => a.update(b.items()),
+        ("|", Value::Dict(a), Value::Dict(b)) => a.combine(op, b)?,
+        ("+" | "-" | "&", Value::Dict(a), Value::Dict(b)) if a.is_counter() => a.combine(op, b)?,
         ("|", Value::Dict(_), _) => cannot("|= with something other than a dict on a value of unknown type"),
         _ => return binary(op, left, right),
     }
@@ -3743,7 +3972,7 @@ pub fn modulo_bytes(template: &Bytes, value: &Value) -> Res<Bytes> {
 }
 
 fn bad_operands(op: &str, left: &Value, right: &Value) -> Exc {
-    let (a, b) = (left.type_name(), right.type_name());
+    let (a, b) = (class_name(left), class_name(right));
     let op = if op == "**" { "** or pow()" } else { op };
     let text = match (op, left) {
         ("+", Value::Str(_)) => format!("can only concatenate str (not \"{b}\") to str"),
@@ -3791,6 +4020,11 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::Dict(v), "pop") => v.pop_or(&arg(0)?, arg(1)?),
         (Value::Dict(v), "setdefault") => v.setdefault(arg(0)?, arg(1).unwrap_or(Value::None)),
         (Value::Dict(_), "update") if args.is_empty() => Value::None,
+        (Value::Dict(v), "update") if v.is_counter() => v.count_value("+", &arg(0)?, Ok)?.to_value(),
+        (Value::Dict(v), "subtract") if v.is_counter() => args.first().map_or(Ok(()), |from| v.count_value("-", from, Ok))?.to_value(),
+        (Value::Dict(v), "most_common") => v.most_common(bound(0)?)?.into_value(),
+        (Value::Dict(v), "elements") => Value::Iter(v.elements()?),
+        (Value::Dict(v), "total") => v.total()?,
         (Value::Dict(v), "update") => match arg(0)? {
             Value::Dict(other) => v.update(other.items()).to_value(),
             other => return wrong_type("dict", &other),
@@ -3839,9 +4073,18 @@ pub fn call_kw(value: &Value, name: &str, args: Vec<Value>, kwargs: Vec<(&str, V
                 call(value, name, args)?;
             }
             for (key, given) in kwargs {
-                v.put(Value::Str(Str::from(key)), given);
+                v.update(std::iter::once((Value::Str(Str::from(key)), given)));
             }
             Ok(Value::None)
+        }
+        Value::Dict(v) if name == "subtract" && v.is_counter() => {
+            takes_at_most(name, &args, 1)?;
+            call(value, name, args)?;
+            let named = kwargs.into_iter().map(|(key, given)| (Value::Str(Str::from(key)), given));
+            Ok(v.count_all("-", named)?.to_value())
+        }
+        Value::Dict(_) if name == "most_common" && args.is_empty() && kwargs.len() == 1 && kwargs[0].0 == "n" => {
+            call(value, name, vec![kwargs[0].1.clone()])
         }
         Value::Obj(o) => o.call_kw(name, args, kwargs),
         _ => cannot(&format!("keyword arguments for {name}() on a value of unknown type")),
@@ -3857,7 +4100,8 @@ fn most_arguments(value: &Value, name: &str) -> Option<usize> {
         (Value::List(_) | Value::Tuple(_), "index") => 3,
         (Value::Tuple(_), "count") => 1,
         (Value::Dict(_), "keys" | "values" | "items" | "copy" | "clear" | "popitem") => 0,
-        (Value::Dict(_), "update") => 1,
+        (Value::Dict(_), "elements" | "total") => 0,
+        (Value::Dict(_), "update" | "subtract" | "most_common") => 1,
         (Value::Dict(_), "get" | "pop" | "setdefault") => 2,
         (Value::Set(_), "add" | "discard" | "remove") => 1,
         (Value::Deque(_), "pop" | "popleft" | "reverse" | "clear" | "copy") => 0,
@@ -4420,10 +4664,23 @@ pub fn sum_float(items: impl Iterator<Item = f64>) -> f64 {
 }
 pub fn sum_value(items: impl Iterator<Item = Value>, start: Value) -> Res<Value> {
     let mut total = start;
+    // what rounding lost while the total is a float, as `sum_float` keeps it
+    let mut lost = 0.0f64;
+    let settle = |sum: f64, lost: f64| Value::Float(if lost != 0.0 && lost.is_finite() { sum + lost } else { sum });
     for item in items {
-        total = binary("+", &total, &item)?;
+        total = match (&total, &item) {
+            (Value::Float(sum), Value::Float(x)) => {
+                let t = sum + x;
+                lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum };
+                Value::Float(t)
+            }
+            (Value::Float(sum), Value::Int(x)) => Value::Float(sum + *x as f64),
+            (Value::Float(sum), Value::Bool(x)) => Value::Float(sum + f64::from(u8::from(*x))),
+            (Value::Float(sum), _) => binary("+", &settle(*sum, std::mem::take(&mut lost)), &item)?,
+            _ => binary("+", &total, &item)?,
+        };
     }
-    Ok(total)
+    Ok(if let Value::Float(sum) = total { settle(sum, lost) } else { total })
 }
 
 fn pick<T: Py>(items: impl Iterator<Item = T>, want: Cmp) -> Res<Option<T>> {

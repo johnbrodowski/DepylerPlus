@@ -1,0 +1,53 @@
+Counter() 0 False 0 False
+Counter({'kept': 2, 'dropped': 2}) 2 2
+{'kept': 2, 'dropped': 2} {"kept": 2, "dropped": 2} {"c": {"kept": 2, "dropped": 2}}
+None 7 2
+Counter({'i': 4, 's': 4, 'p': 2, 'm': 1}) [('i', 4), ('s', 4)] [] [] [('i', 4), ('s', 4), ('p', 2), ('m', 1)]
+[('i', 4), ('s', 4), ('p', 2), ('m', 1)]
+Counter({1: 2, 2: 2, 3: 1})
+Counter({1: 2, 2: 1}) Counter({True: 2, False: 1}) Counter({'x': 3, 'y': -1}) Counter() True
+['i', 'm', 'p', 's'] [('i', 4), ('m', 1), ('p', 2), ('s', 4)] ['m', 'i', 'i', 'i', 'i', 's', 's', 's', 's', 'p', 'p'] 11 11
+Counter({'m': 11, 'i': 4, 's': 4, 'p': 4, 'z': 2, 'q': 1})
+Counter({'s': 4, 'i': 3, 'z': 2, 'q': 1, 'p': 0, 'm': -9}) ['i', 'i', 'i', 's', 's', 's', 's', 'z', 'z', 'q']
+{'a': 5} Counter({'a': 6})
+Counter({'a': 1, 'b': 1}) Counter True True False
+{'a': 1} dict True False False
+<class 'collections.Counter'> Counter True False True
+Counter({'x': 4, 'z': 4, 'y': 3}) Counter({'m': 5, 'x': 2}) Counter({'z': 4, 'x': 3, 'y': 2}) Counter({'x': 1, 'y': 1})
+Counter({'x': 4, 'z': 4, 'y': 3}) Counter({'x': 3, 'y': 1, 'n': -2})
+Counter({'m': 5, 'x': 2}) True
+Counter({'z': 4, 'x': 3, 'y': 2})
+Counter({'x': 1, 'y': 1})
+True False True False
+Counter()
+KeyError 'nothing'
+5 2 Counter({'s': 2})
+Counter({'again': 1}) 0
+{'x': {'one': 2, 'two': 1}, 'y': {'three': 1}} [('one', 2)]
+Counter({'u': 6, 'n': 2, 'v': 1}) [('u', 6)]
+u 6
+n 2
+v 1
+Counter({('b', 2): 3, ('a', 1): 1}) ('b', 2) 3
+Counter({'h': 1.5}) 0
+[('a', 1)] 'dict' object has no attribute 'subtract' 'collections.defaultdict' object has no attribute 'subtract'
+True True True True False
+Counter({'b': 2, 'a': 1, 'c': 1}) Counter({'a': 3, 'z': 1})
+True True False True False True True
+True False
+{'a': 1, 'b': 1} {'b': 1, 'a': 1} {'b': 1, 'c': 2} Counter({'a': 2})
+defaultdict(<class 'int'>, {'q': 1, 'b': 1}) defaultdict(<class 'int'>, {'a': 1, 'b': 1, 'q': 1})
+{'a': 1, 'b': 1, 'z': 1}
+{'a': 1, 'b': 1, 'xx': 2, 'yyy': 3} {'a': 1, 'b': 1, 's': 1, 'z': 1} {'a': 9, 'b': 1} {'a': 9, 'b': 1, 'k': 1}
+[('b', 2)] [('b', 2), ('a', 1)] [('a', 1), ('b', 1)]
+Counter({'a': 2, 'b': 1})
+Counter({'a': 2, 'x': 2, 'b': 1, 'y': 1})
+stopped: invalid literal for int() with base 10: 'http'
+Counter({80: 2}) 2
+a a b b b Counter({'b': 6, 'a': 2})
+0.6 0.6
+2.5999999999999996 18.2 7.6
+Counter({'a': 1, 'b': 1}) [('a', 1)]
+unsupported operand type(s) for +: 'Counter' and 'int'
+'Counter' object has no attribute 'nothing'
+'float' object cannot be interpreted as an integer

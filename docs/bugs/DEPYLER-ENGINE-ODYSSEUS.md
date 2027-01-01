@@ -1,0 +1,107 @@
+# DEPYLER-ENGINE-ODYSSEUS: trying a large web application
+
+**Tried:** 2027-01-01, [odysseus](https://github.com/odysseus-dev/odysseus) at `d559d92f`.
+For the first count it was converted only. Three of its scripts were run later, on made-up
+files.
+
+## Fixed: the converter crashed on a large program
+
+**Severity:** P1 (no message, no output)
+
+`app.py`, `launcher.py` and `setup.py` all ended with `thread 'main' has overflowed its
+stack`. `link::link` follows imports from file to file by calling itself, and ran on the
+1 MB stack Windows gives a program. The rest of the conversion already had 64 MB.
+
+| Where | Change |
+|-------|--------|
+| `lib.rs` `on_deep_stack` | the 64 MB worker thread, taken out of `convert` |
+| `lib.rs` `convert_file` | the joining step runs on it too |
+
+Test: `a_long_chain_of_imports_is_followed` (800 files, each importing the next). The
+converter from before the fix crashes on the same input.
+
+## How far it gets
+
+The repository has 2,914 Python files, 2,247 of them tests. `app.py` pulls in 488 files,
+about 260,000 lines.
+
+| What | Result |
+|------|--------|
+| `app.py`, `launcher.py`, `setup.py` | refused, first at `dateutil.rrule` |
+| The 116 files with a main block, those three included | 2 convert, and both compile |
+
+The two are `scripts/analyze_odysseus_eval_targets.py` and
+`scripts/summarize_odysseus_eval_delta.py`. Their output was not compared with Python.
+
+To see past the first stop, a throwaway copy of the engine noted each problem and carried
+on. Of the 7,533 functions in the joined `app.py`, 3,281 (44%) gave no complaint. That is
+the best case: nothing was compiled, and some complaints are caused by earlier ones.
+
+What stops `app.py`:
+
+- **Outside libraries with no Rust version here.** About 50, mainly `fastapi` (web
+  server), `sqlalchemy` (database), `pydantic` (data checking) and `httpx` (web requests).
+- **`async` functions.** 1,150 of the 7,533.
+- **Standard library functions.** About 400 different ones, most often from `os`,
+  `urllib`, `datetime`, `asyncio` and `hashlib`.
+- **How the files are joined.** `__file__` in an imported module, a module that replaces
+  itself through `sys.modules`, a module used as a value, a module that runs code when a
+  function imports it, and a fallback definition in `try: import ... except`.
+
+## Closest scripts, as first counted
+
+Of 111 refused scripts that could be counted (3 took too long), half had 9 or fewer
+different problems. One problem each:
+
+| Script | Lines | Needed |
+|--------|------:|-------|
+| `scripts/curate_sft_trace_run.py` | 179 | `collections.Counter` |
+| `scripts/filter_sft_seed_hygiene.py` | 91 | `collections.Counter` |
+| `scripts/assemble_sft_clean_corpus.py` | 75 | `collections.Counter` |
+| `scripts/build_sft_expansion_splits.py` | 111 | a function used as a value |
+
+Needed by the most scripts: `os.environ.get` (33), `time.strftime` (27),
+`sqlite3.connect` (25), `urllib.request.urlopen` (24), `hashlib.sha256` (23),
+`subprocess.run` (18), `collections.Counter` (12, since added), `uuid.uuid4` (12).
+
+Fixing one problem can uncover another, so these counts are the least there is to do.
+
+## Added: `collections.Counter`
+
+With it the first three above convert and compile, and so does
+`scripts/select_sft_expansion_seeds.py`: 6 of the 116.
+
+The first three were then run in Python and as converted Rust on made-up files, 27 command
+lines in all, with good, empty and damaged input and missing options. What they print, the
+files they write, the exit code and the last line of an error report agree, once the
+program is called the same and apart from `json.decoder.` in front of `JSONDecodeError`,
+which the converted program leaves out. The first run found one
+fault: `separators` in `json.dumps` was ignored, so one output file had spaces Python does
+not write. It is honoured now (test: `p68_json_separators`), and `allow_nan`, `cls` and
+`skipkeys`, which were ignored too, are refused. The other three have not been run.
+
+| Where | What |
+|-------|------|
+| `runtime/core.rs` `Dict` | a dict remembers while the program runs that it is a `Counter`, so it stays one wherever a dict is expected |
+| `types.rs` `counter`, `may_count` | marks the counts of a type that may be a `Counter` |
+| `gen/library.rs` `counter`, `count_into`, `counter_method` | `Counter(...)`, `update`, `subtract`, `most_common`, `elements`, `total`, `copy` |
+| `gen/expr.rs`, `gen/stmt.rs`, `gen/builtins.rs` | `+`, `-`, `&`, `\|`, the same with `=`, and `sum()` of Counters |
+| `gen/narrow.rs` | `isinstance` with `Counter`, `defaultdict` or `deque` imported under another name answered `False` |
+
+Test: `p66_counting`, with what Python 3.12 prints.
+
+Refused: `Counter(**names)`, a `Counter` of a value that may be `None`, `+c` and `-c`, and
+`Counter.fromkeys`. Stops while running: counting items into a plain dict in a place a
+`Counter` also goes.
+
+## Found while checking it
+
+Three reviewers compared about 160 small cases with Python. Besides faults in the new
+code, now fixed and in the test, they led to these older ones:
+
+| Fault | State |
+|-------|-------|
+| A function defined twice in one scope: the first was used, or the Rust did not compile | Fixed. The name is a variable that holds the latest (`model.rs` `define`). Test: `p67_defined_again` |
+| `sum()` of floats whose type is only known while running: last digit | Fixed (`core.rs` `sum_value`) |
+| `f.read(n)` and similar, where `n` may be `None`, stopped | Fixed (`library.rs` `maybe_int`) |
+| `try: import x` counts as having worked when `x` is not there, and ten smaller ones | Not fixed, listed in [the status page](../engine-status.md) |

@@ -649,8 +649,10 @@ impl Model {
             }
             self.use_name(id, &u, false);
         }
-        for def in w.defs {
-            self.define(id, def)?;
+        let defs: Vec<&'static Stmt> = w.defs.into_iter().filter(|def| !self.is_overload(def)).collect();
+        for def in &defs {
+            let same = |other: &&&Stmt| matches!((**other, *def), (Stmt::FunctionDef(a), Stmt::FunctionDef(b)) if a.name == b.name);
+            self.define(id, def, defs.iter().filter(same).count() > 1)?;
         }
         Ok(id)
     }
@@ -670,7 +672,15 @@ impl Model {
         }
     }
 
-    fn define(&mut self, owner: usize, def: &'static Stmt) -> R<()> {
+    /// What `@overload` marks is for type checkers: the function comes after
+    fn is_overload(&self, def: &Stmt) -> bool {
+        let Stmt::FunctionDef(f) = def else { return false };
+        f.decorator_list.iter().any(|d| matches!(self.full_name(d).as_str(), "typing.overload" | "typing_extensions.overload"))
+    }
+
+    /// `again`: the same scope has another function of this name, so the name
+    /// is a variable that holds the one defined last
+    fn define(&mut self, owner: usize, def: &'static Stmt, again: bool) -> R<()> {
         match def {
             Stmt::FunctionDef(f) => {
                 let returns = f.returns.as_deref();
@@ -679,7 +689,7 @@ impl Model {
                 self.by_node.insert(def as *const Stmt as usize, id);
                 // a decorator gives the name whatever it returns, so the name
                 // is a variable like any other
-                let decorated = f.decorator_list.iter().any(|d| !self.leaves_function_alone(d));
+                let decorated = again || f.decorator_list.iter().any(|d| !self.leaves_function_alone(d));
                 // only an undecorated name is known to be the function written
                 if !decorated && owner == 0 {
                     self.top_funcs.insert(f.name.to_string(), id);
