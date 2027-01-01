@@ -237,6 +237,10 @@ impl Gen {
         }
         let g = Given::new(args, offset);
         let (module, name) = path.rsplit_once('.').unwrap_or(("", path));
+        // the names in it are not known here, and leaving it out says nothing
+        if g.named.iter().any(|a| a.spread) {
+            return self.no(offset, format!("** in {name}()"));
+        }
         let made = match module {
             "" => self.plain_function(name, &g)?,
             "math" => self.math(name, &g)?,
@@ -250,7 +254,7 @@ impl Gen {
             "re" => self.re(name, &g, whole)?,
             "heapq" => self.heapq(name, &g)?,
             "pickle" => self.pickle(name, &g)?,
-            "base64" | "struct" | "bisect" | "textwrap" | "functools" | "warnings" | "logging" => {
+            "base64" | "hashlib" | "struct" | "bisect" | "textwrap" | "functools" | "warnings" | "logging" => {
                 self.stdlib(module, name, &g, whole, want)?
             }
             "socket" | "select" => self.network(path, &g)?,
@@ -358,7 +362,21 @@ impl Gen {
             }
             "hash" => {
                 let e = self.arg(g.need(0)?, &Ty::Unknown)?;
-                atom(format!("py::hash({})", typed_ref(&e)), Ty::Int)
+                match self.t.see(&e.ty) {
+                    Ty::Class(c) => {
+                        if let Some(id) = self.method(c, "__hash__") {
+                            let made = self.call_method(e, c, "__hash__", id, Vec::new(), g.offset)?;
+                            let made = self.coerce(made, &Ty::Int)?;
+                            return Ok(Some(atom(format!("py::own_hash({})", typed(&made)), Ty::Int)));
+                        }
+                        atom(format!("py::hash({})", typed_ref(&e)), Ty::Int)
+                    }
+                    Ty::Any => {
+                        self.dyn_calls.insert("__hash__".to_string());
+                        atom(self.up(&format!("py::hash_any({})", typed_ref(&e))), Ty::Int)
+                    }
+                    _ => atom(format!("py::hash({})", typed_ref(&e)), Ty::Int),
+                }
             }
             _ => return Ok(None),
         }))
@@ -627,7 +645,16 @@ impl Gen {
             Some(a) => typed(&self.arg_as(a, &Ty::Opt(Box::new(tuple(vec![Ty::Str, Ty::Str]))))?),
             None => "None".to_string(),
         };
-        Ok(format!("{indent}, {sort}, {ascii}, {separators}"))
+        let default = match g.named("default").filter(|a| !a.written().is_some_and(is_none)) {
+            Some(a) => {
+                let (make, ty) = self.inline(a, &[Ty::Any], &Ty::Any)?;
+                let (f, v) = (self.temp("make"), self.temp("v"));
+                let given = self.in_closure(|g| g.coerce(atom(format!("{f}({v})?"), ty), &Ty::Any))?;
+                format!("Some({{ let mut {f} = {make}; &mut move |{v}: py::Value| -> py::Res<py::Value> {{ Ok({}) }} }})", given.own())
+            }
+            None => "None".to_string(),
+        };
+        Ok(format!("{indent}, {sort}, {ascii}, {separators}, {default}"))
     }
 
     fn json(&mut self, name: &str, g: &Given) -> R<Option<E>> {
@@ -1032,6 +1059,14 @@ impl Gen {
 
     // ------------------------------------------- methods of built-ins ----
 
+    /// `p.parents`, which is walked and sliced as a tuple, as one
+    pub(super) fn as_sequence(&self, e: E) -> E {
+        match self.t.see(&e.ty) {
+            Ty::Native("path parents") => atom(format!("{}.all()", e.head()), Ty::VTuple(Box::new(PATH))),
+            _ => e,
+        }
+    }
+
     pub fn library_attribute(&mut self, obj: &E, ty: &Ty, name: &str) -> Option<E> {
         let head = obj.head();
         Some(match (ty, name) {
@@ -1040,12 +1075,15 @@ impl Gen {
             (Ty::Native("file" | "binary file"), "closed") => atom(format!("{head}.closed()"), Ty::Bool),
             (Ty::Native("stat"), "st_size") => atom(format!("{head}.size()"), Ty::Int),
             (Ty::Native("stat"), "st_mtime") => atom(format!("{head}.modified()"), Ty::Float),
+            (Ty::Native("path"), "parents") => atom(format!("{head}.parents()"), Ty::Native("path parents")),
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
             (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
             (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
             (Ty::Native(kind @ ("thread" | "server")), _) => return self.threading_attribute(obj, kind, name),
+            (Ty::Native("hash"), "name") => atom(format!("{head}.name()"), Ty::Str),
+            (Ty::Native("hash"), "digest_size" | "block_size") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("logger"), "level") => atom(format!("{head}.level()"), Ty::Int),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
@@ -1065,6 +1103,9 @@ impl Gen {
             // the names stand for the last of the positional arguments
             self.check_taken(&g, &format!("{kind}.{name}"), most, most.saturating_sub(names.len()), names)?;
         }
+        if g.named.iter().any(|a| a.spread) {
+            return self.no(g.offset, format!("** in {name}()"));
+        }
         let made = match &ty {
             Ty::Str => self.str_method(&obj, name, &g)?,
             Ty::Bytes => self.bytes_method(&obj, name, &g)?,
@@ -1077,6 +1118,7 @@ impl Gen {
             Ty::Native("file") => self.file_method(&obj, name, &g)?,
             Ty::Native("bytearray") => self.bytearray_method(&obj, name, &g)?,
             Ty::Native("binary file") => self.binary_file_method(&obj, name, &g)?,
+            Ty::Native("hash") => self.hash_method(&obj, name, &g)?,
             Ty::Native("path") => self.path_method(&obj, name, &g)?,
             Ty::Native("match") => self.match_method(&obj, name, &g)?,
             Ty::Native("regex") => self.regex_method(&obj, name, &g)?,
@@ -1701,7 +1743,7 @@ impl Gen {
             }
             "with_suffix" | "with_name" => {
                 let part = self.str_at(g, 0)?;
-                atom(format!("{p}.{name}({part})"), PATH)
+                atom(self.up(&format!("{p}.{name}({part})")), PATH)
             }
             "open" => self.open_file(&format!("{p}.text()"), g, 0)?,
             _ => return Ok(None),
@@ -1857,6 +1899,8 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("file" | "binary file"), "seek") => ("file", 2, &[]),
         (Ty::Native("file" | "binary file"), "read" | "write" | "writelines") => ("file", 1, &[]),
         (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes") => ("Path", 0, &[]),
+        (Ty::Native("hash"), "digest" | "hexdigest" | "copy") => ("HASH", 0, &[]),
+        (Ty::Native("hash"), "update") => ("HASH", 1, &[]),
         (Ty::Native("path"), "write_bytes") => ("Path", 1, &[]),
         (Ty::Native("path"), "read_text") => ("Path", 1, &["encoding"]),
         (Ty::Native("path"), "write_text") => ("Path", 2, &["encoding"]),

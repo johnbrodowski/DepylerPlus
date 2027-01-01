@@ -12,7 +12,7 @@ fn quote(text: &str, ascii: bool, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\x08' => out.push_str("\\b"),
             '\x0c' => out.push_str("\\f"),
-            c if (c as u32) < 32 || (ascii && !c.is_ascii()) => {
+            c if (c as u32) < 32 || (ascii && !matches!(c, ' '..='~')) => {
                 let mut units = [0u16; 2];
                 c.encode_utf16(&mut units).iter().for_each(|u| out.push_str(&format!("\\u{u:04x}")));
             }
@@ -22,7 +22,11 @@ fn quote(text: &str, ascii: bool, out: &mut String) {
     out.push('"');
 }
 
-struct Writer {
+/// `default=`: what is written in place of a value JSON has no form for
+type Default<'a> = Option<&'a mut dyn FnMut(Value) -> Res<Value>>;
+
+struct Writer<'a> {
+    default: RefCell<Default<'a>>,
     indent: Option<String>,
     sort: bool,
     ascii: bool,
@@ -30,7 +34,7 @@ struct Writer {
     key_sep: String,
 }
 
-impl Writer {
+impl Writer<'_> {
     fn line(&self, depth: usize, out: &mut String) {
         if let Some(indent) = &self.indent {
             out.push('\n');
@@ -89,6 +93,13 @@ impl Writer {
                 })?;
             }
             other => {
+                let made = self.default.borrow_mut().as_mut().map(|make| make(other.clone())).transpose()?;
+                if let Some(made) = made {
+                    if made.same(other) {
+                        return Err(Exc::new("ValueError", "Circular reference detected"));
+                    }
+                    return self.value(&made, depth, out);
+                }
                 let name = other.type_name();
                 let text = format!("Object of type {} is not JSON serializable", name.trim_start_matches("collections."));
                 return Err(Exc::new("TypeError", &text));
@@ -98,12 +109,12 @@ impl Writer {
     }
 }
 
-pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>) -> Res<Str> {
+pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>, default: Default) -> Res<Str> {
     let usual = if indent.is_some() { "," } else { ", " };
     let (item_sep, key_sep) = separators.map_or((usual.to_string(), ": ".to_string()), |(item, key)| (item.to_string(), key.to_string()));
     let indent = indent.map(|n| " ".repeat(n.max(0) as usize));
     let mut out = String::new();
-    Writer { indent, sort, ascii, item_sep, key_sep }.value(value, 0, &mut out)?;
+    Writer { default: RefCell::new(default), indent, sort, ascii, item_sep, key_sep }.value(value, 0, &mut out)?;
     Ok(Str::from(out))
 }
 
@@ -157,14 +168,31 @@ impl Reader<'_> {
         if let Some(v) = self.word("-Infinity", Value::Float(f64::NEG_INFINITY)) {
             return Ok(v);
         }
-        while matches!(self.peek(), Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')) {
-            self.at += 1;
+        let bytes = self.text.as_bytes();
+        let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let first = start + usize::from(self.peek() == Some(b'-'));
+        let whole = digits(first);
+        if whole == 0 {
+            return self.fail("Expecting value", start);
         }
-        let text = &self.text[start..self.at];
-        if text.contains(['.', 'e', 'E']) {
+        // nothing may follow a 0 at the start; what does is not of this number
+        let mut end = if bytes[first] == b'0' { first + 1 } else { first + whole };
+        let mut exact = true;
+        if bytes.get(end) == Some(&b'.') && digits(end + 1) > 0 {
+            (end, exact) = (end + 1 + digits(end + 1), false);
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let power = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            if digits(power) > 0 {
+                (end, exact) = (power + digits(power), false);
+            }
+        }
+        self.at = end;
+        let text = &self.text[start..end];
+        if !exact {
             return text.parse().map(Value::Float).or_else(|_| self.fail("Expecting value", start));
         }
-        text.parse().map(Value::Int).or_else(|_| self.fail("Expecting value", start))
+        text.parse().map(Value::Int).map_err(|_| Exc::new("OverflowError", "whole number too large for the converted program"))
     }
     fn unit(&mut self) -> Res<u32> {
         let digits = self.text.get(self.at..self.at + 4).and_then(|d| u32::from_str_radix(d, 16).ok());
@@ -262,8 +290,8 @@ impl Reader<'_> {
     }
 }
 
-pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>) -> Res<()> {
-    file.write(&dumps(value, indent, sort, ascii, separators)?).map(|_| ())
+pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>, default: Default) -> Res<()> {
+    file.write(&dumps(value, indent, sort, ascii, separators, default)?).map(|_| ())
 }
 
 pub fn load(file: &super::files::File) -> Res<Value> {

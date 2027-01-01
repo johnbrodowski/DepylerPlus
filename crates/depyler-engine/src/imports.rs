@@ -359,13 +359,15 @@ pub struct Missing<'a> {
     /// Looking ahead, without functions
     ahead: bool,
     pub names: HashSet<String>,
+    /// What cannot be converted, and where
+    pub clash: Option<(u32, String)>,
 }
 
 const NEVER: &str = "never_given";
 
 impl<'a> Missing<'a> {
     pub fn new(libraries: Option<&'a Path>, failures: &'a [Failure], drop_all: bool) -> Missing<'a> {
-        Missing { libraries, failures, drop_all, found: Vec::new(), given: HashMap::new(), from_calls: false, ahead: false, names: HashSet::new() }
+        Missing { libraries, failures, drop_all, found: Vec::new(), given: HashMap::new(), from_calls: false, ahead: false, names: HashSet::new(), clash: None }
     }
 
     pub fn program(&mut self, body: &mut Vec<Stmt>) {
@@ -401,6 +403,9 @@ impl<'a> Missing<'a> {
     }
 
     fn inside(&mut self, s: &mut Stmt, caught: bool, scope: &Scope) {
+        if let Stmt::Try(x) = s {
+            self.settle(x);
+        }
         match s {
             Stmt::FunctionDef(x) if !self.ahead => self.scope(&mut x.body, false),
             Stmt::AsyncFunctionDef(x) if !self.ahead => self.scope(&mut x.body, false),
@@ -417,6 +422,36 @@ impl<'a> Missing<'a> {
                 self.block(&mut x.orelse, caught, scope);
             }
             _ => each_block(s, caught, &mut |b, c| self.block(b, c, scope)),
+        }
+    }
+
+    /// `except ImportError: json = None` after an import that works never runs,
+    /// so the name is the library's and nothing else
+    fn settle(&mut self, x: &mut ast::StmtTry) {
+        let (imports, others): (Vec<&Stmt>, Vec<&Stmt>) = x.body.iter().partition(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)));
+        if imports.is_empty() || imports.iter().any(|s| self.failing(s).is_some()) {
+            return;
+        }
+        let names: HashSet<String> = imports.iter().flat_map(|s| Look::at(std::slice::from_ref(*s)).binds.into_keys()).collect();
+        let quiet = others.iter().all(|s| match s {
+            Stmt::Pass(_) => true,
+            Stmt::Assign(a) => matches!(*a.value, Expr::Constant(_)) && a.targets.iter().all(|t| matches!(t, Expr::Name(_))),
+            Stmt::Expr(e) => matches!(*e.value, Expr::Constant(_)),
+            _ => false,
+        });
+        for ast::ExceptHandler::ExceptHandler(h) in &mut x.handlers {
+            let again = |s: &Stmt| Look::at(std::slice::from_ref(s)).binds.keys().any(|n| names.contains(n));
+            if !quiet {
+                // something else in the `try` may get here
+                if let Some(s) = h.body.iter().find(|s| again(s)) {
+                    self.clash = Some((s.range().start().into(), "a library's name given another value where the import worked".to_string()));
+                }
+                continue;
+            }
+            h.body.retain(|s| !again(s));
+            if h.body.is_empty() {
+                h.body.push(Stmt::Pass(ast::StmtPass { range: h.range }));
+            }
         }
     }
 

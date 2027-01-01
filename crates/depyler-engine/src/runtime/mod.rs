@@ -7,6 +7,7 @@ pub mod argparse;
 pub mod codecs;
 pub mod extra;
 pub mod files;
+pub mod hashes;
 pub mod heap;
 pub mod json;
 pub mod logging;

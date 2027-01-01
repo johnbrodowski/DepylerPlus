@@ -128,6 +128,9 @@ fn from_tree(source: &str, tree: Suite, missing: imports::Missing, libraries: Op
     if !has_something_to_run(body) {
         return Err(Problem { line: 1, what: "a module with nothing to run".to_string() });
     }
+    if let Some((offset, what)) = missing.clash {
+        return Err(Problem { line: line_of(source, offset), what });
+    }
     let problem = |u: model::Unsupported| Problem { line: line_of(source, u.offset), what: u.what };
     let model = model::Model::read(body, missing.names).map_err(problem)?;
     let mut wanted: Vec<String> = model.imports.values().filter_map(|p| p.split('.').next()).map(str::to_string).collect();

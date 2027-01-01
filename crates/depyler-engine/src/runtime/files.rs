@@ -719,10 +719,55 @@ impl Object for File {
 #[derive(Clone)]
 pub struct Path(pub PathBuf);
 
+/// `p.parents`: the folders a path is in, the nearest first
+#[derive(Clone)]
+pub struct Parents(Rc<Vec<Path>>);
+
+impl Parents {
+    pub fn all(&self) -> Tup<Path> {
+        Tup(self.0.clone())
+    }
+    pub fn at(&self, i: i64) -> Res<Path> {
+        let at = if i < 0 { i + self.0.len() as i64 } else { i };
+        let found = usize::try_from(at).ok().and_then(|at| self.0.get(at));
+        found.cloned().ok_or_else(|| Exc::with_args("IndexError", vec![i.to_value()]))
+    }
+}
+
+impl Object for Parents {
+    fn class_name(&self) -> &'static str {
+        "_PathParents"
+    }
+    fn classes(&self) -> &'static [&'static str] {
+        &["_PathParents"]
+    }
+    fn address(&self) -> usize {
+        Rc::as_ptr(&self.0) as *const u8 as usize
+    }
+    fn obj_repr(&self) -> String {
+        format!("<{}.parents>", if cfg!(windows) { "WindowsPath" } else { "PosixPath" })
+    }
+    fn obj_truthy(&self) -> bool {
+        !self.0.is_empty()
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        match (name, args.as_slice()) {
+            ("as a tuple", _) => Ok(self.all().to_value()),
+            ("__getitem__", [i]) => match i.whole() {
+                Some(i) => Ok(self.at(i)?.to_value()),
+                None => Err(Exc::new("TypeError", &format!("'>=' not supported between instances of '{}' and 'int'", i.type_name()))),
+            },
+            _ => Err(no_attribute(self.class_name(), name)),
+        }
+    }
+}
+
 /// Tidy a path the way `pathlib` does
 pub fn path(text: impl AsRef<StdPath>) -> Path {
-    // as `pathlib` does, leave out every "."
-    let tidy: PathBuf = text.as_ref().components().filter(|c| *c != std::path::Component::CurDir).collect();
+    // as `pathlib` does, leave out every ".", and on Windows turn every "/"
+    let text = text.as_ref();
+    let turned = text.to_str().filter(|t| cfg!(windows) && t.starts_with("//")).map(|t| PathBuf::from(t.replace('/', "\\")));
+    let tidy: PathBuf = turned.as_deref().unwrap_or(text).components().filter(|c| *c != std::path::Component::CurDir).collect();
     Path(if tidy.as_os_str().is_empty() { PathBuf::from(".") } else { tidy })
 }
 
@@ -751,19 +796,43 @@ impl Path {
         if self.0.ends_with("..") { s("..") } else { lossy(self.0.file_name()) }
     }
     pub fn stem(&self) -> Str {
-        if self.0.ends_with("..") { s("..") } else { lossy(self.0.file_stem()) }
+        let name = self.name();
+        Str::from(&name[..name.len() - self.suffix().len()])
     }
     pub fn suffix(&self) -> Str {
-        self.0.extension().map_or(s(""), |e| Str::from(format!(".{}", e.to_string_lossy())))
+        let name = self.name();
+        let dot = name.rfind('.').filter(|i| (1..name.len() - 1).contains(i));
+        dot.map_or(s(""), |i| Str::from(&name[i..]))
     }
     pub fn parent(&self) -> Path {
         self.0.parent().map_or(self.clone(), path)
     }
-    pub fn with_suffix(&self, suffix: &str) -> Path {
-        Path(self.0.with_extension(suffix.trim_start_matches('.')))
+    pub fn parents(&self) -> Parents {
+        let above = |p: &Path| Some(p.parent()).filter(|up| up.0 != p.0);
+        Parents(Rc::new(std::iter::successors(above(self), above).collect()))
     }
-    pub fn with_name(&self, name: &str) -> Path {
-        Path(self.0.with_file_name(name))
+    /// How `pathlib` compares: on Windows, large and small letters are the same
+    fn plain(&self) -> String {
+        if cfg!(windows) { self.text().to_lowercase() } else { self.text() }
+    }
+    pub fn with_suffix(&self, suffix: &str) -> Res<Path> {
+        let dotted = suffix.is_empty() || (suffix.starts_with('.') && suffix != ".");
+        if !dotted || suffix.contains(std::path::is_separator) {
+            return Err(Exc::new("ValueError", &format!("Invalid suffix {}", str_repr(suffix))));
+        }
+        self.named(&format!("{}{suffix}", self.stem()))
+    }
+    pub fn with_name(&self, name: &str) -> Res<Path> {
+        if !self.name().is_empty() && (name.is_empty() || name == "." || name.contains(std::path::is_separator)) {
+            return Err(Exc::new("ValueError", &format!("Invalid name {}", str_repr(name))));
+        }
+        self.named(name)
+    }
+    fn named(&self, name: &str) -> Res<Path> {
+        if self.name().is_empty() {
+            return Err(Exc::new("ValueError", &format!("{} has an empty name", self.obj_repr())));
+        }
+        Ok(Path(self.0.parent().map_or_else(PathBuf::new, PathBuf::from).join(name)))
     }
     pub fn exists(&self) -> bool {
         self.0.exists()
@@ -836,13 +905,14 @@ impl Object for Path {
         self.text()
     }
     fn obj_eq(&self, other: &Path) -> bool {
-        self.0 == other.0
+        self.0 == other.0 || (cfg!(windows) && self.plain() == other.plain())
     }
     fn obj_hash(&self) -> u64 {
-        Str::from(self.text()).py_hash()
+        Str::from(self.plain()).py_hash()
     }
     fn obj_cmp(&self, other: &Path) -> Res<std::cmp::Ordering> {
-        Ok(self.0.cmp(&other.0))
+        let sep = std::path::MAIN_SEPARATOR;
+        Ok(self.plain().split(sep).cmp(other.plain().split(sep)))
     }
     /// An attribute of a path whose type is only known at run time
     fn attr(&self, name: &str) -> Res<Value> {
@@ -851,6 +921,7 @@ impl Object for Path {
             "stem" => self.stem().to_value(),
             "suffix" => self.suffix().to_value(),
             "parent" => self.parent().to_value(),
+            "parents" => self.parents().to_value(),
             _ => return Err(path_lacks(self.class_name(), name)),
         })
     }
@@ -930,8 +1001,8 @@ impl Object for Path {
                 file.close()?;
                 count.to_value()
             }
-            "with_suffix" => self.with_suffix(&Str::from_value(&need("suffix")?)?).to_value(),
-            "with_name" => self.with_name(&Str::from_value(&need("name")?)?).to_value(),
+            "with_suffix" => self.with_suffix(&Str::from_value(&need("suffix")?)?)?.to_value(),
+            "with_name" => self.with_name(&Str::from_value(&need("name")?)?)?.to_value(),
             "__truediv__" => self.join(&*fs_name(&need("other")?)?).to_value(),
             "__rtruediv__" => path(&*fs_name(&need("other")?)?).join(&self.0).to_value(),
             "mkdir" => {

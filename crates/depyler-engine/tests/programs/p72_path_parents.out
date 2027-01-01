@@ -1,0 +1,17 @@
+a\b\c b . True 4
+['c', 'b', 'a', ''] <WindowsPath.parents>
+b a   True False (WindowsPath('a/b'), WindowsPath('a')) [WindowsPath('a/b/c')] .
+. 0 [] False
+x 1 ['.'] True
+.. 1 ['.'] True
+\ 0 [] False
+\x\y 2 ['\\x', '\\'] True
+C:\x 1 ['C:\\'] True
+. 0 [] False
+a
+.
+IndexError 4 (4,)
+a\b\c
+IndexError -5 (-5,)
+a\b ['.', 'a', 'a\\b', 'a\\b\\c'] . a
+a\b None

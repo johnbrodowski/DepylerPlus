@@ -1,0 +1,35 @@
+900150983cd24fb0d6963f7d28e17f72
+a9993e364706816aba3e25717850c26c9cd0d89d
+23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7
+ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f
+b"\xe3\xb0\xc4B\x98\xfc\x1c\x14\x9a\xfb\xf4\xc8\x99o\xb9$'\xaeA\xe4d\x9b\x93L\xa4\x95\x99\x1bxR\xb8U"
+md5 md5 16 64 4572607bba0ef92ec95b8dd487ad5d09
+sha1 sha1 20 64 1fad63ee034147835ae4eba760fa2e239e595c0c
+sha224 sha224 28 64 d97be1107b6c2052e639ab67a77be2880d1e502a388e104937ef0823
+sha256 sha256 32 64 8b2a65456e57747fc9596b4c3ad25509569b21f3d198dd2cbda67cf0abcb3ba9
+sha384 sha384 48 128 be9615289614d5c379350f82c60f4d1262abf52cf2e2deae79283812fe51233c7c90b49dc083f849692f43dcc96e3cfc
+sha512 sha512 64 128 2fa0e97da7b6c08bf09ddef2eecc0c19938a282ec3edd7a316bb603a541f400b109cf99c50ddb95487ad82825ec1d1f6e824c48c1bf5718fc54f7a816a8d04bc
+True
+d3148fecbf36f5612007fea787436f7f True
+True True
+True False True True HASH
+[45, 21, 75, 6, 4, 45, 63, 48]
+8920de3941419361
+True
+True d3148fecbf36f5612007fea787436f7f
+b'caf' True b''
+True
+[True, True, False] 79af87723dc295f95bdb277a61189a2a
+{'md5': '900150983cd24fb0d6963f7d28e17f72', 'sha1': 'a9993e364706816aba3e25717850c26c9cd0d89d'}
+True sha256 32 32 bef57e
+TypeError Strings must be encoded before hashing
+TypeError Strings must be encoded before hashing
+TypeError object supporting the buffer API required
+TypeError object supporting the buffer API required
+ValueError unsupported hash type nothing
+sha256
+sha256
+TypeError Strings must be encoded before hashing
+AttributeError '_hashlib.HASH' object has no attribute 'nothing'

@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -292,6 +292,8 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
         ("from collections import Counter\nprint(Counter(\"a\", \"b\"))\n", "these arguments for Counter()"),
         ("import json\nprint(json.dumps([1.5], allow_nan=False))\n", "allow_nan= in json.dumps"),
         ("from collections import Counter\nprint(Counter(**{\"a\": 1}))\n", "** in Counter()"),
+        ("import json\nkw = {\"indent\": 1}\nprint(json.dumps(1, **kw))\n", "** in dumps()"),
+        ("def f():\n    pass\ntry:\n    import json\n    f()\nexcept ImportError:\n    json = None\nprint(json)\n", "another value where the import worked"),
     ];
     for (source, about) in cases {
         let said = refusal(source);

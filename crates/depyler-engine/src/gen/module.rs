@@ -29,7 +29,8 @@ fn support(program: &str) -> String {
     let served = program.contains("py::server::");
     let server = if served { inner("server", include_str!("../runtime/server.rs")) } else { String::new() };
     let net = if served || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}}}\n")
+    let hashes = if program.contains("py::hashes::") { inner("hashes", include_str!("../runtime/hashes.rs")) } else { String::new() };
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`
@@ -168,6 +169,10 @@ impl Gen {
                 // Python returns None when the exception that was caught or
                 // suppressed leaves nothing else to run
                 let f = &self.m.funcs[id];
+                // `-> Iterable[int]` on a generator
+                if let (true, Ty::List(item)) = (f.generator, &ty) {
+                    ty = Ty::Iter(item.clone());
+                }
                 if !f.generator && ty != Ty::Any && ends_only_when_caught(f.body) {
                     ty = opt(ty);
                 }

@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **95 of 95** engine tests pass. Most convert a Python program, compile it, and
+- **99 of 99** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -28,9 +28,9 @@ Scripts 1 and 3 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnif
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
-program is refused. Of its 116 scripts that run on their own, 6 convert and
-compile. Three of them match Python on made-up files, in 27 command lines, and
-the other three have not been run. See
+program is refused. Of its 116 scripts that run on their own, 9 convert and
+compile. Four of them match Python on made-up files, in 81 command lines, and
+the other five have not been run. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What does not work
@@ -53,6 +53,7 @@ These matter most, because nothing warns you.
 | A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]` | Becomes a float, and prints as `1.0` |
 | `itertools.chain(*lists)` | Ignores the `*` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
+| `hash()` of a tuple, a fraction or `None` | Gives another number than Python's |
 | Printing `d.keys()`, `d.values()` or a `frozenset` | Prints a plain list or set |
 
 Also known, and not tried again that day: `struct.pack("c", ...)` accepts a
@@ -63,9 +64,10 @@ socket held only by a loop variable can close early.
 ### Converts, then stops while running
 
 - Whole numbers are 64-bit. A bigger one stops the program with
-  `OverflowError`, and a program's own `except OverflowError` catches that. In
-  JSON it is reported as `JSONDecodeError`, and the smallest 64-bit number
-  `// -1` as a division by zero.
+  `OverflowError`, and a program's own `except OverflowError` catches that. This
+  includes one in JSON, and a whole digest as in `n = int(digest, 16)`, though
+  `int(digest, 16) % 100` works. The smallest 64-bit number `// -1` is reported
+  as a division by zero.
 - A loop over an object with its own `__iter__`, when its type is only known
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
@@ -99,12 +101,15 @@ socket held only by a loop variable can close early.
   it, as in `with torch.no_grad():` and `model(x)`.
 - **Values:** a dict holding functions and `None` together stops when it runs,
   and `e.__class__` does too.
-- **Library:** `os.environ.get`, `gzip`, `subprocess`, `hashlib`, `pickle.loads`,
+- **Library:** `os.environ.get`, `gzip`, `subprocess`, `hmac`, `pickle.loads`,
   `copy.deepcopy`, `io.StringIO`, `datetime.now`, `timedelta`, `Decimal`, `statistics`, `random.seed`, `zlib.crc32`,
-  `contextlib.contextmanager`, `argparse` subcommands, and text files that are
+  `contextlib.contextmanager`, `int.from_bytes`, `io.BytesIO`, `dataclasses.asdict`,
+  `os.walk`, `Path.glob`, `Path.relative_to` and `Path.as_posix`, a `hashlib`
+  function kept in a name, list or dict, `sha3` and `blake2` hashes, `argparse` subcommands, and text files that are
   not UTF-8.
 - **Calls:** `d.update(b=2)`, `defaultdict(int, d)`, `Counter(**names)`, `allow_nan=`, `cls=` and
-  `skipkeys=` in `json.dumps`, `get = d.get` then
+  `skipkeys=` in `json.dumps`, `**options` for a library function, `del row["k"]` on a
+  value of unknown type, `get = d.get` then
   `get(key, other)`, and a `functools.partial` called both with and without an
   optional argument.
 

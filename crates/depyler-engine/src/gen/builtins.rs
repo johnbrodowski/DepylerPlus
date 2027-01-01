@@ -89,6 +89,7 @@ impl Gen {
 
     pub fn iter_of(&mut self, e: E, offset: u32) -> R<(String, Ty)> {
         let lazy = std::mem::take(&mut self.header);
+        let e = self.as_sequence(e);
         Ok(match self.t.see(&e.ty) {
             Ty::Unknown => ("std::iter::empty::<()>()".to_string(), Ty::Unknown),
             Ty::Set(t) | Ty::Dict(t, _) if lazy => {
@@ -802,6 +803,7 @@ impl Gen {
             "len" => {
                 let e = first(self)?;
                 let e = self.unopt(e);
+                let e = self.as_sequence(e);
                 match self.t.see(&e.ty) {
                     Ty::Unknown => E::atom("0", Ty::Int),
                     Ty::Tuple(items) => E::atom(items.len().to_string(), Ty::Int),

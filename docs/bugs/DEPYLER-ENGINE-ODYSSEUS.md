@@ -107,6 +107,21 @@ code, now fixed and in the test, they led to these older ones:
 | `try: import x` counted as having worked when `x` is not there | Fixed later the same day, see [the note](DEPYLER-ENGINE-IMPORTS.md) |
 | Ten smaller ones | Not fixed, listed in [the status page](../engine-status.md) |
 
+## After `hashlib`, 2027-01-01
+
+`scripts/build_sft_expansion_manifest.py` (162 lines) now converts and compiles. It was
+run in Python and as converted Rust on made-up files, 54 command lines with good, empty and
+damaged input: what it prints, the files it writes, the exit code and the last line of an
+error report agree. It needed `hashlib`, `Path.parents` and `json.dumps(default=str)`; see
+[the note](DEPYLER-ENGINE-HASHLIB.md). `build_sft_expansion_splits.py` and
+`build_odysseus_tool_efficiency_sft_slice.py` needed the same and now convert and compile too,
+so 9 of the 116 do. The first stop of the other 107:
+
+- 44 stop in `routes/model_routes.py`, where `from core.log_safety import redact_url as
+  _redact_url_for_log` is in a `try`, and `except ModuleNotFoundError` defines a function of that name.
+- 7 at `os.environ.get`, 4 each at `subprocess.run`, `sqlite3.Connection` and `__file__` in an
+  imported module, 3 at `time.strftime`. The rest stop at 1 or 2 scripts each.
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built

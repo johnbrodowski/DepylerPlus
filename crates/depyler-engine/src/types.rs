@@ -57,6 +57,7 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("file", "py::files::File"),
     ("binary file", "py::files::File"),
     ("path", "py::files::Path"),
+    ("path parents", "py::files::Parents"),
     ("stat", "py::files::Stat"),
     ("match", "py::regex::Match"),
     ("regex", "py::regex::Pattern"),
@@ -73,6 +74,7 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("queue", "py::thread::Queue"),
     ("server", "py::server::Server"),
     ("stream", "py::server::Stream"),
+    ("hash", "py::hashes::Hash"),
 ];
 
 impl Ty {
