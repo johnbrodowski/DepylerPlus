@@ -122,6 +122,7 @@ Taken one at a time, each fixed until it converted, compiled and matched Python,
 | `cooperative_sweep_table.py` (OpenUnifiedNPU) | 251 | Sample files |
 | `camtable.py` (baremetal.llm) | 222 | 20 command lines, output files included |
 | `truncate_gguf.py` (baremetal.llm) | 259 | 65 command lines and a 70 MB file, output files byte for byte |
+| `assemble_sft_clean_corpus.py`, `filter_sft_seed_hygiene.py`, `curate_sft_trace_run.py` ([odysseus](https://github.com/odysseus-dev/odysseus)) | 75, 91, 179 | 27 command lines, output files byte for byte |
 
 ### Compared with Codon, Nuitka and Shed Skin
 
@@ -161,6 +162,27 @@ Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run
 ³ Sunfish uses `1 << 63` as its "no time limit" value, which does not fit in a 64-bit number, so the DepylerPlus program stops with `OverflowError`. Before the shift fix it silently turned the value negative and printed wrong output. The `1 << 62` copy changes that one constant so that speed can be compared, and every compiler and Python got the same copy.
 
 **How this was measured:** Ubuntu 26.04 under WSL2 on Windows, Intel Core i7-1065G7 laptop (8 threads, 5 GB for Ubuntu), whole-program wall-clock time, all setups taking turns. DepylerPlus output was built with `rustc 1.93.1 -O -C overflow-checks=on`, Codon with `codon build -release`, and Shed Skin with `shedskin build`. Nuitka was run two ways: with its default settings on Python 3.14, and on Python 3.12 with `--static-libpython=yes`, which builds the Python interpreter into the program and is faster (Nuitka cannot yet do this with Ubuntu's 3.14). Codon and Shed Skin, which failed on both programs, each also built and ran a small test program correctly. DepylerPlus programs contain no Python. Neither set of Nuitka builds is self-contained: the 3.14 ones need Python 3.14 installed, and the 3.12 ones still load the standard library from an installed Python 3.12. Nuitka's `--standalone` mode, not timed here, bundles Python with the program instead.
+
+### On a Large App Nobody Here Wrote
+
+[odysseus](https://github.com/odysseus-dev/odysseus) is a large web application. Its 116 Python files that can be run as programs, unchanged, were given to each compiler on 2027-01-01:
+
+| Compiler | Built | Needs Python to run |
+|----------|------:|---------------------|
+| Nuitka 4.4.4 | **116 of 116** | Yes |
+| **DepylerPlus** | **6 of 116 (5%)** | No |
+| Codon 0.20.9 | 0 of 116 | No |
+| Shed Skin 1.0 | 0 of 116 | No |
+
+What these numbers do and do not say:
+
+- **DepylerPlus had a head start.** It was improved while working on scripts from this same app. Before that, it converted 2 of the 116. The others were used as they come.
+- **The app itself does not convert.** The six are standalone scripts of 75 to 181 lines.
+- **Built is not the same as correct.** Three of the six were run and compared with Python, on made-up files: all 27 command lines matched, output files included. Nuitka's builds of those three matched as well. Nothing else was run.
+- **Nuitka does a different job.** It keeps Python underneath, so it need not understand every feature. 51 of the 116 also use outside libraries, which must still be installed, and the app's own modules were left out of its builds (`--nofollow-imports`).
+- **Codon and Shed Skin** mostly stopped at parts of Python's standard library they do not have: `argparse` stopped Shed Skin on 81 files. Codon stopped on 68 at `from __future__ import ...`, so it was tried again on copies without that line, and still built none. Each built a small test program correctly.
+
+DepylerPlus ran on Windows with Python 3.12 as the reference, the others on Ubuntu under WSL2, without network access. This table stays here, and is kept up to date, until programs convert without the converter having to be fixed for them first. Details: [the odysseus note](docs/bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What Does Not Work Yet
 

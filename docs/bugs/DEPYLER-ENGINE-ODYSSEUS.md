@@ -106,3 +106,20 @@ code, now fixed and in the test, they led to these older ones:
 | `f.read(n)` and similar, where `n` may be `None`, stopped | Fixed (`library.rs` `maybe_int`) |
 | `try: import x` counted as having worked when `x` is not there | Fixed later the same day, see [the note](DEPYLER-ENGINE-IMPORTS.md) |
 | Ten smaller ones | Not fixed, listed in [the status page](../engine-status.md) |
+
+## Other compilers on the same 116 files
+
+Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built
+with each.
+
+| Compiler | Built | Mostly stopped by |
+|----------|------:|-------------------|
+| Nuitka 4.4.4 (`--nofollow-imports`) | 116 | |
+| Codon 0.20.9 (`build -exe`) | 0 | `from __future__` (68 files) |
+| Codon, on copies without that line | 0 | no `hashlib` (15), `contextlib` (13), `sqlite3` (7), `concurrent.futures` (7) |
+| Shed Skin 1.0 (`translate`, then `make`) | 0 | no `argparse` (81), `json` (10), `asyncio` (8) |
+
+A file that failed where it is was tried again from the top folder, so that the app's own
+modules could be found. By their imports, 48 of the files need only Python's standard library, 17 also
+the app's own modules, and 51 outside libraries. Nuitka's builds of the three scripts above match Python on
+the same 27 command lines.
