@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -365,6 +365,15 @@ fn imports_take_effect_in_order() {
     let base = tests().join("modules").join("rebind");
     let made = depyler_engine::convert_file(&base.join("main.py"), None).expect("converts");
     assert_eq!(run(&work("modules_rebind"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+/// A module that is not there, or that needs one that is not
+#[test]
+fn modules_that_fail_to_import() {
+    let base = tests().join("modules").join("fallback");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_fallback"), &made.code, &[]), read(&base.join("main.out")));
+    assert_eq!(made.missing, ["no_such_json", "no_such_numbers", "no_such_torch", "pack._version", "tools.no_such_name"]);
 }
 
 #[test]

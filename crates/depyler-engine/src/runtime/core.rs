@@ -2875,6 +2875,10 @@ impl<T: Clone> Shared<T> {
     pub fn get(&self, name: &str) -> Res<T> {
         self.0.borrow().clone().ok_or_else(|| unbound(name))
     }
+    /// The same for a variable of the module
+    pub fn get_defined(&self, name: &str) -> Res<T> {
+        self.0.borrow().clone().ok_or_else(|| undefined(name))
+    }
     pub fn set(&self, value: T) {
         let old = self.0.borrow_mut().replace(value);
         drop(old);
@@ -2889,6 +2893,13 @@ fn unbound(name: &str) -> Exc {
 /// Read a local that some path may have left unset
 pub fn bound<T: Clone>(value: &Option<T>, name: &str) -> Res<T> {
     value.clone().ok_or_else(|| unbound(name))
+}
+/// The same for a variable of the module
+pub fn defined<T: Clone>(value: &Option<T>, name: &str) -> Res<T> {
+    value.clone().ok_or_else(|| undefined(name))
+}
+fn undefined(name: &str) -> Exc {
+    Exc::new("NameError", &format!("name '{name}' is not defined"))
 }
 
 /// A module-level variable
@@ -2919,7 +2930,7 @@ impl<T: 'static> Place<T> for std::thread::LocalKey<Global<T>> {
 
 pub fn global<T: Clone>(slot: &'static impl Place<T>, name: &str) -> Res<T> {
     let value = slot.with_global(|g| g.0.borrow().clone());
-    value.ok_or_else(|| Exc::new("NameError", &format!("name '{name}' is not defined")))
+    value.ok_or_else(|| undefined(name))
 }
 /// The variable's value, if it has been given one
 pub fn peek_global<T: Clone>(slot: &'static impl Place<T>) -> Option<T> {
@@ -2942,7 +2953,8 @@ struct ExcObj {
     user: Option<(&'static [&'static str], Value)>,
     /// What `raise ... from` named
     cause: Option<Exc>,
-    /// `filename` and `filename2` of an `OSError`
+    /// `filename` and `filename2` of an `OSError`, `name` and `path` of an
+    /// `ImportError`
     file: Option<(Value, Value)>,
     /// The Windows error number of an `OSError` about a file
     windows: Option<i64>,
@@ -2961,6 +2973,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("AttributeError", "Exception"),
     ("EOFError", "Exception"),
     ("ImportError", "Exception"),
+    ("ModuleNotFoundError", "ImportError"),
     ("LookupError", "Exception"),
     ("IndexError", "LookupError"),
     ("KeyError", "LookupError"),
@@ -3035,6 +3048,19 @@ impl Exc {
             }
         }
         Exc(Rc::new(ExcObj { class, args, user: None, cause: None, file, windows }))
+    }
+    /// An `ImportError` given `name=` and `path=`
+    pub fn about_module(&self, name: Value, path: Value) -> Exc {
+        Exc(Rc::new(ExcObj { class: self.0.class, args: self.0.args.clone(), user: None, cause: None, file: Some((name, path)), windows: None }))
+    }
+    fn of_import(&self, attribute: &str) -> Value {
+        let about = self.0.file.as_ref();
+        let found = match attribute {
+            "msg" => self.0.args.first().filter(|_| self.0.args.len() == 1),
+            "name" => about.map(|a| &a.0),
+            _ => about.map(|a| &a.1),
+        };
+        found.cloned().unwrap_or(Value::None)
     }
     /// The same error with the second file name the call was given
     pub fn with_second_file(&self, name: &str) -> Exc {
@@ -3204,6 +3230,7 @@ impl Object for Exc {
     }
     fn attr(&self, name: &str) -> Res<Value> {
         match (&self.0.user, name) {
+            (Some((_, obj)), "msg" | "name" | "path") if self.is("ImportError") => attr(obj, name).or_else(|_| Ok(self.of_import(name))),
             (Some((_, obj)), _) => attr(obj, name),
             (None, "args") => Ok(Value::Tuple(self.args())),
             (None, "code") if self.is("SystemExit") => Ok(match self.0.args.len() {
@@ -3226,6 +3253,7 @@ impl Object for Exc {
                     _ => Value::Int(numbers.nth(match name { "lineno" => 0, "colno" => 1, _ => 2 }).unwrap_or(0)),
                 })
             }
+            (None, "msg" | "name" | "path") if self.is("ImportError") => Ok(self.of_import(name)),
             (None, "filename" | "filename2") if self.is("OSError") => {
                 let names = self.0.file.as_ref();
                 Ok(names.map_or(Value::None, |(first, second)| if name == "filename" { first } else { second }.clone()))

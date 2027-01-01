@@ -7,6 +7,7 @@
 //! statement the converter cannot write stops the conversion instead of being
 //! lost.
 
+use crate::imports::{missing, missing_from, Failure, FAILED};
 use crate::model::{comprehension, params, parts, targets, Body, Expr, Stmt, X};
 use crate::{line_of, Problem};
 use rustpython_parser::ast::{self, Constant, Ranged};
@@ -23,6 +24,8 @@ pub struct Linked {
     /// For each piece: its first line in `source`, its file (empty for the
     /// program itself) and its first line there
     lines: Vec<(usize, String, usize)>,
+    /// Why the imports written as `FAILED` and a number fail
+    pub failures: Vec<Failure>,
 }
 
 impl Linked {
@@ -162,6 +165,10 @@ struct Module {
     starred: HashSet<String>,
     /// `__all__` is changed in a way that cannot be read from the source
     all_unknown: bool,
+    /// Where the imports are whose failure is caught
+    caught: HashSet<usize>,
+    /// All its names are known
+    loaded: bool,
 }
 
 /// One thing a statement says that may have to be written differently
@@ -308,8 +315,15 @@ fn has_call_in(e: X) -> bool {
     matches!(e, Expr::Call(_)) || parts(e).into_iter().any(has_call_in)
 }
 
+/// How the meaning of a name from such an import starts
+const FAILED_NAME: &str = "name __failed_import_";
+
 struct Linker {
     root: PathBuf,
+    libraries: Option<PathBuf>,
+    failures: Vec<Failure>,
+    /// A module or name of the program's own is not there
+    lacks_own: bool,
     modules: Vec<Module>,
     ids: HashMap<String, usize>,
 }
@@ -399,7 +413,7 @@ impl Linker {
         let mut changing = HashSet::new();
         declared_global(body, &mut changing);
         let names = changing.iter().map(|n| (n.clone(), Raw::Own)).collect();
-        self.modules.push(Module { name: name.to_string(), label, source, body, package, names, all: None, binds: HashMap::new(), changing, imports: HashMap::new(), copies: HashSet::new(), starred: HashSet::new(), all_unknown: false });
+        self.modules.push(Module { name: name.to_string(), label, source, body, package, names, all: None, binds: HashMap::new(), changing, imports: HashMap::new(), copies: HashSet::new(), starred: HashSet::new(), all_unknown: false, caught: crate::imports::caught(body), loaded: false });
         self.ids.insert(name.to_string(), id);
         let mut sets: HashMap<String, usize> = HashMap::new();
         for (i, s) in body.iter().enumerate() {
@@ -428,6 +442,7 @@ impl Linker {
                 self.modules[id].imports.insert(start_of(s), import);
             }
         }
+        self.modules[id].loaded = true;
         Ok(id)
     }
 
@@ -535,7 +550,14 @@ impl Linker {
         match (&old, &target) {
             (None, _) => {}
             // the first of `try: import x / except: ...` stands
+            (Some(Raw::External(spec)), new) if spec.starts_with(FAILED_NAME) => {
+                if matches!(new, Raw::External(_)) {
+                    return Ok(());
+                }
+            }
             (Some(Raw::External(_)), Raw::External(_)) => return Ok(()),
+            // it fails, so the name keeps what it had
+            (Some(Raw::From(..) | Raw::Module(_)), Raw::External(spec)) if spec.starts_with(FAILED_NAME) => return Ok(()),
             (Some(Raw::Own), Raw::External(_)) if !copied => {}
             (Some(old), new) if !copied && self.origin(old) == self.origin(new) => {}
             (Some(old), new) => {
@@ -569,7 +591,147 @@ impl Linker {
         }
     }
 
+    /// The whole name of what `from ... import` takes from
+    fn whole_name(&self, m: usize, x: &ast::StmtImportFrom) -> String {
+        let level = x.level.map_or(0, |l| l.to_usize());
+        let module = x.module.as_ref().map_or(String::new(), |m| m.to_string());
+        if level == 0 {
+            return module;
+        }
+        let here = &self.modules[m];
+        let mut package: Vec<&str> = if m == 0 { Vec::new() } else { here.name.split('.').collect() };
+        if !here.package {
+            package.pop();
+        }
+        package.truncate(package.len().saturating_sub(level - 1));
+        package.into_iter().chain(Some(module.as_str()).filter(|m| !m.is_empty())).collect::<Vec<_>>().join(".")
+    }
+
+    /// The module to report when `name` is in one of the program's packages,
+    /// which has no such module; whether it is the program's at all
+    fn own_module(&self, name: &str) -> (bool, Option<String>) {
+        for (i, end) in name.match_indices('.').map(|(i, _)| i).chain([name.len()]).enumerate() {
+            let part = &name[..end];
+            if !self.ids.contains_key(part) && self.standin(part).is_none() && self.file_of(part).is_none() {
+                return (i > 0, Some(part.to_string()).filter(|_| i > 0));
+            }
+        }
+        (true, None)
+    }
+
+    /// Why importing the program's own module fails, if what it imports itself
+    /// is not there
+    fn fails(&self, x: usize, seen: &mut HashSet<usize>) -> Option<Failure> {
+        if !seen.insert(x) {
+            return None;
+        }
+        let module = &self.modules[x];
+        for s in module.body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_))) {
+            let Some(import) = module.imports.get(&start_of(s)) else { continue };
+            let inner = import.aliases.iter().flat_map(|a| &a.loads).find_map(|x| self.fails(*x, seen));
+            let outer = || match s {
+                _ if import.aliases.iter().all(|a| a.written.is_none()) && !import.star_external => None,
+                Stmt::Import(i) => i.names.iter().filter(|a| !self.own_module(a.name.as_str()).0).find_map(|a| missing(a.name.as_str(), self.libraries.as_deref())),
+                Stmt::ImportFrom(i) => missing_from(i.module.as_ref()?.as_str(), i.names.iter().map(|a| a.name.as_str()), self.libraries.as_deref()),
+                _ => None,
+            };
+            if let Some(failure) = inner.or_else(outer) {
+                return Some(failure);
+            }
+        }
+        None
+    }
+
+    /// Why an import that the code around it is ready for fails, if it does
+    fn failing(&mut self, m: usize, s: &'static Stmt) -> Result<Option<Failure>, Problem> {
+        let libraries = self.libraries.clone();
+        match s {
+            // the converter takes such a list apart
+            Stmt::Import(x) if x.names.len() > 1 && x.names.iter().all(|a| !self.own_module(a.name.as_str()).0) => Ok(None),
+            Stmt::Import(x) => {
+                for a in &x.names {
+                    let name = a.name.as_str();
+                    let failure = match self.own_module(name) {
+                        (false, _) => missing(name, libraries.as_deref()),
+                        (true, Some(part)) => {
+                            self.lacks_own = true;
+                            Some(Failure::no_module(&part))
+                        }
+                        (true, None) => self.chain(name)?.unwrap_or_default().into_iter().find_map(|x| self.fails(x, &mut HashSet::new())),
+                    };
+                    if failure.is_some() {
+                        return Ok(failure);
+                    }
+                }
+                Ok(None)
+            }
+            Stmt::ImportFrom(x) => {
+                let relative = x.level.is_some_and(|l| l.to_u32() > 0);
+                if relative && m == 0 {
+                    return Ok(Some(Failure::no_parent()));
+                }
+                let full = self.whole_name(m, x);
+                match self.own_module(&full) {
+                    _ if full.is_empty() => return Ok(None),
+                    (false, _) if relative => return Ok(Some(Failure::no_module(&full))),
+                    (false, _) => return Ok(missing_from(&full, x.names.iter().map(|a| a.name.as_str()), libraries.as_deref())),
+                    (true, Some(part)) => {
+                        self.lacks_own = true;
+                        return Ok(Some(Failure::no_module(&part)));
+                    }
+                    (true, None) => {}
+                }
+                let loads = self.chain(&full)?.unwrap_or_default();
+                if let Some(failure) = loads.iter().find_map(|x| self.fails(*x, &mut HashSet::new())) {
+                    return Ok(Some(failure));
+                }
+                let Some(source) = loads.last().copied() else { return Ok(None) };
+                for name in x.names.iter().map(|a| a.name.as_str()).filter(|n| *n != "*" && !n.starts_with("__")) {
+                    let from = &self.modules[source];
+                    let open = !from.loaded || from.names.contains_key("__getattr__") || from.imports.values().any(|i| i.star_external);
+                    if open || from.names.contains_key(name) {
+                        continue;
+                    }
+                    let sub = format!("{full}.{name}");
+                    if self.standin(&sub).is_none() && self.file_of(&sub).is_none() {
+                        return Ok(Some(Failure::no_name(&full, name)));
+                    }
+                    let found = self.chain(&sub)?.unwrap_or_default().into_iter().find_map(|x| self.fails(x, &mut HashSet::new()));
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// An import that fails, written so that the converter knows why
+    fn failed(&mut self, s: &'static Stmt, failure: Failure) -> Import {
+        let module = format!("{FAILED}{}", self.failures.len());
+        self.failures.push(failure);
+        let names: Vec<(String, String)> = match s {
+            Stmt::Import(x) => x.names.iter().map(|a| {
+                let first = a.name.split('.').next().unwrap_or("").to_string();
+                (first.clone(), a.asname.as_ref().map_or(first, |n| n.to_string()))
+            }).collect(),
+            Stmt::ImportFrom(x) => x.names.iter().map(|a| (a.name.to_string(), a.asname.as_ref().unwrap_or(&a.name).to_string())).collect(),
+            _ => Vec::new(),
+        };
+        let star_external = names.iter().any(|(name, _)| name == "*");
+        let aliases = names.into_iter().filter(|(name, _)| name != "*").map(|(name, bind)| {
+            Alias { bind, target: Raw::External(format!("name {module}.{name}")), loads: Vec::new(), written: Some(name) }
+        });
+        Import { aliases: aliases.collect(), from: Some(module), stars: Vec::new(), star_external }
+    }
+
     fn import(&mut self, m: usize, s: &'static Stmt) -> Result<Import, Problem> {
+        if self.modules[m].caught.contains(&start_of(s)) {
+            if let Some(failure) = self.failing(m, s)? {
+                return Ok(self.failed(s, failure));
+            }
+        }
         let mut out = Import { from: None, aliases: Vec::new(), stars: Vec::new(), star_external: false };
         let line = line_of(self.modules[m].source, start_of(s) as u32);
         match s {
@@ -594,17 +756,7 @@ impl Linker {
             Stmt::ImportFrom(x) => {
                 let level = x.level.map_or(0, |l| l.to_usize());
                 let module = x.module.as_ref().map_or(String::new(), |m| m.to_string());
-                let full = if level == 0 {
-                    module.clone()
-                } else {
-                    let here = &self.modules[m];
-                    let mut package: Vec<&str> = if m == 0 { Vec::new() } else { here.name.split('.').collect() };
-                    if !here.package {
-                        package.pop();
-                    }
-                    package.truncate(package.len().saturating_sub(level - 1));
-                    package.into_iter().chain(Some(module.as_str()).filter(|m| !m.is_empty())).collect::<Vec<_>>().join(".")
-                };
+                let full = self.whole_name(m, x);
                 let loads = if full.is_empty() { Some(Vec::new()) } else { self.chain(&full)? };
                 let Some(loads) = loads else {
                     if level > 0 {
@@ -1530,12 +1682,12 @@ impl Linker {
 
 /// Join `entry` and the local modules it imports. A program that imports none
 /// is returned as it is.
-pub fn link(entry: &Path) -> Result<Linked, Problem> {
+pub fn link(entry: &Path, libraries: Option<&Path>) -> Result<Linked, Problem> {
     let entry = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
     let root = entry.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let whole = || -> Result<Linked, Problem> {
         let source = std::fs::read_to_string(&entry).map_err(|e| Problem { line: 0, what: e.to_string() })?;
-        Ok(Linked { source, lines: Vec::new() })
+        Ok(Linked { source, lines: Vec::new(), failures: Vec::new() })
     };
     // a program of one file is left to the converter, errors and all
     let text = whole()?.source;
@@ -1546,14 +1698,14 @@ pub fn link(entry: &Path) -> Result<Linked, Problem> {
     if statements.is_empty() {
         return whole();
     }
-    let mut linker = Linker { root, modules: Vec::new(), ids: HashMap::new() };
+    let mut linker = Linker { root, libraries: libraries.map(Path::to_path_buf), failures: Vec::new(), lacks_own: false, modules: Vec::new(), ids: HashMap::new() };
     linker.load("__main__", Some(&entry), false)?;
-    if linker.modules.len() == 1 {
+    if linker.modules.len() == 1 && !linker.lacks_own {
         return whole();
     }
     let reach = linker.reach()?;
     let names = linker.names(&reach)?;
-    let mut out = Linked { source: String::new(), lines: Vec::new() };
+    let mut out = Linked { source: String::new(), lines: Vec::new(), failures: linker.failures.clone() };
     linker.emit(0, &reach, &names, &mut HashSet::new(), &mut out, &mut 1)?;
     Ok(out)
 }

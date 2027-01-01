@@ -505,6 +505,7 @@ impl Gen {
                 format!("{sep}.join({items}.map(|x| {}))", one.own())
             } else if hold {
                 let made = self.arg(a, &Ty::Str)?;
+                let made = self.some_value(made);
                 let name = self.temp("p");
                 held.push_str(&format!("let {name} = {}; ", typed(&made)));
                 self.display(E::place(name, made.ty))?
@@ -1020,7 +1021,16 @@ impl Gen {
                 }
                 let made = g.at.iter().map(|a| self.arg_as(a, &Ty::Any)).collect::<R<Vec<E>>>()?;
                 let values: Vec<String> = made.iter().map(E::own).collect();
-                E::atom(format!("py::Exc::with_args({class:?}, vec![{}])", values.join(", ")), Ty::Exc)
+                let mut code = format!("py::Exc::with_args({class:?}, vec![{}])", values.join(", "));
+                if crate::runtime::exception_is(class, "ImportError") && !g.named.is_empty() {
+                    let mut about = Vec::new();
+                    for word in ["name", "path"] {
+                        let given = g.named(word).map(|a| self.arg_as(a, &Ty::Any)).transpose()?;
+                        about.push(given.map_or("py::Value::None".to_string(), |e| e.own()));
+                    }
+                    code = format!("{code}.about_module({})", about.join(", "));
+                }
+                E::atom(code, Ty::Exc)
             }
             _ => return Ok(None),
         }))

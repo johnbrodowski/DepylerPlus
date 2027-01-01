@@ -2,6 +2,7 @@
 //! things it supports, such as shared objects and exceptions, and says plainly
 //! when a program uses something it does not support.
 mod gen;
+mod imports;
 mod layer;
 mod link;
 mod model;
@@ -39,6 +40,9 @@ pub struct Converted {
     pub code: String,
     /// The stand-in crate the code needs, if any: its name and folder
     pub library: Option<(String, PathBuf)>,
+    /// What the program tries to import and will not find, so that it does
+    /// what it has for that case
+    pub missing: Vec<String>,
 }
 
 impl Converted {
@@ -68,8 +72,8 @@ impl Converted {
 
 /// Convert a Python file, bundling any local sibling/package `.py` modules it imports.
 pub fn convert_file(input: &Path, libraries: Option<&Path>) -> Result<Converted, Problem> {
-    let program = on_deep_stack(|| link::link(input))?;
-    let mut made = convert(&program.source, libraries).map_err(|p| program.locate(p))?;
+    let program = on_deep_stack(|| link::link(input, libraries))?;
+    let mut made = on_deep_stack(|| generate(&program.source, libraries, &program.failures)).map_err(|p| program.locate(p))?;
     made.code = link::restore(&made.code);
     Ok(made)
 }
@@ -77,7 +81,7 @@ pub fn convert_file(input: &Path, libraries: Option<&Path>) -> Result<Converted,
 /// Convert a Python program. `libraries` is a folder holding one stand-in crate
 /// per library that is not built into Python, such as `libraries/pygame`.
 pub fn convert(source: &str, libraries: Option<&Path>) -> Result<Converted, Problem> {
-    on_deep_stack(|| generate(source, libraries))
+    on_deep_stack(|| generate(source, libraries, &[]))
 }
 
 /// Following the nesting of a program, or its imports from file to file, needs
@@ -103,21 +107,35 @@ fn has_something_to_run(body: &[Stmt]) -> bool {
     })
 }
 
-fn generate(source: &str, libraries: Option<&Path>) -> Result<Converted, Problem> {
+fn generate(source: &str, libraries: Option<&Path>, failures: &[imports::Failure]) -> Result<Converted, Problem> {
     let tree = Suite::parse(source, "<program>").map_err(|e| Problem { line: line_of(source, e.offset.into()), what: e.error.to_string() })?;
+    let attempt = |drop_all: bool| {
+        let (mut tree, mut missing) = (tree.clone(), imports::Missing::new(libraries, failures, drop_all));
+        missing.program(&mut tree);
+        let found = missing.found.clone();
+        (from_tree(source, tree, missing, libraries), found)
+    };
+    match attempt(false) {
+        // what never runs may be what could not be converted
+        (Err(_), found) if !found.is_empty() => attempt(true).0,
+        (made, _) => made,
+    }
+}
+
+fn from_tree(source: &str, tree: Suite, missing: imports::Missing, libraries: Option<&Path>) -> Result<Converted, Problem> {
     // The tree is used for the whole conversion, by many parts that keep pieces of it
     let body: model::Body = Box::leak(tree.into_boxed_slice());
     if !has_something_to_run(body) {
         return Err(Problem { line: 1, what: "a module with nothing to run".to_string() });
     }
     let problem = |u: model::Unsupported| Problem { line: line_of(source, u.offset), what: u.what };
-    let model = model::Model::read(body).map_err(problem)?;
+    let model = model::Model::read(body, missing.names).map_err(problem)?;
     let mut wanted: Vec<String> = model.imports.values().filter_map(|p| p.split('.').next()).map(str::to_string).collect();
     wanted.sort();
     wanted.dedup();
     let mut stand_in = None;
     for name in wanted {
-        let Some(dir) = libraries.map(|l| l.join(&name)).filter(|d| d.join("src/lib.rs").is_file()) else { continue };
+        let Some(dir) = libraries.filter(|_| imports::stand_in(libraries, &name)).map(|l| l.join(&name)) else { continue };
         if stand_in.is_some() {
             return Err(Problem { line: 1, what: "a program using two stand-in libraries".to_string() });
         }
@@ -125,5 +143,8 @@ fn generate(source: &str, libraries: Option<&Path>) -> Result<Converted, Problem
     }
     let library = stand_in.as_ref().map(|l| (l.name.clone(), l.dir.clone()));
     let (code, _) = gen::Gen::new(model, stand_in).program().map_err(problem)?;
-    Ok(Converted { code, library })
+    let mut absent = missing.found;
+    absent.sort();
+    absent.dedup();
+    Ok(Converted { code, library, missing: absent })
 }

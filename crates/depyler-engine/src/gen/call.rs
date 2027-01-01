@@ -74,6 +74,7 @@ struct Wanted {
 impl Gen {
     pub fn arg(&mut self, a: &Arg, want: &Ty) -> R<E> {
         match &a.value {
+            ArgValue::Written(e) if *want == Ty::Unknown => self.value(e),
             ArgValue::Written(e) => self.expr(e, want),
             ArgValue::Done(e) => Ok(e.clone()),
         }
@@ -101,6 +102,16 @@ impl Gen {
                 }
                 let f = self.read(name, offset)?;
                 self.widen_parameters(name, &f, &args)?;
+                // only an import that failed would have made it a function
+                if self.m.absent.contains(name) && matches!(self.t.see(&f.ty), Ty::Any | Ty::None) {
+                    let mut made = vec![format!("let called = {};\n", f.own())];
+                    for a in &args {
+                        let value = self.arg(a, &Ty::Unknown)?;
+                        made.push(format!("let _ = {};\n", value.own()));
+                    }
+                    let failed = self.not_callable(E::place("called".to_string(), f.ty.clone()));
+                    return Ok(E::atom(format!("{{ {}{} }}", made.concat(), failed.code), Ty::Never));
+                }
                 return self.call_value(f, args, offset);
             }
             if let Some(settings) = self.m.server_classes.get(name).copied() {
@@ -1321,8 +1332,8 @@ impl Gen {
             }
         }
         let (head, body) = made;
-        let shape = self.rust(&ty);
-        Ok(E::atom(format!("{{ {first}std::rc::Rc::new(move |{head}| Ok({body})) as {shape} }}"), ty))
+        let (shape, gives) = (self.rust(&ty), self.rust(&ret));
+        Ok(E::atom(format!("{{ {first}std::rc::Rc::new(move |{head}| -> py::Res<{gives}> {{ Ok({body}) }}) as {shape} }}"), ty))
     }
 
     /// Write a function that outlives this moment: gives copies of what it uses

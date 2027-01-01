@@ -1,0 +1,20 @@
+no rows
+2 []
+cannot access local variable 'mode' where it is not associated with a value
+3 plain no class
+NameError name 'LIMIT' is not defined
+NameError name 'helper' is not defined
+{'a': 'b'} slow [1, 2]
+None
+install it for cfg | No module named 'no_such_yaml'
+from a call: No module named 'no_such_inner'
+ModuleNotFoundError __builtin__
+ModuleNotFoundError email.MIMEText
+ImportError json
+found
+b None
+need it foo
+No module named 'x' None
+3
+slow
+stopped: name 'Fast' is not defined
