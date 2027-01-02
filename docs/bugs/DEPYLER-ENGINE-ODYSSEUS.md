@@ -173,6 +173,39 @@ Of the other 96, 31 still stop at `getattr(constants, name)`, 11 at `sqlite3`, 4
 and 4 at the changing name in `backend/agent/evidence.py`. The rest stop at 1 or 2 scripts each,
 many at `urllib` or outside libraries.
 
+## The other twelve, 2027-01-02
+
+The remaining twelve converting scripts were run the same way, on Windows with made-up files,
+most of them on 60 random inputs each. Output, exit code and every file written were compared:
+
+| Script | Command lines | Match |
+|--------|--------------:|------:|
+| `ref_parity_audit.py` | 109 | 108 |
+| `build_sft_expansion_splits.py` | 62 | 62 |
+| `build_frontend.py` | 62 | 62 |
+| `build_odysseus_sft_repair_manifest.py` | 62 | 62 |
+| `build_odysseus_v61_app_route_web_rows.py` | 62 | 62 |
+| `build_odysseus_v62_teacher_trace_web_rows.py` | 62 | 61 |
+| `analyze_odysseus_eval_targets.py` | 62 | 58 |
+| `summarize_odysseus_eval_delta.py` | 62 | 57 |
+| `select_sft_expansion_seeds.py` | 61 | 61 |
+| `build_odysseus_web_v53_repair_sft.py` | 16 | 16 |
+| `build_v66_calendar_heldout_cases.py` | 14 | 14 |
+| `build_odysseus_tool_efficiency_sft_slice.py` | 9 | 9 |
+| **Together** | **643** | **632** |
+
+In the 11 that differ, the input is damaged and both versions stop with an error. Ten are JSON
+values of the wrong type, where Python says `'str' object has no attribute 'get'` and ours says
+it expected a dict; one of those also printed a blank line less before stopping. The last is a
+file in git that is not UTF-8, where Python also reports an error in a helper thread.
+
+Left out of the comparison: the time of day, random folder names, whole numbers over 64 bits (a known
+limit), and the order of `tool_seed_counts`, which changes from run to run in Python itself.
+
+The first runs showed four faults in the converter, now fixed
+([the note](DEPYLER-ENGINE-COMPUTER.md)). Still 20 of the 116 convert, and the stops of the other
+96 are as above.
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built

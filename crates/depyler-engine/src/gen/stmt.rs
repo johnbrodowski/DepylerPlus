@@ -1176,7 +1176,7 @@ impl Gen {
                 continue;
             }
             let full = self.path(e).unwrap_or_default();
-            if full == "struct.error" || full == "binascii.Error" {
+            if matches!(full.as_str(), "struct.error" | "binascii.Error" | "re.error") {
                 tests.push(format!("{exc}.is({full:?})"));
                 continue;
             }

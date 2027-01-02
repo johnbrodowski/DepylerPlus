@@ -1,0 +1,29 @@
+{'a': [1, 2.5, None], 'é': '日本 😀'}
+[True]
+{'b': 2} [3]
+{'a': [1, 2.5, None], 'é': '日本 😀'}
+{'a': [1, 2.5, None], 'é': '日本 😀'}
+[1]
+[1]
+[1]
+[1]
+[1]
+[]
+[]
+[]
+1
+1
+12
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+UnicodeDecodeError 'utf-8' codec can't decode byte 0xff in position 2: invalid start byte
+JSONDecodeError Expecting value: line 1 column 7 (char 6)
+JSONDecodeError Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)
+JSONDecodeError Expecting value: line 1 column 1 (char 0)
+TypeError the JSON object must be str, bytes or bytearray, not NoneType
+TypeError the JSON object must be str, bytes or bytearray, not int
+TypeError the JSON object must be str, bytes or bytearray, not list
+TypeError the JSON object must be str, bytes or bytearray, not dict
+日本 😀 2.5 [1, 2.5, None]
+[7]

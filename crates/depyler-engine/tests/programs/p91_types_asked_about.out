@@ -1,0 +1,14 @@
+[5, 'no dict', 'no dict', 'no dict', 'no dict', 'none', 'no dict', 'no dict'] ok
+a path must be a str
+TEXT/
+a path must be a str
+a path must be a str
+a path must be a str
+a path must be a str
+a path must be a str
+a path must be a str
+A/ 8.0 [1, 2, 1] 4.0 [1, 1] -1.0 -1.0
+[0, 0, 8, 0, 0, 0, 0, 0] 5 ['a', 'b', 'z', '3'] ['?'] ['?']
+A[False, True, False, False, False, False, False, False] abc not bytes
+['other', 'other', 'other', 'other', 'other', 'other', 'other', 'other'] limit limit
+2.5 7.0 13.5

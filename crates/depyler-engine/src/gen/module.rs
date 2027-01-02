@@ -161,6 +161,9 @@ impl Gen {
                         Some(dict(Ty::Str, item))
                     }
                     _ if p.default.is_some_and(is_none) => ann.map(|t| if t == Ty::Any { t } else { opt(t) }),
+                    // `if not isinstance(x, dict)` of an `x: dict` says that
+                    // something else may come too
+                    _ if ann.as_ref().and_then(super::narrow::plain_name).is_some_and(|t| self.m.funcs[id].asked.contains(&(p.name.clone(), t.to_string()))) => Some(Ty::Any),
                     _ => ann,
                 };
                 match ty {

@@ -3091,6 +3091,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("JSONDecodeError", "ValueError"),
     ("UnpicklingError", "Exception"),
     ("struct.error", "Exception"),
+    ("re.error", "Exception"),
     ("ArgumentTypeError", "Exception"),
     ("binascii.Error", "ValueError"),
     ("Warning", "Exception"),

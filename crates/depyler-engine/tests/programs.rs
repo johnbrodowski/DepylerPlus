@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib p75_half_an_import p76_half_an_import_unused p77_environ p78_other_programs p79_dates_and_zones p80_seeded_random p81_folders p82_small_gaps p83_extra_names p84_no_hash p85_short_names p86_json_escapes p87_computer_and_copies p88_paths_of_any_type
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib p75_half_an_import p76_half_an_import_unused p77_environ p78_other_programs p79_dates_and_zones p80_seeded_random p81_folders p82_small_gaps p83_extra_names p84_no_hash p85_short_names p86_json_escapes p87_computer_and_copies p88_paths_of_any_type p89_json_from_bytes p90_looking_behind p91_types_asked_about
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -276,7 +276,7 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
         ("x = {1}\nx.update({2}, {3})\nprint(x)\n", "these arguments for set.update"),
         ("f = open(\"o\", encoding=\"latin-1\")\nprint(f.read())\n", "encoding"),
         ("f = open(\"o\", \"r+\")\nprint(f.read())\n", "open() mode \"r+\""),
-        ("import re\nprint(re.search(r\"(?<=a)b\", \"ab\"))\n", "lookbehind"),
+        ("import re\nprint(re.search(r\"(?>a)b\", \"ab\"))\n", "atomic groups"),
         ("import re\nprint(re.search(r\"a++\", \"aa\"))\n", "possessive"),
         ("import re\nprint(re.search(r\"(?x) a\", \"a\"))\n", "inline flag"),
         ("import re\nprint(re.search(rb\"(?i:a)\", b\"A\"))\n", "bytes pattern"),
@@ -310,7 +310,7 @@ fn stops_where_only_the_running_program_shows_what_it_cannot_do() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("unhashable type: 'B'"), "{out:?}");
 
     let cases = [
-        ("lookbehind", "import re\ndef f(p: str) -> None:\n    print(re.findall(p, \"ab\"))\nf(\"(?<=a)b\")\n"),
+        ("atomic groups", "import re\ndef f(p: str) -> None:\n    print(re.findall(p, \"ab\"))\nf(\"(?>a)b\")\n"),
         ("verbose", "import re\ndef f(flags: int) -> None:\n    print(re.findall(\"a b\", \"ab\", flags))\nf(64)\n"),
         ("several_groups", "import re\np = re.compile(\"(a)(b)\")\nprint(p.findall(\"ab\"))\n"),
         ("unmatched_group", "import re\nprint(re.split(\"(a)|b\", \"xby\"))\n"),

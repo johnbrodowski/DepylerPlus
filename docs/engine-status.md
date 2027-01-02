@@ -1,13 +1,13 @@
 # DepylerPlus engine: where it stands
 
-As of 2027-01-01. This covers the new engine, `crates/depyler-engine`. Each
+As of 2027-01-02. This covers the new engine, `crates/depyler-engine`. Each
 line under "What does not work" was tried with a small program on 2026-12-27
-or 2027-01-01, unless it says otherwise. It lists what is known, so
+to 2027-01-02, unless it says otherwise. It lists what is known, so
 there will be more that nobody has run into yet.
 
 ## What works
 
-- **118 of 118** engine tests pass. Most convert a Python program, compile it, and
+- **121 of 121** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -30,8 +30,9 @@ the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
 program is refused. Of its 116 scripts that run on their own, 20 convert and
-compile. Eight of them match Python on made-up files, in 405 command lines, and
-the other twelve have not been run. See
+compile. All 20 were compared with Python on made-up files: 1,037 of 1,048 command
+lines match, and in the other 11, on damaged input, both stop with differently
+worded errors. Whole numbers over 64 bits were left out of the random input. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What does not work
@@ -72,6 +73,9 @@ socket held only by a loop variable can close early.
   includes one in JSON, and a whole digest as in `n = int(digest, 16)`, though
   `int(digest, 16) % 100` works. The smallest 64-bit number `// -1` is reported
   as a division by zero.
+- An input annotated as one type and given another, as in `def f(row: dict)` called with a str
+  from a JSON file. It stops at the call with a `TypeError`, where Python goes on until the value
+  does not fit. A function that checks the input with `isinstance` does get it.
 - A loop over an object with its own `__iter__`, when its type is only known
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.

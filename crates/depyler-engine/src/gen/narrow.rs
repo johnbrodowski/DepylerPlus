@@ -6,6 +6,22 @@ use rustpython_parser::ast::{self, BoolOp, CmpOp, Constant, UnaryOp};
 pub type Facts = Vec<(String, Ty)>;
 
 /// `isinstance` classes that Python calls by these names
+/// The name of a type that Python has of its own
+pub fn plain_name(ty: &Ty) -> Option<&'static str> {
+    Some(match ty {
+        Ty::Str => "str",
+        Ty::Bytes => "bytes",
+        Ty::List(_) => "list",
+        Ty::Dict(..) => "dict",
+        Ty::Set(_) => "set",
+        Ty::Tuple(_) | Ty::VTuple(_) => "tuple",
+        Ty::Float => "float",
+        Ty::Bool => "bool",
+        Ty::Int => "int",
+        _ => return None,
+    })
+}
+
 fn plain_type(name: &str) -> Option<Ty> {
     Some(match name {
         "str" => Ty::Str,
@@ -236,7 +252,12 @@ impl Gen {
                 false => self.no(at(class), format!("isinstance with {name}, which decides by its own __subclasshook__")),
             };
         }
-        let second = self.path(class).and_then(|p| super::net::exception_name(&p));
+        let second = self.path(class).and_then(|p| match p.as_str() {
+            "struct.error" => Some("struct.error"),
+            "binascii.Error" => Some("binascii.Error"),
+            "re.error" => Some("re.error"),
+            _ => super::net::exception_name(&p),
+        });
         let short = second.unwrap_or_else(|| alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(""))).to_string();
         let short = if short == "deque" { "collections.deque".to_string() } else { short };
         let short = if id.is_some() { crate::link::identity(&short) } else { short };

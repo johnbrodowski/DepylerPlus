@@ -71,6 +71,9 @@ pub struct Func {
     pub names: HashMap<String, Local>,
     pub globals: HashSet<String>,
     pub nested: HashMap<String, usize>,
+    /// Names it does not trust to be of a type, as in `isinstance(x, dict)`,
+    /// and that type
+    pub asked: HashSet<(String, String)>,
 }
 
 /// How one function uses one of its own names
@@ -298,6 +301,7 @@ struct Walker {
     loops: usize,
     captured: bool,
     yields: bool,
+    asked: HashSet<(String, String)>,
 }
 
 impl Walker {
@@ -330,9 +334,29 @@ impl Walker {
                 }
             }
             _ => {
+                if let Expr::Call(c) = e {
+                    self.asks(c);
+                }
                 self.yields |= matches!(e, Expr::Yield(_) | Expr::YieldFrom(_));
                 parts(e).into_iter().for_each(|x| self.expr(x));
             }
+        }
+    }
+    /// `isinstance(x, str)`, and `str(x)` or `str(x or "")`, which would be
+    /// of no use if `x` were always a str
+    fn asks(&mut self, c: &'static ast::ExprCall) {
+        let first = match c.args.first() {
+            Some(Expr::BoolOp(b)) if b.op == ast::BoolOp::Or => b.values.first(),
+            other => other,
+        };
+        let (Some(Expr::Name(x)), Some(called)) = (first, name_of(&c.func)) else { return };
+        let kind = match (called, c.args.get(1)) {
+            ("isinstance", Some(Expr::Name(kind))) => kind.id.as_str(),
+            ("str" | "int" | "float" | "bool", None) => called,
+            _ => return,
+        };
+        if !self.hidden.iter().any(|h| h == x.id.as_str()) {
+            self.asked.insert((x.id.to_string(), kind.to_string()));
         }
     }
     fn lambda(&mut self, l: &'static ast::ExprLambda, kept: bool) {
@@ -665,6 +689,7 @@ impl Model {
             names,
             globals: HashSet::new(),
             nested: HashMap::new(),
+            asked: w.asked,
         });
         for u in w.uses {
             if u.set && w.globals.contains(&u.name) {

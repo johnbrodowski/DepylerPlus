@@ -1048,8 +1048,13 @@ impl Gen {
                 atom(self.up(&format!("py::json::load({})", file.by_ref())), Ty::Any)
             }
             "loads" => {
-                let text = self.str_at(g, 0)?;
-                atom(self.up(&format!("py::json::loads({text})")), Ty::Any)
+                let made = self.arg(g.need(0)?, &Ty::Str)?;
+                let code = match self.full(&made.ty) {
+                    Ty::Bytes | Ty::Native("bytearray") => format!("py::json::loads_bytes({})", self.held_bytes(made)?.by_ref()),
+                    Ty::Any | Ty::Opt(_) => format!("py::json::loads_value({})", self.coerce(made, &Ty::Any)?.by_ref()),
+                    _ => format!("py::json::loads({})", self.coerce(made, &Ty::Str)?.by_ref()),
+                };
+                atom(self.up(&code), Ty::Any)
             }
             _ => return Ok(None),
         }))

@@ -56,6 +56,7 @@ impl Gen {
             names,
             globals: Default::default(),
             nested: Default::default(),
+            asked: HashSet::new(),
         };
         let id = self.m.funcs.len();
         self.m.funcs.push(stub);

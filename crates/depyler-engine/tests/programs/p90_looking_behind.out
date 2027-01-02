@@ -1,0 +1,38 @@
+(?<=a)b [(1, 2, ()), (10, 11, ())] a- b cb aa-
+(?<!a)b [(3, 4, ()), (6, 7, ())] ab - c- aab
+(?<!\w)run(?!\w) [(0, 3, ()), (16, 19, ()), (21, 24, ())] - rerun run_ (-) -
+(?<=^)a [(0, 1, ())] - ba
+a
+(?<=\n)a [(5, 6, ())] a ba
+-
+(?<=ab|cd)x [(2, 3, ()), (6, 7, ())] ab- cd- bcx
+(?<=(a)(b))c [(2, 3, ('a', 'b'))] ab- bc
+(?<=a{2})b [(5, 6, ()), (10, 11, ())] ab aa- aaa-
+(?<![ab]{2})c [(4, 5, ()), (5, 6, ()), (8, 9, ()), (10, 11, ())] abc -- a- -
+(?<=\bx)y [(1, 2, ())] x- axy
+(?<=(?<!a)b)c [(5, 6, ()), (9, 10, ())] abc b- bb-
+(?<=(?=a).)b [(1, 2, ())] a- cb
+(?<=)z [(0, 1, ()), (1, 2, ())] --
+(?<!)z [] zz
+(?<=é)日 [(1, 2, ())] é- 日
+(?<=\$)\d+(?:\.\d\d)? [(1, 2, ()), (6, 10, ())] $- 6 $- 8.50
+(?<=(?:a|b))c [(1, 2, ()), (4, 5, ())] a- b- cc
+(?<=x*?)a error look-behind requires fixed-width pattern
+(?<=a+)b error look-behind requires fixed-width pattern
+(?<=a|bc)d error look-behind requires fixed-width pattern
+(?<!a?)b error look-behind requires fixed-width pattern
+['b', 'B', 'B'] ['y', 'y'] ['a,', 'b,', ',', 'c']
+True None [b'ab', b'cd', b'ef']
+False
+True
+error missing ), unterminated subpattern at position 0 True False
+error missing ), unterminated subpattern at position 2 True False
+error nothing to repeat at position 2 True False
+error nothing to repeat at position 1 True False
+error multiple repeat at position 2 True False
+error multiple repeat at position 4 True False
+error bad character range z-a at position 1 True False
+error bad character range \w-z at position 3 True False
+error bad character range b-\d at position 1 True False
+error bad character range \n-\t at position 1 True False
+error look-behind requires fixed-width pattern True False
