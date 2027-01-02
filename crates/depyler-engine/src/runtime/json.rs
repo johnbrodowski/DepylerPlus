@@ -101,7 +101,7 @@ impl Writer<'_> {
                     return self.value(&made, depth, out);
                 }
                 let name = other.type_name();
-                let text = format!("Object of type {} is not JSON serializable", name.trim_start_matches("collections."));
+                let text = format!("Object of type {} is not JSON serializable", name.trim_start_matches("collections.").trim_start_matches("sqlite3."));
                 return Err(Exc::new("TypeError", &text));
             }
         }

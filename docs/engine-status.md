@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **122 of 122** engine tests pass. Most convert a Python program, compile it, and
+- **125 of 125** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -29,9 +29,9 @@ Scripts 1, 3 and 6 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenU
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
-program is refused. Of its 116 scripts that run on their own, 20 convert and
-compile. All 20 were compared with Python on made-up files: 1,037 of 1,048 command
-lines match, and in the other 11, on damaged input, both stop with differently
+program is refused. Of its 116 scripts that run on their own, 22 convert and
+compile. All 22 were compared with Python on made-up files and databases: 1,879 of 1,918 command
+lines match, and in the other 39, on damaged input, both stop with differently
 worded errors. Whole numbers over 64 bits were left out of the random input. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
@@ -53,8 +53,8 @@ These matter most, because nothing warns you.
 | Printing a `range` whose type is only known while running | Prints as a tuple |
 | An import that fails where nothing in the program catches `ImportError` | Counts as having worked, where Python stops |
 | A plain value at the top of a file, read before its line has run, where the program catches the `NameError` | Gives the value |
-| A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]`, or picked by `1 if c else 0.5` or by `getattr(module, name)` | Becomes a float, and prints as `1.0` |
-| `itertools.chain(*lists)` | Ignores the `*` |
+| A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]`, picked by `1 if c else 0.5` or by `getattr(module, name)`, or given to something that is a `float` in its annotation or is given a float elsewhere. A database then stores a float | Becomes a float, and prints as `1.0` |
+| `...` used as a value | Becomes `None` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
 | `hash()` of a tuple, a fraction or `None` | Gives another number than Python's |
 | `x in d` where `x` is a set | Says False instead of raising an error |
@@ -79,7 +79,6 @@ socket held only by a loop variable can close early.
 - A loop over an object with its own `__iter__`, when its type is only known
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
-- `"{} {}".format(*values)`, with `IndexError`.
 - `|` between a dict read from JSON and another dict.
 - A set, or an object that has no hash, used as a key or set member: Python's
   `TypeError` cannot be caught. (For a list, dict or deque it can.)
@@ -114,7 +113,9 @@ socket held only by a loop variable can close early.
   it, as in `with torch.no_grad():` and `model(x)`.
 - **Values:** a dict holding functions and `None` together stops when it runs,
   and `e.__class__` does too.
-- **Library:** `sqlite3`, `urllib`, `gzip`, `subprocess.Popen`, `os.execv` on Windows, `hmac`, `pickle.loads`,
+- **Calls with `*`:** `zip(*rows)`, `range(*r)`, `sum(*r)`, `os.path.join(*parts)`, `f(*row)` and `f(**row)` for a function with fixed parameters. `max` and `min` take one.
+- **`sqlite3`:** `create_function`, `register_adapter`, `Binary`, `detect_types`, `backup`, `del db`, `with db, other:`, a class based on `sqlite3.Connection`, a class with `__conform__`, and a `sqlite3.Row` where the program says `dict` or `tuple`, which stops when it runs. What works is in [the note](bugs/DEPYLER-ENGINE-SQLITE.md).
+- **Library:** `urllib`, `gzip`, `subprocess.Popen`, `os.execv` on Windows, `hmac`, `pickle.loads`,
   `copy.deepcopy`, `io.StringIO`, `Decimal`, `statistics`, `zlib.crc32`,
   `contextlib.contextmanager`, `int.from_bytes`, `io.BytesIO`, `dataclasses.asdict`,
   `os.walk`, a `hashlib`

@@ -51,6 +51,7 @@
 - **Recent Fixes**:
   - **Files**: read as they are asked for instead of whole, so large files work; `tell`, `seek`, `fileno`, `"r+b"` and the like, `sys.stdin`, and Windows error numbers and wording as Python gives them.
   - **Binary data**: `bytes`, `bytearray`, `struct` (also with a format worked out while running), and `base64`.
+  - **Databases**: `sqlite3`, through the SQLite the computer already has (tried on Windows only).
   - **Networking and threads**: TCP sockets, `select`, `socketserver`, `threading`, `queue`.
   - **Classes**: several parent classes, class constants, operators such as `__add__` and `__radd__`, and exceptions of a program's own.
   - **Command lines**: `argparse` rewritten to give Python's own usage, help and error text.
@@ -95,7 +96,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **122 / 122 passed (100%)** | Run on 2027-01-02. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **125 / 125 passed (100%)** | Run on 2027-01-02. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -172,15 +173,15 @@ Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run
 | Compiler | Built | Needs Python to run |
 |----------|------:|---------------------|
 | Nuitka 4.4.4 | **116 of 116** | Yes |
-| **DepylerPlus** | **20 of 116 (17%)** | No |
+| **DepylerPlus** | **22 of 116 (19%)** | No |
 | Codon 0.20.9 | 0 of 116 | No |
 | Shed Skin 1.0 | 0 of 116 | No |
 
 What these numbers do and do not say:
 
 - **DepylerPlus had a head start.** It was improved while working on scripts from this same app. Before that, it converted 2 of the 116. The others were used as they come.
-- **The app itself does not convert.** The 20 are standalone scripts of 75 to 636 lines.
-- **Built is not the same as correct.** All 20 were run on Windows and compared with Python, on made-up files. Of 1,048 command lines, 1,037 matched, output files included. In the other 11, all on damaged input, both versions stopped with an error, but the messages differed. Some scripts needed fixes to the converter before they matched. Whole numbers over 64 bits are a known limit and were left out of the random input. The server launcher was run with made-up stand-ins for `git`, `uv` and the server, so it downloaded nothing. Nuitka's builds of the first three matched as well, on 27 command lines.
+- **The app itself does not convert.** The 22 are standalone scripts of 75 to 636 lines.
+- **Built is not the same as correct.** All 22 were run on Windows and compared with Python, on made-up files and databases. Of 1,918 command lines, 1,879 matched, output files included. In the other 39, all on damaged input, both versions stopped with an error, but the messages differed. Some scripts needed fixes to the converter before they matched. Whole numbers over 64 bits are a known limit and were left out of the random input. The server launcher was run with made-up stand-ins for `git`, `uv` and the server, so it downloaded nothing. Nuitka's builds of the first three matched as well, on 27 command lines.
 - **Nuitka does a different job.** It keeps Python underneath, so it need not understand every feature. 51 of the 116 also use outside libraries, which must still be installed, and the app's own modules were left out of its builds (`--nofollow-imports`).
 - **Codon and Shed Skin** mostly stopped at parts of Python's standard library they do not have: `argparse` stopped Shed Skin on 81 files. Codon stopped on 68 at `from __future__ import ...`, so it was tried again on copies without that line, and still built none. Each built a small test program correctly.
 
@@ -192,7 +193,7 @@ The full list, with what was tried, is in [where the engine stands](docs/engine-
 
 - **Silent differences:** a few things give a different answer without saying so, such as `round(12345, -2)`, float powers that overflow, and `functools.lru_cache`, which is ignored.
 - **Whole numbers are 64-bit.** A bigger one stops the program with an error.
-- **Refused with a message:** `match`, `async`, `getattr` with most names worked out while running, decorators that pass on `*args, **kwargs`, `subprocess.Popen`, `sqlite3`, `gzip`, `hmac`, `Decimal`, and text files that are not UTF-8.
+- **Refused with a message:** `match`, `async`, `getattr` with most names worked out while running, decorators that pass on `*args, **kwargs`, `subprocess.Popen`, `urllib`, `gzip`, `hmac`, `Decimal`, and text files that are not UTF-8.
 - **Next:** three more scripts, and a chat program built on the `irc` library, which does not convert yet.
 
 ## Features
@@ -362,7 +363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 **New engine (`depyler-engine`):** parts of these modules work, not the whole of each. Anything missing is refused with a message.
 
-`abc`, `argparse`, `atexit`, `base64`, `binascii`, `bisect`, `collections`, `contextlib`, `dataclasses`, `enum`, `functools`, `heapq`, `itertools`, `json`, `logging`, `math`, `numbers`, `os`, `pathlib`, `queue`, `random`, `re`, `select`, `shlex`, `socket`, `socketserver`, `string`, `struct`, `sys`, `tempfile`, `textwrap`, `threading`, `time`, `typing`, `warnings`
+`abc`, `argparse`, `atexit`, `base64`, `binascii`, `bisect`, `collections`, `contextlib`, `dataclasses`, `enum`, `functools`, `heapq`, `itertools`, `json`, `logging`, `math`, `numbers`, `os`, `pathlib`, `queue`, `random`, `re`, `select`, `shlex`, `socket`, `socketserver`, `sqlite3`, `string`, `struct`, `sys`, `tempfile`, `textwrap`, `threading`, `time`, `typing`, `warnings`
 
 **Previous engine (`depyler-core`):** 27 modules validated with 151 tests passing, in October 2025:
 
@@ -411,9 +412,9 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **122 / 122 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **125 / 125 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,558** |
+| **Total Unit + Engine Tests** | **23,561** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:

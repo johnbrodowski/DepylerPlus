@@ -256,6 +256,9 @@ impl Gen {
             "struct.error" => Some("struct.error"),
             "binascii.Error" => Some("binascii.Error"),
             "re.error" => Some("re.error"),
+            "sqlite3.Row" => Some("sqlite3.Row"),
+            "sqlite3.Connection" => Some("sqlite3.Connection"),
+            "sqlite3.Cursor" => Some("sqlite3.Cursor"),
             _ => super::net::exception_name(&p),
         });
         let short = second.unwrap_or_else(|| alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(""))).to_string();
@@ -265,14 +268,14 @@ impl Gen {
         Ok(match (&seen, id) {
             (Ty::Unknown, _) => "true && true".to_string(),
             (Ty::Class(have), Some(want)) => self.class_test(e, *have, want),
-            (Ty::Opt(inner), Some(_)) => {
+            (Ty::Opt(inner), _) if short != "object" => {
                 let v = self.temp("v");
                 let test = self.instance_of(&E::new(v.clone(), (**inner).clone(), Kind::Ref), class)?;
-                format!("{}.as_ref().is_some_and(|{v}| {test})", e.head())
-            }
-            (Ty::Opt(inner), None) => {
-                let test = self.instance_of(&E::place("v", (**inner).clone()), class)?;
-                if test == "true" { format!("{}.is_some()", e.head()) } else { "false".to_string() }
+                match test.as_str() {
+                    "true" => format!("{}.is_some()", e.head()),
+                    "false" => test,
+                    _ => format!("{}.as_ref().is_some_and(|{v}| {test})", e.head()),
+                }
             }
             (Ty::Any, _) => format!("{}.is_a({short:?})", e.head()),
             (Ty::Exc, _) => format!("{}.is({short:?})", e.head()),
@@ -296,7 +299,7 @@ impl Gen {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,
                     (Ty::List(_), "list") | (Ty::Dict(..), "dict") | (Ty::Set(_), "set") => true,
                     (Ty::Tuple(_) | Ty::VTuple(_), "tuple") | (Ty::Deque(_), "collections.deque") => true,
-                    (Ty::Native(n), _) => *n == short.to_lowercase(),
+                    (Ty::Native(n), _) => *n == short.to_lowercase().replace("sqlite3.", "sqlite "),
                     _ => false,
                 };
                 same.to_string()

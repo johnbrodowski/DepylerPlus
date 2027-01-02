@@ -225,11 +225,11 @@ impl Gen {
             && !self.keeps_open(name)
     }
 
-    /// In a program with sockets a variable may hold one, directly or inside
+    /// In a program with sockets or databases a variable may hold one, directly or inside
     /// something, and Python keeps that open until the function ends, not just
     /// to the end of the block that last used it
     fn keeps_open(&self, name: &str) -> bool {
-        let sockets = self.threaded() || self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket."));
+        let sockets = self.threaded() || self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket.") || p == "sqlite3" || p.starts_with("sqlite3."));
         sockets && !self.fact(&local(self.cx.func, name)).is_copy()
     }
 
@@ -306,6 +306,11 @@ impl Gen {
             && targets.iter().any(|t| name_of(t).is_some_and(|n| self.m.aliases.contains_key(n) || self.m.class_ids.contains_key(n)))
         {
             return Ok(String::new());
+        }
+        if let [target] = targets {
+            if let Some(done) = self.set_row_factory(target, value)? {
+                return Ok(done);
+            }
         }
         let made = match (&targets[0], value) {
             // `a, b = 0, 1 << 63`: each item has to see the slot it is headed for
@@ -422,6 +427,7 @@ impl Gen {
             }
             Ty::Ext(path) => self.layer_set(obj, &path, name, value, offset),
             Ty::Native(kind @ ("thread" | "server")) => self.set_threading(&obj.head(), kind, name, value, offset),
+            Ty::Native("sqlite connection" | "sqlite cursor") => self.set_sqlite(&obj, name, value, offset),
             other => self.no(offset, format!("setting an attribute on {}", self.show(&other))),
         }
     }
@@ -1353,8 +1359,12 @@ impl Gen {
         }
         let mut out = String::new();
         let mut first = None;
-        if let [item] = x.items.as_slice() {
+        if let ([item], None) = (x.items.as_slice(), self.closing(&x.items[0].context_expr)) {
             let made = self.value(&item.context_expr)?;
+            let made = self.not_none(made);
+            if self.t.see(&made.ty) == super::sqlite::CONNECTION {
+                return self.with_database(x, made);
+            }
             if let Ty::Class(c) = self.t.see(&made.ty) {
                 // a class meant to be mixed in may leave both to its subclasses
                 let enter = self.method(c, "__enter__").or_else(|| self.stub_method(c, "__enter__"));
@@ -1366,10 +1376,33 @@ impl Gen {
             first = Some(made);
         }
         for item in &x.items {
-            let made = match first.take() {
-                Some(made) => made,
-                None => self.value(&item.context_expr)?,
+            let closing = self.closing(&item.context_expr);
+            let made = match (first.take(), closing) {
+                (Some(made), _) => made,
+                (None, Some(held)) => self.value(held)?,
+                (None, None) => self.value(&item.context_expr)?,
             };
+            if let (Some(_), Ty::Native("sqlite connection")) = (closing, self.t.see(&made.ty)) {
+                let (held, closer) = (self.temp("database"), self.temp("_closer"));
+                out.push_str(&format!("let {held} = {};\nlet {closer} = py::sqlite::Closer({held}.clone());\n", made.own()));
+                if let Some(var) = &item.optional_vars {
+                    out.push_str(&self.assign_to(var, E::place(held, made.ty))?);
+                    out.push('\n');
+                }
+                continue;
+            }
+            if let (Some(_), Ty::Native("sqlite cursor")) = (closing, self.t.see(&made.ty)) {
+                let (held, closer) = (self.temp("cursor"), self.temp("_closer"));
+                out.push_str(&format!("let {held} = {};\nlet {closer} = py::sqlite::CursorCloser({held}.clone());\n", made.own()));
+                if let Some(var) = &item.optional_vars {
+                    out.push_str(&self.assign_to(var, E::place(held, made.ty))?);
+                    out.push('\n');
+                }
+                continue;
+            }
+            if closing.is_some() && self.t.see(&made.ty) != Ty::Unknown {
+                return self.no(at(&item.context_expr), "contextlib.closing() on anything but a database connection or cursor");
+            }
             // `with path.open() as f` where the path's type is not followed
             let made = match (self.t.see(&made.ty), opened_binary(&item.context_expr)) {
                 (Ty::Any, Some(binary)) => {
@@ -1464,6 +1497,65 @@ impl Gen {
             None => out.push_str(&format!("let _ = {};", entered.code)),
         }
         out.push('\n');
+        self.left_by(x, out, swallows, [exc, flow, handling], &mut |me, exc| {
+            let given = |code: String| Arg::done(E::atom(code, Ty::Opt(Box::new(Ty::Exc))));
+            let with = |args: Vec<Arg>| args.into_iter().take(takes.min(3)).collect::<Vec<_>>();
+            let failed = with((0..3).map(|_| given(format!("Some({exc}.clone())"))).collect());
+            let passed = with((0..3).map(|_| Arg::done(E::atom("()", Ty::None))).collect());
+            let failed = me.call_method(manager.clone(), class, "__exit__", exit, failed, offset)?;
+            let passed = me.call_method(manager.clone(), class, "__exit__", exit, passed, offset)?;
+            let stops = match me.full(&failed.ty) {
+                Ty::None => format!("{{ {}; false }}", failed.code),
+                _ => me.truth(&failed),
+            };
+            Ok((stops, passed.code))
+        })
+    }
+
+    /// What `with` is given, where it may be `None`
+    fn not_none(&mut self, made: E) -> E {
+        match self.t.see(&made.ty) {
+            Ty::Opt(inner) => E::atom(self.up(&format!("py::managed({})", made.own())), *inner),
+            _ => made,
+        }
+    }
+
+    /// What `contextlib.closing(...)` is given
+    fn closing(&self, e: X) -> Option<X> {
+        match e {
+            Expr::Call(c) if c.args.len() == 1 && c.keywords.is_empty() && self.path(&c.func).as_deref() == Some("contextlib.closing") => Some(&c.args[0]),
+            _ => None,
+        }
+    }
+
+    /// `with db:` on a database connection: what the block changed is kept if
+    /// it ends well and undone if not. The connection stays open
+    fn with_database(&mut self, x: &'static ast::StmtWith, made: E) -> R<String> {
+        let held = self.temp("database");
+        let temps = [self.temp("exc"), self.temp("flow"), self.temp("handling")];
+        let mut out = format!("let {held} = {};\n{};\n", made.own(), self.up(&format!("{held}.enter()")));
+        if let Some(var) = &x.items[0].optional_vars {
+            out.push_str(&self.assign_to(var, E::place(held.clone(), made.ty))?);
+            out.push('\n');
+        }
+        self.left_by(x, out, false, temps, &mut |me, _| {
+            let undone = me.up(&format!("{held}.rollback()"));
+            Ok((format!("{{ {undone}; false }}"), me.up(&format!("{held}.leave()"))))
+        })
+    }
+
+    /// The block of a `with` after what comes before it. `exits` gives what
+    /// runs after an exception, which says whether to stop it, and what runs
+    /// otherwise
+    fn left_by(
+        &mut self,
+        x: &'static ast::StmtWith,
+        mut out: String,
+        swallows: bool,
+        [exc, flow, handling]: [String; 3],
+        exits: &mut dyn FnMut(&mut Gen, &str) -> R<(String, String)>,
+    ) -> R<String> {
+        let offset = at(&x.items[0].context_expr);
         let label = self.push(FrameKind::Finally, "leaving");
         let mut names = Vec::new();
         changed_names(&x.body, &mut names);
@@ -1471,21 +1563,12 @@ impl Gen {
         let body = self.block(&x.body);
         let used = self.cx.frames.pop().map_or([false; 3], |f| f.used);
         let body = body?;
-        let after = self.cx.assigned.clone();
         if swallows {
             self.forget(&names);
-            self.cx.assigned = before.clone();
         }
-        let given = |code: String| Arg::done(E::atom(code, Ty::Opt(Box::new(Ty::Exc))));
-        let with = |args: Vec<Arg>| args.into_iter().take(takes.min(3)).collect::<Vec<_>>();
-        let failed = with((0..3).map(|_| given(format!("Some({exc}.clone())"))).collect());
-        let passed = with((0..3).map(|_| Arg::done(E::atom("()", Ty::None))).collect());
-        let failed = self.call_method(manager.clone(), class, "__exit__", exit, failed, offset)?;
-        let passed = self.call_method(manager, class, "__exit__", exit, passed, offset)?;
-        let stops = match self.full(&failed.ty) {
-            Ty::None => format!("{{ {}; false }}", failed.code),
-            _ => self.truth(&failed),
-        };
+        // Rust cannot tell that what the block gives a value has one after it
+        self.cx.assigned = before.clone();
+        let (stops, passed) = exits(self, &exc)?;
         let mut arms = String::new();
         if used[0] {
             let v = self.temp("v");
@@ -1507,9 +1590,9 @@ impl Gen {
              Err({exc}) => {{ let {handling} = py::Handling::new(&{exc}); let stopped = {stops}; drop({handling}); if stopped {{ Ok(py::Flow::Next) }} else {{ Err({exc}) }} }}\n\
              Ok(left) => {{ let _ = {}; Ok(left) }}\n}};\n\
              match {flow} {{\n{arms}Ok(_) => {{}}\nErr({exc}) => {{ {throw}; }}\n}}\n",
-            passed.code
+            passed
         ));
-        self.cx.assigned = if swallows { before } else { after };
+        self.cx.assigned = before;
         if !swallows && diverges(&x.body) {
             out.push_str("unreachable!();\n");
             self.cx.assigned = None;

@@ -232,7 +232,7 @@ impl Gen {
                 after.into_iter().find_map(|k| self.own_method(k, f.attr.as_str()))
             }
             held => {
-                let closes = |ty: &Ty| matches!(ty, Ty::Native("file" | "binary file" | "socket"));
+                let closes = |ty: &Ty| matches!(ty, Ty::Native("file" | "binary file" | "socket" | "sqlite connection" | "sqlite cursor"));
                 let ty = self.own_field(class, me, held).map(|name| self.field_type(class, name));
                 return f.attr.as_str() == "close" && c.args.is_empty() && ty.is_some_and(|ty| match &ty {
                     Ty::Opt(inner) => closes(inner),
@@ -862,6 +862,18 @@ impl Gen {
                 call_arms.push_str(&format!("{m:?} => {},\n", chain(parts, none.to_string())));
             }
         }
+        // one is equal to a plain tuple of the same values
+        let mut parts: Vec<(usize, String)> = Vec::new();
+        for c in family.iter().filter(|c| self.class(**c).is_namedtuple).copied().collect::<Vec<_>>() {
+            let names: Vec<String> = self.class(c).fields.iter().map(|f| f.name.clone()).collect();
+            let values = names.iter().map(|n| Some(format!("({})?", self.value_of_attribute(c, n)?))).collect::<Option<Vec<_>>>();
+            if let Some(values) = values {
+                parts.push((c, format!("Ok(py::Value::Tuple(py::Tup::new(vec![{}])))", values.join(", "))));
+            }
+        }
+        if !parts.is_empty() {
+            call_arms.push_str(&format!("\"as a named tuple\" => {},\n", chain(parts, none.to_string())));
+        }
         let args = match family.iter().any(|c| self.class(*c).exc_base.is_some()) {
             true => "fn obj_args(&self) -> Vec<py::Value> {\nself.exc_args().get().iter().collect()\n}\n",
             false => "",
@@ -1058,6 +1070,11 @@ impl Gen {
         } else {
             format!("Err(py::Exc::new(\"TypeError\", \"'<' not supported between instances of '{shown}' and '{shown}'\"))")
         };
+        // a member that is also a number or a text is stored as that
+        let plain = match self.class(class).int_enum || self.class(class).builtin_base.is_some() {
+            true => format!("fn call(&self, name: &str, _args: Vec<py::Value>) -> py::Res<py::Value> {{\nmatch name {{\n\"as plain data\" => Ok(py::value(&self.value())),\n_ => Err(py::no_attribute({shown:?}, name)),\n}}\n}}\n"),
+            false => String::new(),
+        };
         Ok(format!(
             "#[allow(non_camel_case_types)]\n#[derive(Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n{},\n}}\nimpl {name} {{\n{inherent}}}\n\
              impl py::Object for {name} {{\n\
@@ -1069,7 +1086,7 @@ impl Gen {
              fn obj_eq(&self, other: &Self) -> bool {{\nself == other\n}}\n\
              fn obj_hash(&self) -> u64 {{\n*self as u64\n}}\n\
              fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n\
-             fn attr(&self, name: &str) -> py::Res<py::Value> {{\nmatch name {{\n\"name\" => Ok(py::value(&self.name())),\n\"value\" => Ok(py::value(&self.value())),\n_ => Err(py::no_attribute({shown:?}, name)),\n}}\n}}\n\
+             fn attr(&self, name: &str) -> py::Res<py::Value> {{\nmatch name {{\n\"name\" => Ok(py::value(&self.name())),\n\"value\" => Ok(py::value(&self.value())),\n_ => Err(py::no_attribute({shown:?}, name)),\n}}\n}}\n{plain}\
              }}\n",
             variants.join(",\n")
         ))

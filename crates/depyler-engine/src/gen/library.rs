@@ -52,7 +52,7 @@ impl Gen {
         self.arg_as(g.need(i)?, &Ty::Any)
     }
     /// An argument of unknown type that is only read while the call runs
-    fn read_at(&mut self, g: &Given, i: usize) -> R<E> {
+    pub(super) fn read_at(&mut self, g: &Given, i: usize) -> R<E> {
         let made = self.arg(g.need(i)?, &Ty::Unknown)?;
         self.look(made)
     }
@@ -275,6 +275,7 @@ impl Gen {
             }
             "subprocess" => self.process(name, &g)?,
             "socket" | "select" => self.network(path, &g)?,
+            "sqlite3" => self.sqlite(path, &g)?,
             "threading" | "threading.Thread" | "queue" | "socketserver" => self.threading(path, &g)?,
             _ => self.other_module(path, &g, whole)?,
         };
@@ -711,6 +712,9 @@ impl Gen {
         let one = |gen: &mut Gen| gen.file_name(g.need(0)?);
         Ok(Some(match path {
             "os.path.join" => {
+                if g.at.iter().any(|a| a.star) {
+                    return self.no(g.offset, "* in os.path.join()");
+                }
                 let parts = g.at.iter().map(|a| Ok(format!("({}).clone()", self.file_name(a)?))).collect::<R<Vec<String>>>()?;
                 atom(format!("py::files::os_join(&[{}])", parts.join(", ")), Ty::Str)
             }
@@ -1612,6 +1616,7 @@ impl Gen {
             (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
             (Ty::Native(kind @ ("thread" | "server")), _) => return self.threading_attribute(obj, kind, name),
+            (Ty::Native("sqlite connection" | "sqlite cursor"), _) => return self.sqlite_attribute(obj, name),
             (Ty::Native("hash"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("hash"), "digest_size" | "block_size") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
@@ -1686,6 +1691,7 @@ impl Gen {
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
             Ty::Native("socket") => self.socket_method(&obj, name, &g)?,
+            Ty::Native("sqlite connection" | "sqlite cursor") => self.sqlite_method(&obj, name, &g)?,
             Ty::Native(kind @ ("thread" | "lock" | "event" | "queue" | "server" | "stream")) => self.threading_method(&obj, kind, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),
             _ => None,
@@ -1816,8 +1822,15 @@ impl Gen {
             "format" => {
                 let mut pos = Vec::new();
                 for a in &g.at {
-                    pos.push(self.arg_as(a, &Ty::Any)?.own());
+                    // what `*` gives is counted when the program runs
+                    pos.push(if a.star { format!("{}.collect::<Vec<py::Value>>()", self.iter_arg_as(a, &Ty::Any)?) } else { self.arg_as(a, &Ty::Any)?.own() });
                 }
+                let pos = if g.at.iter().any(|a| a.star) {
+                    let parts: Vec<String> = pos.iter().zip(&g.at).map(|(code, a)| if a.star { code.clone() } else { format!("vec![{code}]") }).collect();
+                    format!("[{}].concat()", parts.join(", "))
+                } else {
+                    format!("[{}]", pos.join(", "))
+                };
                 let mut kw = Vec::new();
                 for a in &g.named {
                     if let Some(k) = &a.name {
@@ -1826,7 +1839,7 @@ impl Gen {
                         return self.no(g.offset, "str.format with **kwargs");
                     }
                 }
-                atom(self.up(&format!("py::str_format({}, &[{}], &[{}])", obj.by_ref(), pos.join(", "), kw.join(", "))), Ty::Str)
+                atom(self.up(&format!("py::str_format({}, &{pos}, &[{}])", obj.by_ref(), kw.join(", "))), Ty::Str)
             }
             _ => return Ok(None),
         }))
@@ -1978,6 +1991,7 @@ impl Gen {
                     if self.t.may_count(&other.ty) && !self.t.may_count(&hint) {
                         other = atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
                     }
+                    other = self.spread_row(other);
                     let named = !g.named.is_empty();
                     steps.push(match self.t.see(&other.ty) {
                         // everything given is worked out before the first change
@@ -2315,6 +2329,14 @@ impl Gen {
             "is_symlink" => atom(format!("{p}.is_symlink()"), Ty::Bool),
             "as_posix" => atom(format!("{p}.as_posix()"), Ty::Str),
             "rmdir" => atom(self.up(&format!("{p}.rmdir()")), Ty::None),
+            "replace" | "rename" if g.named.iter().all(|a| a.name.as_deref() == Some("target")) => {
+                let slots = self.slots(g, name, &["target"], 1)?;
+                let target = self.file_name(self.required(slots[0], g.offset)?)?;
+                let (from, to) = (self.temp("from"), self.temp("to"));
+                let code = format!("py::files::os_rename(&py::Str::from({from}.text()), &py::Str::from({to}.text()), {})", name == "replace");
+                let code = self.up(&code);
+                atom(format!("{{ let {from} = {}; let {to} = py::files::path(&**({target})); {code}; {to} }}", obj.own()), PATH)
+            }
             "relative_to" | "is_relative_to" if g.at.len() == 1 && g.named.is_empty() => {
                 let other = self.file_name(g.need(0)?)?;
                 let code = format!("{p}.{name}(&py::files::path(&**({other})))");

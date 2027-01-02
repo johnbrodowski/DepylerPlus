@@ -25,6 +25,16 @@ pub(super) fn exception_name(path: &str) -> Option<&'static str> {
         "subprocess.SubprocessError" => "subprocess.SubprocessError",
         "subprocess.CalledProcessError" => "subprocess.CalledProcessError",
         "subprocess.TimeoutExpired" => "subprocess.TimeoutExpired",
+        "sqlite3.Warning" => "sqlite3.Warning",
+        "sqlite3.Error" => "sqlite3.Error",
+        "sqlite3.InterfaceError" => "sqlite3.InterfaceError",
+        "sqlite3.DatabaseError" => "sqlite3.DatabaseError",
+        "sqlite3.DataError" => "sqlite3.DataError",
+        "sqlite3.OperationalError" => "sqlite3.OperationalError",
+        "sqlite3.IntegrityError" => "sqlite3.IntegrityError",
+        "sqlite3.InternalError" => "sqlite3.InternalError",
+        "sqlite3.ProgrammingError" => "sqlite3.ProgrammingError",
+        "sqlite3.NotSupportedError" => "sqlite3.NotSupportedError",
         _ => return None,
     })
 }
@@ -33,6 +43,9 @@ pub(super) fn exception_name(path: &str) -> Option<&'static str> {
 pub(super) fn shown_name(path: &str) -> Option<&'static str> {
     if path == "socket.socket" {
         return Some("socket");
+    }
+    if let Some(class) = ["Row", "Connection", "Cursor"].into_iter().find(|c| path.strip_prefix("sqlite3.") == Some(c)) {
+        return Some(class);
     }
     exception_name(path).map(|name| name.rsplit('.').next().unwrap_or(name))
 }

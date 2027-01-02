@@ -1576,6 +1576,21 @@ impl Gen {
                 Ty::VTuple(t) => (**t).clone(),
                 _ => self.t.site(elts.as_ptr() as usize, 7),
             };
+            // the place it goes to may turn out to hold more than is known by
+            // now: then it is told what this one has
+            if !matches!(part, Ty::Var(_)) && elts.len() <= 12 && !elts.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                let made = elts.iter().map(|e| self.expr(e, &part)).collect::<R<Vec<E>>>()?;
+                let other = |e: &E| match self.full(&e.ty) {
+                    Ty::Any => self.full(&part) != Ty::Any,
+                    Ty::Unknown => false,
+                    ty => !self.fits(&ty, &part),
+                };
+                if made.iter().any(other) {
+                    return Ok(self.make_tuple(&made));
+                }
+                let parts = made.into_iter().map(|e| Ok(typed(&self.coerce(e, &part)?))).collect::<R<Vec<String>>>()?;
+                return Ok(E::atom(format!("py::Tup::new(vec![{}])", parts.join(", ")), Ty::VTuple(Box::new(part))));
+            }
             let items = self.sequence(elts, &part)?;
             return Ok(E::atom(format!("py::Tup::new({items})"), Ty::VTuple(Box::new(part))));
         }
@@ -1614,6 +1629,7 @@ impl Gen {
                     if self.t.may_count(&other.ty) {
                         other = E::atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
                     }
+                    let other = self.spread_row(other);
                     let other = self.coerce(other, &ty).map_err(|err| if err.offset == 0 { Unsupported { offset: at(v), ..err } } else { err })?;
                     code.push(format!("{out}.update({}.items());", other.head()));
                 }

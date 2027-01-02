@@ -71,6 +71,8 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("csvwriter", "py::extra::CsvWriter"),
     ("logger", "py::logging::Logger"),
     ("socket", "py::net::Socket"),
+    ("sqlite connection", "py::sqlite::Connection"),
+    ("sqlite cursor", "py::sqlite::Cursor"),
     ("thread", "py::thread::Thread"),
     ("lock", "py::thread::Lock"),
     ("event", "py::thread::Event"),
@@ -386,12 +388,16 @@ impl Types {
             (Tuple(x), Tuple(y)) if x.len() == y.len() => {
                 Tuple(x.iter().zip(y).map(|(p, q)| self.join(p, q)).collect())
             }
+            // what is known of each item is looked up first: a variable put in
+            // such a tuple does not take on the types of the items beside it
             (Tuple(x), Tuple(y)) => {
-                let one = x.iter().chain(y).fold(Unknown, |t, item| self.join(&t, item));
+                let items: Vec<Ty> = x.iter().chain(y).map(|t| self.see(t)).collect();
+                let one = items.iter().fold(Unknown, |t, item| self.join(&t, item));
                 VTuple(Box::new(one))
             }
             (Tuple(x), VTuple(y)) | (VTuple(y), Tuple(x)) => {
-                let one = x.iter().fold(self.see(y), |t, item| self.join(&t, item));
+                let items: Vec<Ty> = x.iter().map(|t| self.see(t)).collect();
+                let one = items.iter().fold(self.see(y), |t, item| self.join(&t, item));
                 VTuple(Box::new(one))
             }
             (VTuple(x), VTuple(y)) => VTuple(Box::new(self.merge(x, y))),

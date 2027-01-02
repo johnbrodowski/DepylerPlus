@@ -117,7 +117,7 @@ impl Gen {
                 self.header = lazy;
                 return self.iter_of(E::atom(some, *inner), offset);
             }
-            Ty::Native("file" | "binary file") => {
+            Ty::Native("file" | "binary file" | "sqlite cursor") => {
                 self.header = lazy;
                 self.walks |= lazy;
                 let lines = self.lines_of(&e);
@@ -148,14 +148,17 @@ impl Gen {
     pub(super) fn unpack_from(&mut self, value: E, offset: u32) -> R<(String, Ty)> {
         match self.t.see(&value.ty) {
             Ty::Any => return Ok((self.up(&format!("{}.unpacked()", value.head())), Ty::Any)),
-            Ty::Iter(_) | Ty::Class(_) | Ty::Native("file" | "binary file") => self.header = true,
+            Ty::Iter(_) | Ty::Class(_) | Ty::Native("file" | "binary file" | "sqlite cursor") => self.header = true,
             _ => {}
         }
         self.iter_of(value, offset)
     }
 
-    /// The lines of a file, each read when it is asked for
+    /// The lines of a file or rows of a cursor, each read when it is asked for
     fn lines_of(&self, file: &E) -> E {
+        if self.full(&file.ty) == super::sqlite::CURSOR {
+            return E::atom(format!("{}.rows()", file.head()), Ty::Iter(Box::new(Ty::Any)));
+        }
         let (method, line) = if self.full(&file.ty) == Ty::Native("file") { ("lines", Ty::Str) } else { ("lines_bytes", Ty::Bytes) };
         E::atom(format!("{}.{method}()", file.head()), Ty::Iter(Box::new(line)))
     }
@@ -191,6 +194,10 @@ impl Gen {
 
     /// Built-ins that give something to loop over
     fn iter_builtin(&mut self, path: &str, g: Given) -> R<Option<(String, Ty)>> {
+        let known = ["range", "enumerate", "zip", "reversed", "map", "filter"].contains(&path) || path.starts_with("itertools.");
+        if known && g.at.iter().any(|a| a.star) {
+            return self.no(g.offset, format!("* in {path}()"));
+        }
         Ok(Some(match path {
             "range" => {
                 let ints = g.at.iter().map(|a| Ok(self.arg_as(a, &Ty::Int)?)).collect::<R<Vec<E>>>()?;
@@ -435,7 +442,7 @@ impl Gen {
             }
             _ => {
                 let mut made = self.arg(g.need(0)?, &Ty::Unknown)?;
-                if matches!(self.full(&made.ty), Ty::Native("file" | "binary file")) {
+                if matches!(self.full(&made.ty), Ty::Native("file" | "binary file" | "sqlite cursor")) {
                     made = self.lines_of(&made);
                     made.code = made.code.replace(".lines_bytes()", ".more_bytes()");
                 }
@@ -547,7 +554,8 @@ impl Gen {
     }
 
     fn extreme(&mut self, name: &str, g: Given, want: &Ty) -> R<E> {
-        if g.at.len() > 1 && g.named("key").is_none() {
+        let star = g.at.iter().any(|a| a.star);
+        if g.at.len() > 1 && g.named("key").is_none() && !star {
             let items = g.at.iter().map(|a| self.arg(a, want)).collect::<R<Vec<E>>>()?;
             let items = items.into_iter().map(|e| self.unopt(e)).collect::<Vec<E>>();
             let ty = items.iter().fold(Ty::Unknown, |t, e| self.t.join(&t, &e.ty));
@@ -559,7 +567,22 @@ impl Gen {
             let codes: Vec<String> = items.iter().map(typed).collect();
             return Ok(E::atom(self.up(&format!("py::{name}([{}].into_iter())", codes.join(", "))), ty));
         }
-        let (items, ty) = if g.at.len() > 1 {
+        let (items, ty) = if star {
+            let part = self.t.site(g.need(0)?.written().map_or(0, |e| e as *const Expr as usize), 12);
+            let all = self.temp("all");
+            let mut steps = String::new();
+            for a in &g.at {
+                if a.star {
+                    steps.push_str(&format!("{all}.extend({}); ", self.iter_arg_as(a, &part)?));
+                } else {
+                    let made = self.arg(a, &Ty::Unknown)?;
+                    steps.push_str(&format!("{all}.push({}); ", typed(&self.put_made(made, &part)?)));
+                }
+            }
+            let item = self.rust(&part);
+            let several = self.up(&format!("py::several({{ let mut {all} = Vec::<{item}>::new(); {steps}{all} }}, {name:?})"));
+            (format!("{several}.into_iter()"), self.t.see(&part))
+        } else if g.at.len() > 1 {
             let part = self.t.site(g.need(0)?.written().map_or(0, |e| e as *const Expr as usize), 12);
             let codes = g.at.iter().map(|a| Ok(typed(&{ let m = self.arg(a, &Ty::Unknown)?; self.put_made(m, &part)? }))).collect::<R<Vec<String>>>()?;
             (format!("[{}].into_iter()", codes.join(", ")), self.t.see(&part))
@@ -810,6 +833,12 @@ impl Gen {
 
     pub fn builtin(&mut self, name: &str, args: Vec<Arg>, whole: X, want: &Ty) -> R<Option<E>> {
         let g = Given::new(args, at(whole));
+        // these take each argument as written, so a list given with `*` would
+        // be taken for one value
+        let plain = ["len", "str", "repr", "abs", "round", "hash", "sorted", "bool", "float", "int", "type", "id", "chr", "ord", "ascii", "divmod", "pow", "format", "bin", "oct", "hex", "reversed", "callable", "sum", "any", "all", "list", "set", "frozenset", "tuple", "dict", "range", "enumerate", "zip", "map", "filter", "next", "iter"];
+        if plain.contains(&name) && g.at.iter().any(|a| a.star) {
+            return self.no(g.offset, format!("* in {name}()"));
+        }
         let first = |gen: &mut Gen| -> R<E> { gen.arg(g.need(0)?, &Ty::Unknown) };
         Ok(Some(match name {
             "print" => self.print(g)?,
@@ -830,6 +859,7 @@ impl Gen {
                         },
                     },
                     Ty::Type(c) => E::atom(format!("({}::all().len() as i64)", self.rust(&Ty::Class(c))), Ty::Int),
+                    Ty::Native(kind) if kind.starts_with("sqlite") => return self.no(g.offset, format!("len() of {kind}")),
                     _ => E::atom(format!("{}.length()", e.head()), Ty::Int),
                 }
             }
@@ -1034,8 +1064,8 @@ impl Gen {
                 let spec = g.at.get(1).map(|a| self.arg_as(a, &Ty::Str)).transpose()?.unwrap_or(E::text(""));
                 E::atom(self.up(&format!("py::format({}, {})", typed_ref(&e), spec.by_ref())), Ty::Str)
             }
-            _ if crate::runtime::is_exception(name.rsplit('.').next().unwrap_or("")) => {
-                let class = name.rsplit('.').next().unwrap_or("");
+            _ if crate::runtime::is_exception(super::net::exception_name(name).unwrap_or(name.rsplit('.').next().unwrap_or(""))) => {
+                let class = super::net::exception_name(name).unwrap_or(name.rsplit('.').next().unwrap_or(""));
                 if crate::runtime::exception_is(class, "OSError") {
                     // a fourth argument changes the number and the class on Windows
                     if g.at.len() > 3 {
