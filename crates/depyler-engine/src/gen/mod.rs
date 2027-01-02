@@ -11,6 +11,7 @@ mod layered;
 mod module;
 mod names;
 mod net;
+mod sqlite;
 mod narrow;
 mod stdlib;
 mod stmt;

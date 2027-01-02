@@ -510,9 +510,9 @@ pub trait Py: Clone + 'static {
     fn py_rich(&self, op: Cmp, other: &Self) -> Res<bool> {
         Ok(match op {
             Cmp::Lt => self.py_cmp(other)? == Ordering::Less,
-            Cmp::Le => self.py_cmp(other)? != Ordering::Greater,
-            Cmp::Gt => other.py_cmp(self)? == Ordering::Less,
-            Cmp::Ge => other.py_cmp(self)? != Ordering::Greater,
+            Cmp::Le => self.py_cmp(other).map_err(|e| op.say(e))? != Ordering::Greater,
+            Cmp::Gt => other.py_cmp(self).map_err(|e| op.say(e))? == Ordering::Less,
+            Cmp::Ge => other.py_cmp(self).map_err(|e| op.say(e))? != Ordering::Greater,
         })
     }
     /// `is`
@@ -610,6 +610,16 @@ impl Cmp {
             Cmp::Ge => order != Ordering::Less,
         }
     }
+    /// What went wrong in answering by `<`, as this comparison says it
+    fn say(self, exc: Exc) -> Exc {
+        let text = exc.py_str();
+        let names = text.strip_prefix("'<' not supported between instances of '").and_then(|rest| rest.strip_suffix('\'')?.split_once("' and '"));
+        match (names, self) {
+            (Some((a, b)), Cmp::Lt | Cmp::Le) => self.refused(a, b),
+            (Some((a, b)), _) => self.refused(b, a),
+            _ => exc,
+        }
+    }
     fn refused(self, a: &str, b: &str) -> Exc {
         let sign = match self {
             Cmp::Lt => "<",
@@ -639,6 +649,10 @@ pub fn rich<T: Object>(a: &T, op: Cmp, b: &T) -> Res<bool> {
         }
     }
     Err(op.refused(a.class_name(), b.class_name()))
+}
+
+fn no_place(index: usize) -> Exc {
+    Exc::new("IndexError", &format!("Replacement index {index} out of range for positional args tuple"))
 }
 
 /// Where an object goes among others, as sorting asks: with `<` only
@@ -693,11 +707,11 @@ pub fn str_format(template: &Str, args: &[Value], kwargs: &[(&str, Value)]) -> R
                     None => (field_conv, ""),
                 };
                 let val: Value = if field.is_empty() {
-                    let v = args.get(auto_idx).ok_or_else(|| Exc::new("IndexError", "Replacement index out of range"))?;
+                    let v = args.get(auto_idx).ok_or_else(|| no_place(auto_idx))?;
                     auto_idx += 1;
                     v.clone()
                 } else if let Ok(idx) = field.parse::<usize>() {
-                    args.get(idx).ok_or_else(|| Exc::new("IndexError", "Replacement index out of range"))?.clone()
+                    args.get(idx).ok_or_else(|| no_place(idx))?.clone()
                 } else {
                     kwargs
                         .iter()
@@ -760,6 +774,7 @@ pub fn class_name<T: Py>(value: &T) -> Str {
     match value.type_repr().as_str() {
         "collections.defaultdict" => Str::from("defaultdict"),
         "collections.Counter" => Str::from("Counter"),
+        name if name.starts_with("sqlite3.") => Str::from(&name[8..]),
         _ => type_name(value),
     }
 }
@@ -805,6 +820,9 @@ pub fn hash_any(value: &Value) -> Res<i64> {
 }
 
 fn wrong_type<T>(want: &str, got: &Value) -> Res<T> {
+    if got.is_a("sqlite3.Row") {
+        cannot(&format!("a sqlite3.Row where the program says {want}"));
+    }
     Err(Exc::new("TypeError", &format!("expected {want}, got {}", got.type_name())))
 }
 
@@ -1046,6 +1064,10 @@ pub fn some<T>(value: Option<T>) -> Res<T> {
 }
 
 /// The value whose attribute is being read, or Python's error for None
+/// What `with` is given, which may be `None`
+pub fn managed<T>(value: Option<T>) -> Res<T> {
+    value.ok_or_else(|| Exc::new("TypeError", "'NoneType' object does not support the context manager protocol"))
+}
 pub fn of_none<T>(value: Option<T>, name: &str) -> Res<T> {
     value.ok_or_else(|| no_attribute("NoneType", name))
 }
@@ -3079,6 +3101,16 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("subprocess.SubprocessError", "Exception"),
     ("subprocess.CalledProcessError", "subprocess.SubprocessError"),
     ("subprocess.TimeoutExpired", "subprocess.SubprocessError"),
+    ("sqlite3.Warning", "Exception"),
+    ("sqlite3.Error", "Exception"),
+    ("sqlite3.InterfaceError", "sqlite3.Error"),
+    ("sqlite3.DatabaseError", "sqlite3.Error"),
+    ("sqlite3.DataError", "sqlite3.DatabaseError"),
+    ("sqlite3.OperationalError", "sqlite3.DatabaseError"),
+    ("sqlite3.IntegrityError", "sqlite3.DatabaseError"),
+    ("sqlite3.InternalError", "sqlite3.DatabaseError"),
+    ("sqlite3.ProgrammingError", "sqlite3.DatabaseError"),
+    ("sqlite3.NotSupportedError", "sqlite3.DatabaseError"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -3352,7 +3384,7 @@ impl Object for Exc {
                     "cmd" => Ok(self.0.args[usize::from(ended)].clone()),
                     "stderr" => Ok(parts.map_or(Value::None, |p| p.1.clone())),
                     "stdout" | "output" => Ok(parts.map_or(Value::None, |p| p.0.clone())),
-                    _ => Err(no_attribute(self.0.class, name)),
+                    _ => Err(no_attribute(self.0.class.rsplit('.').next().unwrap_or_default(), name)),
                 }
             }
             (None, "msg" | "name" | "path") if self.is("ImportError") => Ok(self.of_import(name)),
@@ -3375,7 +3407,19 @@ impl Object for Exc {
                 let numbered = matches!(self.0.args.len(), 2..=5);
                 Ok(self.0.args.get(at).filter(|_| numbered).cloned().unwrap_or(Value::None))
             }
-            _ => Err(no_attribute(self.0.class, name)),
+            (None, "sqlite_errorcode" | "sqlite_errorname") if self.is("sqlite3.Error") && self.0.file.is_some() => {
+                let parts = self.0.file.as_ref();
+                Ok(parts.map_or(Value::None, |(code, text)| if name == "sqlite_errorcode" { code } else { text }.clone()))
+            }
+            (_, "__class__" | "__context__" | "__traceback__" | "__suppress_context__") => cannot(&format!("{name} of an exception")),
+            _ => Err(no_attribute(self.0.class.rsplit('.').next().unwrap_or_default(), name)),
+        }
+    }
+    fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
+        match (&self.0.user, name) {
+            (_, "add_note" | "with_traceback") => cannot(&format!("{name}() of an exception")),
+            (Some((_, obj)), _) => call(obj, name, args),
+            _ => Err(no_attribute(self.0.class.rsplit('.').next().unwrap_or_default(), name)),
         }
     }
 }
@@ -3471,7 +3515,11 @@ pub fn run(program: fn() -> Res<()>) {
                 let text = exc.py_str();
                 let sep = if text.is_empty() { "" } else { ": " };
                 eprintln!("Traceback (most recent call last):\n{}{sep}{text}", exc.class());
-                1
+                match exc.is("KeyboardInterrupt") {
+                    true if cfg!(windows) => 0xC000_013A_u32 as i32,
+                    true => 130,
+                    false => 1,
+                }
             }
         };
         thread::finish();
@@ -3524,6 +3572,11 @@ pub enum Value {
     Iter(Iter<Value>),
     Func(Rc<dyn std::any::Any>),
     Obj(Rc<dyn AnyObject>),
+}
+
+/// A file or the cursor of a database, which hands out one line or row at a time
+fn in_steps(obj: &Rc<dyn AnyObject>) -> bool {
+    matches!(obj.classes().first(), Some(&("file" | "sqlite3.Cursor")))
 }
 
 impl Value {
@@ -3603,22 +3656,22 @@ impl Value {
             Value::Dict(v) => v.length(),
             Value::Set(v) => v.length(),
             Value::Deque(v) => v.length(),
-            Value::Obj(v) => match self.path_parents() {
+            Value::Obj(v) => match self.as_tuple() {
                 Some(all) => all.length()?,
                 None => i64::from_value(&v.call("__len__", Vec::new())?)?,
             },
             _ => return Err(Exc::new("TypeError", &format!("object of type '{}' has no len()", self.type_name()))),
         })
     }
-    /// `p.parents`, which is walked as a tuple, as one
-    fn path_parents(&self) -> Option<Value> {
+    /// `p.parents` or a row of a database, which is walked as a tuple, as one
+    fn as_tuple(&self) -> Option<Value> {
         match self {
-            Value::Obj(v) if v.classes().first() == Some(&"_PathParents") => v.call("as a tuple", Vec::new()).ok(),
+            Value::Obj(v) if matches!(v.classes().first(), Some(&("_PathParents" | "sqlite3.Row"))) => v.call("as a tuple", Vec::new()).ok(),
             _ => None,
         }
     }
     pub fn iter(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
-        if let Some(all) = self.path_parents() {
+        if let Some(all) = self.as_tuple() {
             return all.iter();
         }
         Ok(match self {
@@ -3631,7 +3684,7 @@ impl Value {
             Value::Deque(v) => Box::new(v.iter()),
             // taken in full here, so that what stops a generator is raised
             Value::Iter(v) => Box::new(v.rest()?.into_iter()),
-            Value::Obj(v) if v.classes().first() == Some(&"file") => Box::new(self.walker()?.rest()?.into_iter()),
+            Value::Obj(v) if in_steps(v) => Box::new(self.walker()?.rest()?.into_iter()),
             _ => return Err(Exc::new("TypeError", &format!("'{}' object is not iterable", self.type_name()))),
         })
     }
@@ -3639,7 +3692,7 @@ impl Value {
     pub fn lazy(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
         match self {
             Value::Iter(_) | Value::Dict(_) | Value::Set(_) => Ok(Box::new(self.walker()?)),
-            Value::Obj(v) if v.classes().first() == Some(&"file") => Ok(Box::new(self.walker()?)),
+            Value::Obj(v) if in_steps(v) => Ok(Box::new(self.walker()?)),
             _ => self.iter(),
         }
     }
@@ -3653,8 +3706,8 @@ impl Value {
             Value::Iter(v) => v.clone(),
             Value::Dict(v) => v.walk(),
             Value::Set(v) => v.walk(),
-            Value::Obj(v) if v.classes().first() == Some(&"file") => {
-                let (file, mut begun) = (v.clone(), next);
+            Value::Obj(v) if in_steps(v) => {
+                let (file, mut begun) = (v.clone(), next || v.class_name() == "sqlite3.Cursor");
                 Iter::from_fn(move || {
                     if !std::mem::replace(&mut begun, true) && file.attr("closed")?.truthy() {
                         return Err(Exc::new("ValueError", "I/O operation on closed file."));
@@ -3670,13 +3723,13 @@ impl Value {
     pub fn stepped(&self) -> Res<Iter<Value>> {
         match self {
             Value::Iter(_) => self.walker(),
-            Value::Obj(v) if v.classes().first() == Some(&"file") => self.walked(true),
+            Value::Obj(v) if in_steps(v) => self.walked(true),
             Value::Obj(_) => cannot(&format!("next() on a {} of unknown type", self.type_name())),
             _ => Err(Exc::new("TypeError", &format!("'{}' object is not an iterator", self.type_name()))),
         }
     }
     pub fn has(&self, item: &Value) -> Res<bool> {
-        if let Some(all) = self.path_parents() {
+        if let Some(all) = self.as_tuple() {
             return all.has(item);
         }
         Ok(match (self, item) {
@@ -3741,7 +3794,7 @@ impl Value {
         }
     }
     pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Value> {
-        if let Some(all) = self.path_parents() {
+        if let Some(all) = self.as_tuple() {
             return all.slice(start, stop, step);
         }
         Ok(match self {
@@ -3857,6 +3910,9 @@ impl Py for Value {
             (Value::Iter(a), Value::Iter(b)) => a.py_eq(b),
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
             (Value::Obj(a), Value::Obj(b)) => a.eq(&**b),
+            (Value::Obj(a), Value::Tuple(b)) | (Value::Tuple(b), Value::Obj(a)) => {
+                a.call("as a named tuple", Vec::new()).is_ok_and(|all| matches!(all, Value::Tuple(all) if all.py_eq(b)))
+            }
             _ => match (self.whole(), other.whole()) {
                 (Some(a), Some(b)) => a == b,
                 _ => matches!((self.number(), other.number()), (Some(a), Some(b)) if a == b),
@@ -3915,9 +3971,9 @@ impl Py for Value {
         }
         Ok(match op {
             Cmp::Lt => self.py_cmp(other)? == Ordering::Less,
-            Cmp::Le => self.py_cmp(other)? != Ordering::Greater,
-            Cmp::Gt => other.py_cmp(self)? == Ordering::Less,
-            Cmp::Ge => other.py_cmp(self)? != Ordering::Greater,
+            Cmp::Le => self.py_cmp(other).map_err(|e| op.say(e))? != Ordering::Greater,
+            Cmp::Gt => other.py_cmp(self).map_err(|e| op.say(e))? == Ordering::Less,
+            Cmp::Ge => other.py_cmp(self).map_err(|e| op.say(e))? != Ordering::Greater,
         })
     }
     fn py_cmp(&self, other: &Value) -> Res<Ordering> {
@@ -4116,6 +4172,8 @@ pub fn modulo_text(template: &str, value: &Value) -> Res<Str> {
         Value::List(_) | Value::Bytes(_) => (vec![value.clone()], None, true),
         _ => (vec![value.clone()], None, false),
     };
+    let row = if let (Value::Obj(_), Value::Dict(row)) = (value, by_names(value)) { Some(row) } else { None };
+    let (mapping, spare) = (mapping.or(row.as_ref()), spare || row.is_some());
     logging::render(template, &values, mapping, spare, false).map(Str::from)
 }
 
@@ -4129,12 +4187,21 @@ pub fn modulo_bytes(template: &Bytes, value: &Value) -> Res<Bytes> {
     logging::percent_bytes(template, &values, spare).map(Bytes::from)
 }
 
+/// A value's type as the messages of operators name it
+fn operand_name(value: &Value) -> String {
+    match value {
+        Value::Obj(v) if v.class_name().starts_with("sqlite3.") => v.class_name().to_string(),
+        _ => class_name(value).to_string(),
+    }
+}
+
 fn bad_operands(op: &str, left: &Value, right: &Value) -> Exc {
-    let (a, b) = (class_name(left), class_name(right));
+    let (a, b) = (operand_name(left), operand_name(right));
     let op = if op == "**" { "** or pow()" } else { op };
     let text = match (op, left) {
         ("+", Value::Str(_)) => format!("can only concatenate str (not \"{b}\") to str"),
         ("+", Value::Bytes(_)) => format!("can't concat {b} to bytes"),
+        ("+", Value::List(_) | Value::Tuple(_)) => format!("can only concatenate {a} (not \"{b}\") to {a}"),
         _ => format!("unsupported operand type(s) for {op}: '{a}' and '{b}'"),
     };
     Exc::new("TypeError", &text)
@@ -4183,7 +4250,7 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::Dict(v), "most_common") => v.most_common(bound(0)?)?.into_value(),
         (Value::Dict(v), "elements") => Value::Iter(v.elements()?),
         (Value::Dict(v), "total") => v.total()?,
-        (Value::Dict(v), "update") => match arg(0)? {
+        (Value::Dict(v), "update") => match by_names(&arg(0)?) {
             Value::Dict(other) => v.update(other.items()).to_value(),
             other => return wrong_type("dict", &other),
         },
@@ -4888,6 +4955,15 @@ fn pick_by<T: Py, K: Py>(items: impl Iterator<Item = T>, mut key: impl FnMut(T) 
 fn not_empty<T>(name: &str, found: Option<T>) -> Res<T> {
     found.ok_or_else(|| Exc::new("ValueError", &format!("{name}() iterable argument is empty")))
 }
+/// What `max` or `min` was given with a `*`: a single value would be looked
+/// into instead
+pub fn several<T>(items: Vec<T>, name: &str) -> Res<Vec<T>> {
+    match items.len() {
+        0 => Err(Exc::new("TypeError", &format!("{name} expected at least 1 argument, got 0"))),
+        1 => cannot(&format!("* in {name}() where it gives a single value")),
+        _ => Ok(items),
+    }
+}
 pub fn min_opt<T: Py>(items: impl Iterator<Item = T>) -> Res<Option<T>> {
     pick(items, Cmp::Lt)
 }
@@ -4969,10 +5045,22 @@ pub fn unpack<T: Py>(items: impl Iterator<Item = T>, count: usize) -> Res<std::v
     Ok(items.into_iter())
 }
 
+/// A row of a database as the dictionary it is for `**` and `update`, though
+/// a loop over it gives its values. Anything else stays as it is
+pub fn by_names(value: &Value) -> Value {
+    match value {
+        Value::Obj(row) if row.classes().first() == Some(&"sqlite3.Row") => row.call("as a dict", Vec::new()).unwrap_or(Value::None),
+        _ => value.clone(),
+    }
+}
+
 /// `dict(value)` for a value of unknown type: a dictionary, or things holding two each
 pub fn dict_from(value: &Value) -> Res<Dict<Value, Value>> {
     if let Value::Dict(dict) = value {
         return Ok(Dict::collect(dict.items()));
+    }
+    if let Value::Dict(row) = by_names(value) {
+        return Ok(row);
     }
     let mut entries = Vec::new();
     for (at, item) in value.iter()?.enumerate() {

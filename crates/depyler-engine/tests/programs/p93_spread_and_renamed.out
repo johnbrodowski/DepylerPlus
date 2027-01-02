@@ -1,0 +1,7 @@
+1 2 4 3 05x
+3-4-end
+Replacement index 2 out of range for positional args tuple
+b.txt False one
+b.txt two
+c.txt ['c.txt']
+FileNotFoundError 2

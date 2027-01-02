@@ -35,7 +35,8 @@ fn support(program: &str) -> String {
     let folders = if program.contains("py::folders::") { inner("folders", include_str!("../runtime/folders.rs")) } else { String::new() };
     let process = if program.contains("py::process::") { inner("process", include_str!("../runtime/process.rs")) } else { String::new() };
     let system = if program.contains("py::system::") { inner("system", include_str!("../runtime/system.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}{dates}{chance}{folders}{process}{system}}}\n")
+    let sqlite = if program.contains("py::sqlite::") { inner("sqlite", include_str!("../runtime/sqlite.rs")) } else { String::new() };
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}{dates}{chance}{folders}{process}{system}{sqlite}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`

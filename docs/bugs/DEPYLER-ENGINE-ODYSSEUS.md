@@ -222,6 +222,27 @@ next ones were a list of modules used as values and `__file__` of `src/containme
 Among the scripts that need only Python's own library, the largest stop is `sqlite3`, with 8
 scripts. 6 of those also use `urllib`.
 
+## After the database, 2027-01-02
+
+With [`sqlite3`](DEPYLER-ENGINE-SQLITE.md), 22 of 116 convert and compile, up from 20. The new ones are
+`build_historical_harness_queue.py` (334 lines) and `manage_sft_fixture_state.py` (283 lines).
+
+Both were compared with Python on made-up files and databases, some of them damaged. What they
+print, the files they write and what is in the databases afterwards were compared:
+
+| Script | Command lines | The same |
+|--------|------:|------:|
+| `build_historical_harness_queue.py` | 433 | 406 |
+| `manage_sft_fixture_state.py` | 437 | 436 |
+
+In the other 28, all on damaged input, both versions stop with an error, but the messages
+differ, as in `'int' object has no attribute 'get'` and `expected dict, got int`. No converter fault was
+found. The time of day was left out of the comparison.
+
+One script still stops at `sqlite3`: `hv2_sqlite_contention.py` bases a class of its own on
+`sqlite3.Connection`. Most of the others that used it stop next at
+`urllib.request.Request`, and the rest at `cryptography`, `httpx` or one of the app's own modules.
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built

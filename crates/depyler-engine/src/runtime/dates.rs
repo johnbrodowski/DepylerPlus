@@ -741,6 +741,9 @@ impl Object for DateTime {
     fn call(&self, name: &str, args: Vec<Value>) -> Res<Value> {
         match (name, args.as_slice()) {
             ("isoformat", []) => Ok(Value::Str(self.isoformat())),
+            ("isoformat", [Value::Str(between)]) if between.chars().count() == 1 => {
+                self.iso(between.chars().next().unwrap_or('T'), "auto").map(Value::Str)
+            }
             ("strftime", [Value::Str(format)]) => self.strftime(format).map(Value::Str),
             ("weekday", []) => Ok(Value::Int(self.weekday())),
             ("timestamp", []) if !self.date_only => self.timestamp().map(Value::Float),

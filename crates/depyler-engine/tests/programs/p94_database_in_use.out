@@ -1,0 +1,22 @@
+'NoneType' object does not support the context manager protocol
+[1, 2] x
+[2, 3] xx
+1 2
+UNIQUE constraint failed: t.n 2067 SQLITE_CONSTRAINT_UNIQUE
+(2,)
+Cannot operate on a closed cursor.
+'ProgrammingError' object has no attribute 'sqlite_errorcode'
+(1, 'open')
+('a', 'b')
+True True False True False True
+'>=' not supported between instances of 'int' and 'str'
+'>' not supported between instances of 'int' and 'str'
+'<=' not supported between instances of 'int' and 'str'
+'>' not supported between instances of 'str' and 'int'
+'<' not supported between instances of 'str' and 'int'
+zz 2 0
+True True False
+(3, 'red', b'xy')
+None
+execute() argument 1 must be str, not None
+Cannot operate on a closed database.
