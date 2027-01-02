@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **117 of 117** engine tests pass. Most convert a Python program, compile it, and
+- **118 of 118** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -30,8 +30,8 @@ the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
 program is refused. Of its 116 scripts that run on their own, 20 convert and
-compile. Four of them match Python on made-up files, in 81 command lines, and
-the other sixteen have not been run. See
+compile. Eight of them match Python on made-up files, in 405 command lines, and
+the other twelve have not been run. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What does not work

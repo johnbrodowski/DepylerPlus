@@ -23,6 +23,17 @@ Python 3.12, and the full tests were run once at the end.
 Test: `p87_computer_and_copies`. A wider check of `guess_type` on 1,126 file endings also gave
 what Python gives.
 
+## Found by running the scripts
+
+- A path whose type is only known while running lacked `is_symlink`, `is_absolute`, `as_posix`,
+  `expanduser`, `parts`, `relative_to`, `is_relative_to`, `write_bytes`, `rmdir` and `symlink_to`:
+  the program stopped there. Fixed (`runtime/files.rs`).
+- On Windows, starting a program in a folder that does not exist gave `WinError 3`, where Python
+  gives `WinError 2`. Fixed (`runtime/process.rs`).
+- `Path("nul").exists()` was `False` on Windows, where Python says `True`. Fixed.
+
+Test: `p88_paths_of_any_type`.
+
 ## Not checked
 
 - Making a symbolic link that works. The computer used has no right to make one, so only the

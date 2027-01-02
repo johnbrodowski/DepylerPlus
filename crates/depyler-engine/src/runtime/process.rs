@@ -103,7 +103,8 @@ impl Object for Completed {
 
 /// Why the program could not be started, as Python words it
 fn not_started(err: &std::io::Error, program: &Str) -> Exc {
-    if cfg!(windows) && err.raw_os_error().is_none() && err.kind() == std::io::ErrorKind::NotFound {
+    // Python has Windows look for the program, which says the same of a folder that is not there
+    if cfg!(windows) && matches!(err.raw_os_error(), None | Some(3)) && err.kind() == std::io::ErrorKind::NotFound {
         let words = Value::Str(s("The system cannot find the file specified"));
         return Exc::with_args("OSError", vec![Value::Int(2), words, Value::None, Value::Int(2), Value::None]);
     }
