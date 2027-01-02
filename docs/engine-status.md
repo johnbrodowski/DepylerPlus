@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **125 of 125** engine tests pass. Most convert a Python program, compile it, and
+- **132 of 132** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -29,8 +29,8 @@ Scripts 1, 3 and 6 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenU
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
-program is refused. Of its 116 scripts that run on their own, 22 convert and
-compile. All 22 were compared with Python on made-up files and databases: 1,879 of 1,918 command
+program is refused. Of its 116 scripts that run on their own, 30 convert and
+compile. The 8 newest, which make web requests, have not been run yet. The other 22 were compared with Python on made-up files and databases: 1,879 of 1,918 command
 lines match, and in the other 39, on damaged input, both stop with differently
 worded errors. Whole numbers over 64 bits were left out of the random input. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
@@ -48,7 +48,10 @@ These matter most, because nothing warns you.
 | `-5.0 // float('inf')`, and `divmod` with infinity | Gives `nan` |
 | `/`, and comparing a whole number with a float, above 2^53 | Slightly wrong |
 | `math.floor` and `math.ceil` of a whole number above 2^53 whose type is only known while running | Slightly wrong |
-| `functools.lru_cache` and `cache` | Ignored, so the function runs every time |
+| A function with `lru_cache` or `cache`, called both as `f(1)` and as `f(n=1)` | Counts these as one call, where Python runs the function for each |
+| A function given to a function with `cache`, as in `apply(double, 2)` | Counts as a new one each time, so the cache never helps and keeps growing |
+| An object whose class has its own `__eq__`, beside a value of another type, as in `Money(3) == 3` | Says False without asking `__eq__` |
+| `int(x)`, `len(x)` or `x + "a"` where `x` turns out to be `None` | The right exception, with another text |
 | `raise ValueError(*parts)` | The parts arrive as one value |
 | Printing a `range` whose type is only known while running | Prints as a tuple |
 | An import that fails where nothing in the program catches `ImportError` | Counts as having worked, where Python stops |
@@ -80,8 +83,10 @@ socket held only by a loop variable can close early.
   while running.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
 - `|` between a dict read from JSON and another dict.
-- A set, or an object that has no hash, used as a key or set member: Python's
-  `TypeError` cannot be caught. (For a list, dict or deque it can.)
+- A set used as a key or set member: Python's `TypeError` cannot be caught. (For a list, dict, deque or an
+  object that has no hash it can.) Given to a function with `cache`, a set is accepted, where Python raises.
+- An object of a `class S(str)` in a place for any value or for a `str`: its text methods, `+` and `<`.
+- A method of an enum's own, called on a member whose type is only known while running.
 - `csv.writer` kept in a name that held something else before.
 - `%` on bytes with names, as in `b"%(a)s"`.
 - An unsigned 64-bit field of 2^63 or more, read with `struct`.
@@ -115,7 +120,10 @@ socket held only by a loop variable can close early.
   and `e.__class__` does too.
 - **Calls with `*`:** `zip(*rows)`, `range(*r)`, `sum(*r)`, `os.path.join(*parts)`, `f(*row)` and `f(**row)` for a function with fixed parameters. `max` and `min` take one.
 - **`sqlite3`:** `create_function`, `register_adapter`, `Binary`, `detect_types`, `backup`, `del db`, `with db, other:`, a class based on `sqlite3.Connection`, a class with `__conform__`, and a `sqlite3.Row` where the program says `dict` or `tuple`, which stops when it runs. What works is in [the note](bugs/DEPYLER-ENGINE-SQLITE.md).
-- **Library:** `urllib`, `gzip`, `subprocess.Popen`, `os.execv` on Windows, `hmac`, `pickle.loads`,
+- **Enums:** a text or number enum with its own `__eq__`, `__lt__`, `__bool__`, `__len__`, `__hash__` or `__format__`, and an enum based on another one.
+- **Caches:** `cache_info`, `cache_clear`, and a size for `lru_cache` that is not written as a number.
+- **`urllib`:** `urlretrieve`, `install_opener`, `context=`, handlers other than `ProxyHandler`, `file:`, `ftp:` and `data:` addresses, host names that are not plain ASCII, `encoding=`, and data to send that is not `bytes`. What works is in [the note](bugs/DEPYLER-ENGINE-WEB.md).
+- **Library:** `gzip`, `subprocess.Popen`, `os.execv` on Windows, `hmac`, `pickle.loads`,
   `copy.deepcopy`, `io.StringIO`, `Decimal`, `statistics`, `zlib.crc32`,
   `contextlib.contextmanager`, `int.from_bytes`, `io.BytesIO`, `dataclasses.asdict`,
   `os.walk`, a `hashlib`

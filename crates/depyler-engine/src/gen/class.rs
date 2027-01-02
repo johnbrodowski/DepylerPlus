@@ -57,6 +57,7 @@ impl Gen {
             globals: Default::default(),
             nested: Default::default(),
             asked: HashSet::new(),
+            remembers: None,
         };
         let id = self.m.funcs.len();
         self.m.funcs.push(stub);
@@ -232,7 +233,7 @@ impl Gen {
                 after.into_iter().find_map(|k| self.own_method(k, f.attr.as_str()))
             }
             held => {
-                let closes = |ty: &Ty| matches!(ty, Ty::Native("file" | "binary file" | "socket" | "sqlite connection" | "sqlite cursor"));
+                let closes = |ty: &Ty| matches!(ty, Ty::Native("file" | "binary file" | "socket" | "sqlite connection" | "sqlite cursor" | "web response"));
                 let ty = self.own_field(class, me, held).map(|name| self.field_type(class, name));
                 return f.attr.as_str() == "close" && c.args.is_empty() && ty.is_some_and(|ty| match &ty {
                     Ty::Opt(inner) => closes(inner),
@@ -391,6 +392,7 @@ impl Gen {
             head.insert(0, "&self".to_string());
         }
         let ret = self.rust(&self.fact(&(Slot::Return, id, String::new())));
+        let body = self.remembering(id, &ret, body)?;
         Ok(format!("pub fn {}({}) -> py::Res<{ret}> {{\n{body}}}\n", self.impl_fn(id), head.join(", ")))
     }
 
@@ -840,6 +842,10 @@ impl Gen {
             self.with_inner(c, made)
         });
         let hash = by_class(family, |c| self.with_inner(c, self.hash_of(c)));
+        let hashless = match family.iter().any(|c| self.unhashable(*c)) {
+            true => format!("fn obj_unhashable(&self) -> bool {{\n{}\n}}\n", by_class(family, |c| self.unhashable(c).to_string())),
+            false => String::new(),
+        };
         let order = by_class(family, |c| self.order_of(c));
         let rich = by_class(family, |c| self.rich_of(c));
         let compares = by_class(family, |c| self.compares(c).to_string());
@@ -894,7 +900,7 @@ impl Gen {
              fn obj_hash(&self) -> u64 {{\n{hash}\n}}\n\
              fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n\
              fn obj_rich(&self, op: py::Cmp, other: &Self) -> Option<py::Res<bool>> {{\nlet _ = other;\n{rich}\n}}\n\
-             fn obj_compares(&self) -> bool {{\n{compares}\n}}\n{args}"
+             fn obj_compares(&self) -> bool {{\n{compares}\n}}\n{hashless}{args}"
         );
         if family.iter().any(|c| self.method(*c, "__format__").is_some()) {
             let format = by_class(family, |c| match self.method(c, "__format__") {
@@ -1028,6 +1034,12 @@ impl Gen {
         Ok(out)
     }
 
+    /// Whether the members of an enum are numbers or texts as well
+    pub fn also_plain(&self, class: usize) -> bool {
+        let c = self.class(class);
+        c.is_enum && (c.int_enum || c.builtin_base.is_some())
+    }
+
     /// Teach the types of enum values before anything reads them
     pub fn learn_enum(&mut self, class: usize) {
         let _ = self.enum_values(class);
@@ -1038,53 +1050,113 @@ impl Gen {
         let shown = self.class(class).name.clone();
         let kind = crate::link::identity(&shown);
         let members = self.enum_values(class)?;
+        // a second name for a value is another name for the first member
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        let mut first: Vec<(String, String)> = Vec::new();
+        for (n, v) in members.clone() {
+            match first.iter().find(|(_, w)| *w == v) {
+                Some((one, _)) => aliases.push((n, one.clone())),
+                None => first.push((n, v)),
+            }
+        }
+        let all: Vec<String> = members.iter().map(|(n, _)| format!("({n:?}, {name}::{})", ident(n))).collect();
+        let members = first;
         let variants: Vec<String> = members.iter().map(|(n, _)| ident(n)).collect();
         let value = self.rust(&self.fact(&(Slot::Attr, class, "value".to_string())));
         let arms = |f: &dyn Fn(&str, &str) -> String| members.iter().map(|(n, v)| f(n, v)).collect::<String>();
         let names = arms(&|n, _| format!("{name}::{} => py::s({n:?}),\n", ident(n)));
         let values = arms(&|n, v| format!("{name}::{} => {v},\n", ident(n)));
-        let by_name = arms(&|n, _| format!("{n:?} => Ok({name}::{}),\n", ident(n)));
+        let mut by_name = arms(&|n, _| format!("{n:?} => Ok({name}::{}),\n", ident(n)));
+        let mut others = String::new();
+        for (n, one) in &aliases {
+            by_name.push_str(&format!("{n:?} => Ok({name}::{}),\n", ident(one)));
+            others.push_str(&format!("#[allow(non_upper_case_globals)]\npub const {}: {name} = {name}::{};\n", ident(n), ident(one)));
+        }
         let mut inherent = format!(
             "pub fn all() -> Vec<{name}> {{\nvec![{}]\n}}\n\
+             pub fn members() -> Vec<(&'static str, {name})> {{\nvec![{all}]\n}}\n\
              pub fn name(&self) -> py::Str {{\nmatch *self {{\n{names}}}\n}}\n\
              pub fn value(&self) -> {value} {{\nmatch *self {{\n{values}}}\n}}\n\
              pub fn by_name(name: &py::Str) -> py::Res<{name}> {{\nmatch &**name {{\n{by_name}_ => Err(py::Exc::with_args(\"KeyError\", vec![py::value(name)])),\n}}\n}}\n\
              pub fn by_value(value: &{value}) -> py::Res<{name}> {{\n{name}::all().into_iter().find(|m| py::eq(&m.value(), value)).ok_or_else(|| py::Exc::new(\"ValueError\", &format!(\"{{}} is not a valid {shown}\", py::Py::repr(value))))\n}}\n",
-            variants.iter().map(|v| format!("{name}::{v}")).collect::<Vec<_>>().join(", ")
+            variants.iter().map(|v| format!("{name}::{v}")).collect::<Vec<_>>().join(", "),
+            all = all.join(", ")
         );
+        inherent.push_str(&others);
         let methods: Vec<(String, usize)> = self.class(class).methods.clone();
+        let both = self.also_plain(class);
+        for (n, id) in &methods {
+            let own = ["__eq__", "__lt__", "__le__", "__gt__", "__ge__", "__bool__", "__len__", "__hash__", "__format__"];
+            if own.contains(&n.as_str()) && (both || n == "__format__" || n == "__eq__") {
+                return no(self.m.funcs[*id].offset, format!("class {shown}: an enum with its own {n}"));
+            }
+        }
+        // `__str__ = str.__str__` shows the value
+        let mut shows = Vec::new();
+        for (n, v, _) in self.class(class).attrs.clone() {
+            let from = crate::model::dotted(v).unwrap_or_default();
+            match (n.as_str(), from.as_str()) {
+                ("__str__" | "__repr__", "str.__str__" | "int.__str__" | "int.__repr__" | "str.__repr__") if both => shows.push((n, from)),
+                ("__str__" | "__repr__" | "__format__" | "__eq__" | "__hash__" | "__lt__", _) => return no(at(v), format!("class {shown}: an enum whose {n} is set to this")),
+                _ => {}
+            }
+        }
+        let shown_by = |n: &str| {
+            let from = &shows.iter().find(|(m, _)| m == n)?.1;
+            Some(format!("py::Py::{}(&self.value())", if from == "str.__str__" { "py_str" } else { "repr" }))
+        };
         for (_, id) in methods {
             inherent.push_str(&self.method_code(id)?);
         }
         let repr = match self.ask(class, "__repr__") {
             Some(call) => format!("py::Py::py_str(&{call})"),
+            None if shown_by("__repr__").is_some() => shown_by("__repr__").unwrap_or_default(),
             None => format!("format!(\"<{shown}.{{}}: {{}}>\", py::Py::py_str(&self.name()), py::Py::repr(&self.value()))"),
         };
         let text = match self.ask(class, "__str__") {
             Some(call) => format!("py::Py::py_str(&{call})"),
+            None if shown_by("__str__").is_some() => shown_by("__str__").unwrap_or_default(),
             None if self.class(class).int_enum => "py::Py::py_str(&self.value())".to_string(),
             None => format!("format!(\"{shown}.{{}}\", py::Py::py_str(&self.name()))"),
         };
-        let order = if self.class(class).int_enum {
+        let order = if self.also_plain(class) {
             "py::Py::py_cmp(&self.value(), &other.value())".to_string()
         } else {
             format!("Err(py::Exc::new(\"TypeError\", \"'<' not supported between instances of '{shown}' and '{shown}'\"))")
         };
+        let format = match self.class(class).int_enum {
+            true => "if spec.is_empty() {\nreturn Ok(self.obj_str());\n}\npy::Py::py_format(&self.value(), spec)",
+            false => "py::Py::py_format(&py::Str::from(self.obj_str()), spec)",
+        };
         // a member that is also a number or a text is stored as that
-        let plain = match self.class(class).int_enum || self.class(class).builtin_base.is_some() {
-            true => format!("fn call(&self, name: &str, _args: Vec<py::Value>) -> py::Res<py::Value> {{\nmatch name {{\n\"as plain data\" => Ok(py::value(&self.value())),\n_ => Err(py::no_attribute({shown:?}, name)),\n}}\n}}\n"),
+        let base = self.class(class).builtin_base.clone();
+        if let Some(base) = &base {
+            let held = self.fact(&(Slot::Attr, class, "value".to_string()));
+            let fits = matches!((base.as_str(), &held), ("str", Ty::Str) | ("int", Ty::Int));
+            if !fits && !members.is_empty() {
+                return no(0, format!("class {shown}: an enum based on {base} whose values are of another type"));
+            }
+            inherent.push_str(&format!("pub fn {}(&self) -> py::Plain<{value}> {{\npy::Plain(self.value())\n}}\n", self.inner_fn(class, base)));
+        }
+        let hash = if both { "py::Py::py_hash(&self.value())" } else { "*self as u64" };
+        let own: String = self.class(class).methods.iter().map(|(n, _)| format!("{n:?} => py::cannot(\"calling a method of an enum on a value of unknown type\"),\n")).collect();
+        let kinds = if self.class(class).int_enum { ", \"IntEnum\", \"Enum\"" } else { ", \"Enum\"" };
+        let plain = match both {
+            true => format!("fn call(&self, name: &str, args: Vec<py::Value>) -> py::Res<py::Value> {{\nmatch name {{\n\"as plain data\" => Ok(py::value(&self.value())),\n{own}_ => py::call(&py::value(&self.value()), name, args),\n}}\n}}\n\
+                 fn obj_truthy(&self) -> bool {{\npy::Py::truthy(&self.value())\n}}\nfn plain(&self) -> Option<py::Value> {{\nSome(py::value(&self.value()))\n}}\n"),
             false => String::new(),
         };
         Ok(format!(
             "#[allow(non_camel_case_types)]\n#[derive(Clone, Copy, PartialEq, Eq, Hash)]\npub enum {name} {{\n{},\n}}\nimpl {name} {{\n{inherent}}}\n\
              impl py::Object for {name} {{\n\
              fn class_name(&self) -> &'static str {{\n{shown:?}\n}}\n\
-             fn classes(&self) -> &'static [&'static str] {{\n&[{kind:?}]\n}}\n\
+             fn classes(&self) -> &'static [&'static str] {{\n&[{kind:?}{kinds}]\n}}\n\
              fn address(&self) -> usize {{\n*self as usize + 1\n}}\n\
              fn obj_repr(&self) -> String {{\n{repr}\n}}\n\
              fn obj_str(&self) -> String {{\n{text}\n}}\n\
+             fn obj_format(&self, spec: &str) -> py::Res<String> {{\nuse py::Object;\n{format}\n}}\n\
              fn obj_eq(&self, other: &Self) -> bool {{\nself == other\n}}\n\
-             fn obj_hash(&self) -> u64 {{\n*self as u64\n}}\n\
+             fn obj_hash(&self) -> u64 {{\n{hash}\n}}\n\
              fn obj_cmp(&self, other: &Self) -> py::Res<std::cmp::Ordering> {{\nlet _ = other;\n{order}\n}}\n\
              fn attr(&self, name: &str) -> py::Res<py::Value> {{\nmatch name {{\n\"name\" => Ok(py::value(&self.name())),\n\"value\" => Ok(py::value(&self.value())),\n_ => Err(py::no_attribute({shown:?}, name)),\n}}\n}}\n{plain}\
              }}\n",

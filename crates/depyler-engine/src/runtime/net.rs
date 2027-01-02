@@ -317,7 +317,7 @@ fn errno(code: i32) -> i64 {
 }
 
 /// The exception CPython raises for an error number from a socket call
-fn failure(code: i32) -> Exc {
+pub fn failure(code: i32) -> Exc {
     let text = Value::Str(Str::from(words(code)));
     let number = Value::Int(errno(code));
     let args = if cfg!(windows) { vec![number, text, Value::None, Value::Int(code.into()), Value::None] } else { vec![number, text] };
@@ -336,7 +336,7 @@ fn checked(result: i32) -> Res<()> {
     }
 }
 
-fn timed_out() -> Exc {
+pub fn timed_out() -> Exc {
     Exc::new("TimeoutError", "timed out")
 }
 
@@ -346,7 +346,7 @@ fn would_block(code: i32) -> bool {
 }
 
 /// `socket.gaierror`
-fn unknown_host(error: &std::io::Error) -> Exc {
+pub fn unknown_host(error: &std::io::Error) -> Exc {
     let (code, text) = match error.raw_os_error() {
         Some(code) => (i64::from(code), "getaddrinfo failed".to_string()),
         None => {

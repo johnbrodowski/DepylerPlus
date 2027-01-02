@@ -74,6 +74,19 @@ pub struct Func {
     /// Names it does not trust to be of a type, as in `isinstance(x, dict)`,
     /// and that type
     pub asked: HashSet<(String, String)>,
+    /// What it gave before is given again
+    pub remembers: Option<Remembers>,
+}
+
+/// `lru_cache` and `cached_property`
+#[derive(Clone, Copy)]
+pub struct Remembers {
+    /// How many answers are kept; `None` for all
+    pub most: Option<usize>,
+    /// Whether `1` and `1.0` are told apart
+    pub typed: bool,
+    /// A `cached_property`, whose answer is an attribute of the object
+    pub on_object: bool,
 }
 
 /// How one function uses one of its own names
@@ -690,6 +703,7 @@ impl Model {
             globals: HashSet::new(),
             nested: HashMap::new(),
             asked: w.asked,
+            remembers: None,
         });
         for u in w.uses {
             if u.set && w.globals.contains(&u.name) {
@@ -734,6 +748,7 @@ impl Model {
                 let returns = f.returns.as_deref();
                 let start = f.range.start().into();
                 let id = self.func(FnKind::Plain, f.name.as_str(), None, Some(owner), Some(&f.args), &f.body, returns, start)?;
+                self.funcs[id].remembers = self.remembers(&f.decorator_list)?;
                 self.by_node.insert(def as *const Stmt as usize, id);
                 // a decorator gives the name whatever it returns, so the name
                 // is a variable like any other
@@ -1246,13 +1261,48 @@ impl Model {
         Ok(DataOpts { frozen: on("frozen", true), order: on("order", true), no_eq: on("eq", false), unsafe_hash: on("unsafe_hash", true) })
     }
 
+    /// Whether one of the decorators keeps what the function gives
+    fn remembers(&self, decorators: &[Expr]) -> R<Option<Remembers>> {
+        for d in decorators {
+            let (callee, call) = match d {
+                Expr::Call(c) => (&*c.func, Some(c)),
+                other => (other, None),
+            };
+            let most = match self.full_name(callee).as_str() {
+                "functools.cached_property" | "functools.cache" => None,
+                "functools.lru_cache" => Some(128),
+                _ => continue,
+            };
+            let on_object = self.full_name(callee) == "functools.cached_property";
+            let mut made = Remembers { most, typed: false, on_object };
+            let Some(call) = call else { return Ok(Some(made)) };
+            let named = call.keywords.iter().map(|k| (k.arg.as_ref().map_or("**", |a| a.as_str()), &k.value));
+            for (name, value) in ["maxsize", "typed"].into_iter().zip(&call.args).chain(named) {
+                let Expr::Constant(c) = value else { return no(at(value), "lru_cache() with a size that is worked out") };
+                match (name, &c.value) {
+                    ("maxsize", Constant::None) => made.most = None,
+                    ("maxsize", Constant::Int(n)) => made.most = Some(n.to_string().parse().unwrap_or(usize::MAX)),
+                    ("typed", Constant::Bool(typed)) => made.typed = *typed,
+                    _ => return no(at(value), "these arguments for lru_cache()"),
+                }
+            }
+            if most.is_none() || call.args.len() > 2 {
+                return no(at(d), "a cache made with these arguments");
+            }
+            return Ok(Some(made));
+        }
+        Ok(None)
+    }
+
     fn method_def(&mut self, class: usize, name: &str, f: &'static ast::StmtFunctionDef) -> R<()> {
         let mut kind = FnKind::Method;
         for d in &f.decorator_list {
             if dotted(d).is_some_and(|d| d.ends_with("abstractmethod")) {
                 self.abstract_next = true;
             }
-            kind = match dotted(d).unwrap_or_default().rsplit('.').next().unwrap_or("") {
+            let called = self.full_name(d);
+            let written = dotted(d).unwrap_or_default();
+            kind = match if called == "functools.cached_property" { "property" } else { written.rsplit('.').next().unwrap_or("") } {
                 "staticmethod" => FnKind::Static,
                 "classmethod" => FnKind::ClassMethod,
                 "property" | "cached_property" => FnKind::Property,
@@ -1263,6 +1313,7 @@ impl Model {
         }
         let start = f.range.start().into();
         let id = self.func(kind, name, Some(class), None, Some(&f.args), &f.body, f.returns.as_deref(), start)?;
+        self.funcs[id].remembers = self.remembers(&f.decorator_list)?;
         // `with` gives these what it has; their annotations are only hints
         if name == "__exit__" {
             let params = &mut self.funcs[id].params;

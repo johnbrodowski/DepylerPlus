@@ -276,6 +276,8 @@ impl Gen {
             "subprocess" => self.process(name, &g)?,
             "socket" | "select" => self.network(path, &g)?,
             "sqlite3" => self.sqlite(path, &g)?,
+            "urllib.parse" => self.addresses(path, &g)?,
+            "urllib.request" => self.web(path, &g)?,
             "threading" | "threading.Thread" | "queue" | "socketserver" => self.threading(path, &g)?,
             _ => self.other_module(path, &g, whole)?,
         };
@@ -395,6 +397,8 @@ impl Gen {
                             let made = self.coerce(made, &Ty::Int)?;
                             return Ok(Some(atom(format!("py::own_hash({})", typed(&made)), Ty::Int)));
                         }
+                        let ty = e.ty.clone();
+                        let e = self.as_key(e, &ty);
                         atom(format!("py::hash({})", typed_ref(&e)), Ty::Int)
                     }
                     Ty::Any => {
@@ -1048,6 +1052,10 @@ impl Gen {
             }
             "load" => {
                 let file = self.arg(g.need(0)?, &FILE)?;
+                if self.full(&file.ty) == super::web::RESPONSE {
+                    let text = self.up(&format!("{}.read(None)", file.head()));
+                    return Ok(Some(atom(self.up(&format!("py::json::loads_bytes(&{text})")), Ty::Any)));
+                }
                 let file = if self.full(&file.ty) == Ty::Native("binary file") { file } else { self.coerce(file, &FILE)? };
                 atom(self.up(&format!("py::json::load({})", file.by_ref())), Ty::Any)
             }
@@ -1590,6 +1598,7 @@ impl Gen {
     pub(super) fn as_sequence(&self, e: E) -> E {
         match self.t.see(&e.ty) {
             Ty::Native("path parents") => atom(format!("{}.all()", e.head()), Ty::VTuple(Box::new(PATH))),
+            Ty::Native("url parts") => atom(format!("{}.all()", e.head()), Ty::VTuple(Box::new(Ty::Str))),
             _ => e,
         }
     }
@@ -1616,6 +1625,7 @@ impl Gen {
             (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
             (Ty::Native(kind @ ("thread" | "server")), _) => return self.threading_attribute(obj, kind, name),
+            (Ty::Native(kind @ ("url parts" | "web request" | "web response" | "web headers" | "web opener")), _) => return self.web_attribute(obj, kind, name),
             (Ty::Native("sqlite connection" | "sqlite cursor"), _) => return self.sqlite_attribute(obj, name),
             (Ty::Native("hash"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("hash"), "digest_size" | "block_size") => atom(format!("{head}.{name}()"), Ty::Int),
@@ -1691,6 +1701,7 @@ impl Gen {
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
             Ty::Native("socket") => self.socket_method(&obj, name, &g)?,
+            Ty::Native(kind @ ("url parts" | "web request" | "web response" | "web headers" | "web opener")) => self.web_method(&obj, kind, name, &g)?,
             Ty::Native("sqlite connection" | "sqlite cursor") => self.sqlite_method(&obj, name, &g)?,
             Ty::Native(kind @ ("thread" | "lock" | "event" | "queue" | "server" | "stream")) => self.threading_method(&obj, kind, name, &g)?,
             Ty::Float if name == "is_integer" => Some(atom(format!("({}.fract() == 0.0)", obj.head()), Ty::Bool)),

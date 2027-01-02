@@ -259,7 +259,7 @@ impl Gen {
             "sqlite3.Row" => Some("sqlite3.Row"),
             "sqlite3.Connection" => Some("sqlite3.Connection"),
             "sqlite3.Cursor" => Some("sqlite3.Cursor"),
-            _ => super::net::exception_name(&p),
+            _ => super::net::exception_name(&p).or_else(|| super::web::CLASSES.iter().find(|(full, ..)| *full == p).map(|(_, class, _)| *class)),
         });
         let short = second.unwrap_or_else(|| alias.unwrap_or_else(|| name.rsplit('.').next().unwrap_or(""))).to_string();
         let short = if short == "deque" { "collections.deque".to_string() } else { short };
@@ -299,6 +299,9 @@ impl Gen {
                     (_, "object") | (Ty::Bool, "int" | "bool") | (Ty::Int, "int") | (Ty::Float, "float") | (Ty::Str, "str") | (Ty::Bytes, "bytes") => true,
                     (Ty::List(_), "list") | (Ty::Dict(..), "dict") | (Ty::Set(_), "set") => true,
                     (Ty::Tuple(_) | Ty::VTuple(_), "tuple") | (Ty::Deque(_), "collections.deque") => true,
+                    (Ty::Native("url parts"), "tuple") => true,
+                    (Ty::Native("url parts"), _) => return Ok(format!("{}.is_called({short:?})", e.head())),
+                    (Ty::Native(_), _) if super::web::CLASSES.iter().any(|(_, class, ty)| *class == short && *ty == *known) => true,
                     (Ty::Native(n), _) => *n == short.to_lowercase().replace("sqlite3.", "sqlite "),
                     _ => false,
                 };

@@ -229,7 +229,7 @@ impl Gen {
     /// something, and Python keeps that open until the function ends, not just
     /// to the end of the block that last used it
     fn keeps_open(&self, name: &str) -> bool {
-        let sockets = self.threaded() || self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket.") || p == "sqlite3" || p.starts_with("sqlite3."));
+        let sockets = self.threaded() || self.m.imports.values().any(|p| p == "socket" || p.starts_with("socket.") || p == "sqlite3" || p.starts_with("sqlite3.") || p.starts_with("urllib"));
         sockets && !self.fact(&local(self.cx.func, name)).is_copy()
     }
 
@@ -427,6 +427,7 @@ impl Gen {
             }
             Ty::Ext(path) => self.layer_set(obj, &path, name, value, offset),
             Ty::Native(kind @ ("thread" | "server")) => self.set_threading(&obj.head(), kind, name, value, offset),
+            Ty::Native(kind @ ("web request" | "web opener")) => self.set_web(&obj, kind, name, value, offset),
             Ty::Native("sqlite connection" | "sqlite cursor") => self.set_sqlite(&obj, name, value, offset),
             other => self.no(offset, format!("setting an attribute on {}", self.show(&other))),
         }
@@ -1400,8 +1401,8 @@ impl Gen {
                 }
                 continue;
             }
-            if closing.is_some() && self.t.see(&made.ty) != Ty::Unknown {
-                return self.no(at(&item.context_expr), "contextlib.closing() on anything but a database connection or cursor");
+            if closing.is_some() && !matches!(self.t.see(&made.ty), Ty::Unknown | Ty::Native("web response")) {
+                return self.no(at(&item.context_expr), "contextlib.closing() on anything but a database connection or cursor or a web answer");
             }
             // `with path.open() as f` where the path's type is not followed
             let made = match (self.t.see(&made.ty), opened_binary(&item.context_expr)) {
@@ -1437,6 +1438,15 @@ impl Gen {
                     out.push_str(&format!("let {socket} = {};\nlet {closer} = py::net::Closer({socket}.clone());\n", made.own()));
                     if let Some(var) = &item.optional_vars {
                         out.push_str(&self.assign_to(var, E::place(socket, Ty::Native("socket")))?);
+                        out.push('\n');
+                    }
+                }
+                Ty::Native("web response") => {
+                    let (answer, closer) = (self.temp("answer"), self.temp("_closer"));
+                    let entered = if closing.is_none() { self.up(&format!("{answer}.entered()")) + ";\n" } else { String::new() };
+                    out.push_str(&format!("let {answer} = {};\n{entered}let {closer} = py::web::Closer({answer}.clone());\n", made.own()));
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::place(answer, Ty::Native("web response")))?);
                         out.push('\n');
                     }
                 }
@@ -1655,7 +1665,7 @@ impl Gen {
             Ty::Unknown => return Ok(String::new()),
             _ => return self.no(offset, format!("`del` of the attribute {name} on this value")),
         };
-        let Some(owner) = self.field(class, name).filter(|_| self.method(class, name).is_none()) else {
+        let Some(owner) = self.field(class, name).filter(|_| self.method(class, name).is_none_or(|id| self.keeps_on_object(id))) else {
             return self.no(offset, format!("`del` of {name}, which is not an attribute the object is given"));
         };
         if self.is_data(owner) {
@@ -1857,16 +1867,47 @@ impl Gen {
             }
         }
         let shape = self.rust(&ty);
-        let mut made = E::atom(format!("{{ {clones}std::rc::Rc::new({closure}) as {shape} }}"), ty);
+        let code = format!("{{ {clones}std::rc::Rc::new({closure}) as {shape} }}");
+        // the cache goes around what the decorators written below it made
+        let keep = |gen: &mut Gen, made: E, plain: bool| -> R<E> {
+            let Some(kept) = gen.m.funcs[id].remembers else { return Ok(made) };
+            let (params, ret) = match gen.full(&made.ty) {
+                Ty::Func(params, ret) => (params, ret),
+                Ty::Unknown => return Ok(made),
+                other => return gen.no(f.range.start().into(), format!("a cache around {}", gen.show(&other))),
+            };
+            let (code, shape) = (made.own(), gen.rust(&made.ty));
+            let names: Vec<String> = (0..params.len()).map(|i| format!("p{i}")).collect();
+            let head: Vec<String> = params.iter().zip(&names).map(|(t, n)| format!("{n}: {}", gen.rust(t))).collect();
+            let kinds: Vec<ParamKind> = gen.m.funcs[id].params.iter().map(|p| p.kind).collect();
+            let kind = |i: usize| kinds.get(i).filter(|_| plain).copied().unwrap_or(ParamKind::Normal);
+            let keys: Vec<String> = names.iter().enumerate().map(|(i, n)| Self::cache_key(&kind(i), n)).collect();
+            let (names, head, keys, ret) = (names.join(", "), head.join(", "), keys.join(", "), gen.rust(&ret));
+            let code = format!(
+                "{{ let (__made, __kept) = ({code}, py::Kept::<{ret}>::new({:?}));\nstd::rc::Rc::new(move |{head}| -> py::Res<{ret}> {{\n\
+                 let __asked = py::asked_all(vec![{keys}], {});\nif let Some(__done) = __kept.get(&__asked) {{ return Ok(__done); }}\n\
+                 let __done = __made({names})?;\n__kept.put(__asked, __done.clone());\nOk(__done)\n}}) as {shape} }}",
+                kept.most, kept.typed
+            );
+            Ok(E::atom(code, made.ty))
+        };
+        let mut made = E::atom(code, ty);
+        let mut plain = true;
         for dec in f.decorator_list.iter().rev() {
             let dname = match dec {
                 Expr::Call(c) => dotted(&c.func).unwrap_or_default(),
                 other => dotted(other).unwrap_or_default(),
             };
             let short = dname.rsplit('.').next().unwrap_or("");
-            if matches!(short, "wraps" | "lru_cache" | "cache" | "overload" | "abstractmethod" | "override" | "final" | "no_type_check") {
+            let callee = if let Expr::Call(c) = dec { &*c.func } else { dec };
+            if matches!(self.path(callee).as_deref(), Some("functools.lru_cache" | "functools.cache")) {
+                made = keep(self, made, plain)?;
                 continue;
             }
+            if matches!(short, "wraps" | "overload" | "abstractmethod" | "override" | "final" | "no_type_check") {
+                continue;
+            }
+            plain = false;
             let args = vec![Arg::done(made)];
             // a function called by name learns the types of what it is given
             made = if self.path(dec).is_some() || name_of(dec).is_some_and(|n| self.m.top_funcs.contains_key(n)) {
@@ -1877,6 +1918,60 @@ impl Gen {
             };
         }
         self.assign_name(&name, made, start(s), false)
+    }
+
+    /// Whether what the function gives becomes an attribute, as with `cached_property`
+    pub fn keeps_on_object(&self, id: usize) -> bool {
+        self.m.funcs[id].remembers.is_some_and(|kept| kept.on_object)
+    }
+
+    /// An argument as a cache tells it from others
+    fn cache_key(kind: &ParamKind, name: &str) -> String {
+        let how = if matches!(kind, ParamKind::Keywords) { "asked_named" } else { "asked" };
+        format!("py::{how}(&{name})?")
+    }
+
+    /// The body of a function that gives again what it gave before, if it is one
+    pub fn remembering(&mut self, id: usize, ret: &str, body: String) -> R<String> {
+        let Some(kept) = self.m.funcs[id].remembers else { return Ok(body) };
+        let class = self.m.funcs[id].class;
+        if let (true, Some(class)) = (kept.on_object, class) {
+            let name = self.m.funcs[id].name.clone();
+            let owner = self.declare_field(class, &name);
+            let (field, back) = ((Slot::Field, owner, name.clone()), (Slot::Return, id, String::new()));
+            let ty = self.fact(&back);
+            self.feed(&field, &ty);
+            // what the program sets it to is given as well
+            let ty = self.fact(&field);
+            self.feed(&back, &ty);
+            let cell = format!("self.{}()", self.field_fn(owner, &name));
+            let made = self.coerce(E::atom("__done", self.fact(&back)), &ty)?.own();
+            let given = self.coerce(E::atom("__done", ty), &self.fact(&back))?.own();
+            return Ok(format!(
+                "if let Some(__done) = {cell}.peek() {{\nreturn Ok({given});\n}}\n\
+                 let __done = (|| -> py::Res<{ret}> {{\n{body}}})()?;\n{cell}.set({{ let __done = __done.clone(); {made} }});\nOk(__done)\n"
+            ));
+        }
+        let f = &self.m.funcs[id];
+        let mut keys: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| match self.consts.iter().any(|c| names::const_name(c) == p.name) {
+                true => Self::cache_key(&p.kind, &format!("{}_", p.name)),
+                false => Self::cache_key(&p.kind, &ident(&p.name)),
+            })
+            .collect();
+        if matches!(f.kind, FnKind::Property | FnKind::Method | FnKind::Setter) {
+            keys.insert(0, "py::asked(self)?".to_string());
+        }
+        Ok(format!(
+            "let __kept = py::Kept::of(&G_kept_{id}, {:?});\nlet __asked = py::asked_all(vec![{}], {});\n\
+             if let Some(__done) = __kept.get(&__asked) {{\nreturn Ok(__done);\n}}\n\
+             let __done = (move || -> py::Res<{ret}> {{\n{body}}})()?;\n__kept.put(__asked, __done.clone());\nOk(__done)\n",
+            kept.most,
+            keys.join(", "),
+            kept.typed
+        ))
     }
 
     fn nested_body(&mut self, id: usize) -> R<String> {

@@ -1,0 +1,44 @@
+letters ['a', 'b']
+2 2
+options a []
+options a ['x']
+options a ['x']
+a0 a0 a1 a1 a2
+is_nan nan
+True True name Ab name Ab
+unhashable type: 'Loose'
+as a key: unhashable type: 'Loose'
+log 1
+log 2
+log 2
+1 1 2 2
+huge 2
+2000000 2000000
+inner 3
+4 4
+size
+note
+1 1 None None
+size
+7
+size
+5 20
+AttributeError
+3
+Kind.FILE <Kind.FILE: 'file'> Kind.FILE   | 1 <Level.LOW: 1> 2
+[True, True, False] [<Level.LOW: 1>, <Level.HIGH: 2>] 9 d False True
+str file int 3 str q True
+FILEfil4[      file]Truef-i-l-e FILEfil4[ Kind.FILE]Truef-i-l-e [0, 1] [0, 1] Kind.FILE [<Kind.FILE: 'file'>, 'x']
+Entry(tag=<Kind.FILE: 'file'>, level=<Level.LOW: 1>) FILE 2 Entry(tag='t', level=4)
+002  Kind.FILE| 2 -2 -2 3
+2 True FOLDER [<Kind.FILE: 'file'>, <Kind.FOLDER: 'folder'>, <Kind.NOTHING: ''>] Kind.FOLDER True 3
+2 [('a', 3), ('b', 2), (<Kind.FILE: 'file'>, 1)]
+a a <Shown.A: 'a'> {<Kind.FILE: 'file'>}
+file,folder file,folder, True True
+True False True False True False ['FILE', 'FOLDER', 'DIRECTORY', 'NOTHING']
+[True, True, False, True, False, False, False] [False, False, False, False, True, True, False] True False
+b ab [0, 1] True f x
+[<Kind.FILE: 'file'>, 'b'] a file FILE! ["file", "b"]
+'<' not supported between instances of 'Kind' and 'int'
+'<' not supported between instances of 'Level' and 'str'
+'<' not supported between instances of 'Kind' and 'int'

@@ -334,6 +334,16 @@ impl Gen {
             (_, Ty::Never) => Ok(E::atom(format!("{{ let _ = {}; {} }}", l.own(), r.code), Ty::Never)),
             (Ty::Class(c), _) if self.class_op(*c, op, false).is_some() => self.operator_method(*c, op, false, l, r, offset),
             (_, Ty::Class(c)) if self.class_op(*c, op, true).is_some() => self.operator_method(*c, op, true, r, l, offset),
+            (Ty::Class(c), _) | (_, Ty::Class(c)) if self.also_plain(*c) => {
+                let l = self.as_plain(l);
+                // what a text shows is the member
+                if op == "%" && matches!(self.full(&l.ty), Ty::Str | Ty::Bytes) {
+                    let r = self.coerce(r, &Ty::Any)?;
+                    return self.binop(op, l, r, offset);
+                }
+                let r = self.as_plain(r);
+                self.binop(op, l, r, offset)
+            }
             (Ty::Ext(_), _) | (_, Ty::Ext(_)) => self.layer_op(op, l, r, offset),
             (Ty::Any, _) | (_, Ty::Any) => {
                 let (l, r) = (self.coerce(l, &Ty::Any)?, self.coerce(r, &Ty::Any)?);
@@ -489,6 +499,7 @@ impl Gen {
         }
         let e = self.value(&u.operand)?;
         let e = self.unopt(e);
+        let e = self.as_plain(e);
         let ty = self.full(&e.ty);
         Ok(match (u.op, &ty) {
             (_, Ty::Unknown) => e,
@@ -777,6 +788,10 @@ impl Gen {
                 r = held(&r, &b);
             }
         }
+        // the parts of an address compare as the tuple they are
+        if !matches!(op, CmpOp::Is | CmpOp::IsNot) {
+            (l, r) = (self.parts_as_tuple(l), self.parts_as_tuple(r));
+        }
         match op {
             CmpOp::Eq => self.equal(l, r),
             CmpOp::NotEq => Ok(negate(&self.equal(l, r)?)),
@@ -813,7 +828,22 @@ impl Gen {
         }
     }
 
+    /// A member of an enum of texts or numbers beside something that is not of
+    /// its class counts as its value
+    fn apart(&self, l: E, r: E) -> (E, E) {
+        let (a, b) = (self.full(&l.ty), self.full(&r.ty));
+        if a == b { (l, r) } else { (self.as_plain(l), self.as_plain(r)) }
+    }
+    /// The number or text that a member of such an enum is
+    pub fn as_plain(&self, e: E) -> E {
+        match self.full(&e.ty) {
+            Ty::Class(c) if self.also_plain(c) => E::atom(format!("{}.value()", e.head()), self.fact(&(Slot::Attr, c, "value".to_string()))),
+            _ => e,
+        }
+    }
+
     pub fn equal(&mut self, l: E, r: E) -> R<String> {
+        let (l, r) = if matches!(self.full(&l.ty), Ty::None) || matches!(self.full(&r.ty), Ty::None) { (l, r) } else { self.apart(l, r) };
         if let Some(code) = self.layer_equal(&l, &r) {
             return Ok(code);
         }
@@ -851,6 +881,11 @@ impl Gen {
     }
 
     fn order(&mut self, op: &str, l: E, r: E, offset: u32) -> R<String> {
+        let number = |t: &Ty| matches!(t, Ty::Int | Ty::Float | Ty::Bool);
+        let kinds = (self.full(&self.as_plain(l.clone()).ty), self.full(&self.as_plain(r.clone()).ty));
+        // the error names the class
+        let apart = !matches!(&kinds, (Ty::Str, b) | (b, Ty::Str) if number(b));
+        let (l, r) = if apart { self.apart(l, r) } else { (self.coerce(l, &Ty::Any)?, self.coerce(r, &Ty::Any)?) };
         if let Some((l, r)) = self.numbers(&l, &r)? {
             // `a as f64 < b` reads as a type argument in Rust
             return Ok(format!("{} {op} {}", l.head(), r.head()));
@@ -900,6 +935,7 @@ impl Gen {
     pub fn may_lack_hash(&self, ty: &Ty) -> bool {
         match self.full(ty) {
             Ty::Any | Ty::List(_) | Ty::Dict(..) | Ty::Deque(_) => true,
+            Ty::Class(c) => !self.class(c).is_enum && self.family(c).into_iter().any(|c| self.unhashable(c)),
             Ty::Opt(t) | Ty::VTuple(t) => self.may_lack_hash(&t),
             Ty::Tuple(items) => items.iter().any(|t| self.may_lack_hash(t)),
             _ => false,
@@ -946,7 +982,7 @@ impl Gen {
         let seen = self.t.see(&r.ty);
         Ok(match (&seen, self.full(&seen)) {
             (_, Ty::Unknown) => "true && true".to_string(),
-            (_, Ty::Str) => {
+            (_, Ty::Str | Ty::Native("web headers")) => {
                 let l = self.coerce(l, &Ty::Str)?;
                 format!("{}.has({})", r.head(), l.by_ref())
             }
@@ -1005,9 +1041,21 @@ impl Gen {
                     _ => return self.no(offset, format!("'in' on {}", self.class(c).name)),
                 }
             }
+            // by member or by value, and not by name
             (Ty::Type(c), _) if self.class(*c).is_enum => {
-                let l = self.coerce(l, &Ty::Str)?;
-                format!("{}::by_name({}).is_ok()", ident(&self.class(*c).name), l.by_ref())
+                let (class, name) = (*c, ident(&self.class(*c).name));
+                let l = if self.also_plain(class) { self.as_plain(l) } else { l };
+                match self.full(&l.ty) {
+                    Ty::Unknown => "true && true".to_string(),
+                    Ty::Class(d) if d == class => format!("{{ let _ = {}; true }}", l.by_ref()),
+                    _ => {
+                        let of = if self.also_plain(class) { E::atom("m.value()", self.fact(&(Slot::Attr, class, "value".to_string()))) } else { E::atom("m", Ty::Class(class)) };
+                        let value = E::atom("m.value()", self.fact(&(Slot::Attr, class, "value".to_string())));
+                        let own = if self.full(&l.ty) == Ty::Any && !self.also_plain(class) { self.equal(of, E::place("v", l.ty.clone()))? + " || " } else { String::new() };
+                        let same = self.equal(value, E::place("v", l.ty.clone()))?;
+                        format!("{{ let v = {}; {name}::all().into_iter().any(|m| {own}{same}) }}", l.own())
+                    }
+                }
             }
             (_, other) => return self.no(offset, format!("'in' on {}", self.show(&other))),
         })
@@ -1317,7 +1365,7 @@ impl Gen {
             return Ok(E::text(&class.name.clone()));
         }
         if class.is_enum && name == "__members__" {
-            let code = format!("py::Dict::collect({}::all().into_iter().map(|m| (m.name(), m)))", ident(&class.name));
+            let code = format!("py::Dict::collect({}::members().into_iter().map(|(name, m)| (py::s(name), m)))", ident(&class.name));
             return Ok(E::atom(code, dict(Ty::Str, Ty::Class(c))));
         }
         let Some(owner) = self.attr_owner(c, name) else {
@@ -1349,7 +1397,8 @@ impl Gen {
 
     pub fn index(&mut self, obj: E, slice: X) -> R<E> {
         let offset = at(slice);
-        let obj = if matches!(slice, Expr::Slice(_)) { self.as_sequence(obj) } else { obj };
+        let parts = self.t.see(&obj.ty) == Ty::Native("url parts");
+        let obj = if parts || matches!(slice, Expr::Slice(_)) { self.as_sequence(obj) } else { obj };
         let seen = self.t.see(&obj.ty);
         if let Expr::Slice(s) = slice {
             return self.slice(obj, seen, s, offset);
@@ -1363,6 +1412,10 @@ impl Gen {
             Ty::Str => {
                 let i = self.as_type(slice, &Ty::Int)?;
                 Ok(E::atom(self.up(&format!("{}.at({})", obj.head(), i.own())), Ty::Str))
+            }
+            Ty::Native("web headers") => {
+                let name = self.as_type(slice, &Ty::Str)?;
+                Ok(E::atom(format!("{}.get({})", obj.head(), name.by_ref()), opt(Ty::Str)))
             }
             Ty::Native("path parents") => {
                 let i = self.as_type(slice, &Ty::Int)?;
@@ -1443,6 +1496,7 @@ impl Gen {
         if known == Ty::Unknown {
             return Ok(key);
         }
+        let key = if matches!(known, Ty::Str | Ty::Int) { self.as_plain(key) } else { key };
         self.coerce(key, &known)
     }
 

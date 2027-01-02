@@ -774,7 +774,7 @@ pub fn class_name<T: Py>(value: &T) -> Str {
     match value.type_repr().as_str() {
         "collections.defaultdict" => Str::from("defaultdict"),
         "collections.Counter" => Str::from("Counter"),
-        name if name.starts_with("sqlite3.") => Str::from(&name[8..]),
+        name if name.starts_with("sqlite3.") || name.starts_with("urllib.") || name.starts_with("http.client.") => Str::from(name.rsplit('.').next().unwrap_or(name)),
         _ => type_name(value),
     }
 }
@@ -794,7 +794,8 @@ pub fn key_ref<T: Py>(value: &T) -> Res<&T> {
 }
 pub fn hash<T: Py>(value: &T) -> i64 {
     const PRIME: i64 = (1 << 61) - 1;
-    let made = match value.look() {
+    let seen = value.look();
+    let made = match seen.plain().unwrap_or(seen) {
         Value::Int(i) => i % PRIME,
         Value::Bool(b) => i64::from(b),
         // equal numbers have equal hashes
@@ -907,7 +908,7 @@ impl Py for i64 {
         match value {
             Value::Int(i) => Ok(*i),
             Value::Bool(b) => Ok(*b as i64),
-            _ => wrong_type("int", value),
+            _ => value.plain().map_or_else(|| wrong_type("int", value), |plain| i64::from_value(&plain)),
         }
     }
     fn type_name(&self) -> String {
@@ -942,7 +943,7 @@ impl Py for f64 {
             Value::Float(f) => Ok(*f),
             Value::Int(i) => Ok(*i as f64),
             Value::Bool(b) => Ok(*b as i64 as f64),
-            _ => wrong_type("float", value),
+            _ => value.plain().map_or_else(|| wrong_type("float", value), |plain| f64::from_value(&plain)),
         }
     }
     fn type_name(&self) -> String {
@@ -980,7 +981,10 @@ impl Py for Str {
         Value::Str(self.clone())
     }
     fn from_value(value: &Value) -> Res<Str> {
-        if let Value::Str(text) = value { Ok(text.clone()) } else { wrong_type("str", value) }
+        match value {
+            Value::Str(text) => Ok(text.clone()),
+            _ => value.plain().map_or_else(|| wrong_type("str", value), |plain| Str::from_value(&plain)),
+        }
     }
     fn type_name(&self) -> String {
         "str".to_string()
@@ -2558,7 +2562,9 @@ impl<T: Py> Set<T> {
         Set::collect(self.iter().chain(other.iter()))
     }
     pub fn intersection(&self, other: &Self) -> Self {
-        Set::collect(self.iter().filter(|x| other.has(x)))
+        // of two equal items, the one in the smaller set is kept
+        let (few, many) = if other.length() > self.length() { (self, other) } else { (other, self) };
+        Set::collect(few.iter().filter(|x| many.has(x)))
     }
     pub fn difference(&self, other: &Self) -> Self {
         Set::collect(self.iter().filter(|x| !other.has(x)))
@@ -2696,6 +2702,14 @@ pub trait Object: Clone + 'static {
     fn obj_compares(&self) -> bool {
         false
     }
+    /// The number or text an enum member also is, as in `class Kind(str, Enum)`
+    fn plain(&self) -> Option<Value> {
+        None
+    }
+    /// Whether Python has no hash for it, as the class says how it compares and not how it hashes
+    fn obj_unhashable(&self) -> bool {
+        false
+    }
     fn attr(&self, name: &str) -> Res<Value> {
         Err(no_attribute(self.class_name(), name))
     }
@@ -2816,6 +2830,9 @@ impl<T: Object> Py for T {
     fn py_hash(&self) -> u64 {
         self.obj_hash()
     }
+    fn unhashed(&self) -> Option<String> {
+        self.obj_unhashable().then(|| self.class_name().to_string())
+    }
     fn py_cmp(&self, other: &Self) -> Res<Ordering> {
         self.obj_cmp(other)
     }
@@ -2862,6 +2879,9 @@ pub trait AnyObject {
     fn rich(&self, op: Cmp, other: &dyn AnyObject) -> Option<Res<bool>>;
     fn compares(&self) -> bool;
     fn hash(&self) -> u64;
+    fn unhashed(&self) -> Option<String>;
+    fn format(&self, spec: &str) -> Res<String>;
+    fn plain(&self) -> Option<Value>;
     fn attr(&self, name: &str) -> Res<Value>;
     fn call(&self, name: &str, args: Vec<Value>) -> Res<Value>;
     fn call_kw(&self, name: &str, args: Vec<Value>, kwargs: Vec<(&str, Value)>) -> Res<Value>;
@@ -2906,6 +2926,15 @@ impl<T: Object> AnyObject for Boxed<T> {
     }
     fn hash(&self) -> u64 {
         self.0.obj_hash()
+    }
+    fn unhashed(&self) -> Option<String> {
+        self.0.unhashed()
+    }
+    fn format(&self, spec: &str) -> Res<String> {
+        self.0.obj_format(spec)
+    }
+    fn plain(&self) -> Option<Value> {
+        self.0.plain()
     }
     fn attr(&self, name: &str) -> Res<Value> {
         self.0.attr(name)
@@ -3040,6 +3069,113 @@ pub fn set_global<T: Clone>(slot: &'static impl Place<T>, value: T) {
     drop(old);
 }
 
+/// What a function with `lru_cache` has given so far
+#[derive(Clone)]
+pub struct Kept<T>(Rc<RefCell<Given<T>>>);
+struct Given<T> {
+    most: Option<usize>,
+    all: HashMap<u64, Vec<Answered<T>>>,
+    /// When each was last asked for, where only so many are kept
+    order: std::collections::BTreeMap<u64, u64>,
+    clock: u64,
+}
+struct Answered<T> {
+    asked: Value,
+    answer: T,
+    when: u64,
+}
+
+impl<T: Clone> Kept<T> {
+    pub fn new(most: Option<usize>) -> Self {
+        Kept(Rc::new(RefCell::new(Given { most, all: HashMap::new(), order: Default::default(), clock: 0 })))
+    }
+    /// The one in `slot`, made when it is first asked for
+    pub fn of(slot: &'static impl Place<Kept<T>>, most: Option<usize>) -> Self {
+        peek_global(slot).unwrap_or_else(|| {
+            let made = Kept::new(most);
+            set_global(slot, made.clone());
+            made
+        })
+    }
+    pub fn get(&self, asked: &Value) -> Option<T> {
+        // these may run the program's own `__hash__` and `__eq__`, which may ask again
+        let hash = asked.py_hash();
+        let alike: Vec<(Value, u64)> = self.0.borrow().all.get(&hash)?.iter().map(|one| (one.asked.clone(), one.when)).collect();
+        let when = alike.into_iter().find(|(one, _)| asked_same(one, asked))?.1;
+        let given = &mut *self.0.borrow_mut();
+        let found = given.all.get_mut(&hash)?.iter_mut().find(|one| one.when == when)?;
+        if given.most.is_some() {
+            given.clock += 1;
+            given.order.remove(&found.when);
+            given.order.insert(given.clock, hash);
+            found.when = given.clock;
+        }
+        Some(found.answer.clone())
+    }
+    pub fn put(&self, asked: Value, answer: T) {
+        // the function may have been asked the same meanwhile
+        if self.get(&asked).is_some() {
+            return;
+        }
+        let (mut old, hash) = (None, asked.py_hash());
+        {
+            let given = &mut *self.0.borrow_mut();
+            if given.most == Some(0) {
+                return;
+            }
+            if given.most.is_some_and(|most| given.order.len() >= most) {
+                if let Some((when, hash)) = given.order.pop_first() {
+                    let same = given.all.get_mut(&hash);
+                    old = same.and_then(|same| same.iter().position(|one| one.when == when).map(|at| same.remove(at)));
+                }
+            }
+            given.clock += 1;
+            let when = given.clock;
+            if given.most.is_some() {
+                given.order.insert(when, hash);
+            }
+            given.all.entry(hash).or_default().push(Answered { asked, answer, when });
+        }
+        // which may run a `__del__`
+        drop(old);
+    }
+}
+
+/// An argument as `lru_cache` tells it from others
+pub fn asked<T: Py>(value: &T) -> Res<Value> {
+    Ok(key_ref(value)?.look())
+}
+/// Those given by name to a `**` parameter
+pub fn asked_named<K: Py, V: Py>(named: &Dict<K, V>) -> Res<Value> {
+    let pairs = named.items().map(|(name, value)| Ok(Value::Tuple(Tup::new(vec![name.look(), asked(&value)?]))));
+    Ok(Value::Tuple(Tup::new(pairs.collect::<Res<Vec<Value>>>()?)))
+}
+/// Equal, or the same `nan`
+fn asked_same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a == b || a.to_bits() == b.to_bits(),
+        (Value::Tuple(a), Value::Tuple(b)) => a.0.len() == b.0.len() && a.0.iter().zip(b.0.iter()).all(|(a, b)| asked_same(a, b)),
+        _ => a.py_eq(b),
+    }
+}
+/// All of them. One whole number or text stands for itself, as in Python,
+/// where `f(1)` and `f(1.0)` are two calls and `f(1, 2)` and `f(1.0, 2)` one
+pub fn asked_all(args: Vec<Value>, typed: bool) -> Value {
+    if let ([one @ (Value::Int(_) | Value::Str(_))], false) = (args.as_slice(), typed) {
+        return one.clone();
+    }
+    let types: Vec<Value> = args.iter().filter(|_| typed).map(|one| Value::Str(Str::from(one.type_repr()))).collect();
+    Value::Tuple(Tup::new(args.into_iter().chain(types).collect()))
+}
+
+/// What `get()` gives of a class based on `str` or `int`, for a member of an enum
+pub struct Plain<T>(pub T);
+impl<T: Clone> Plain<T> {
+    pub fn get(&self) -> T {
+        self.0.clone()
+    }
+}
+
 // ---------------------------------------------------------- exceptions ----
 
 #[derive(Clone)]
@@ -3111,6 +3247,19 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("sqlite3.InternalError", "sqlite3.DatabaseError"),
     ("sqlite3.ProgrammingError", "sqlite3.DatabaseError"),
     ("sqlite3.NotSupportedError", "sqlite3.DatabaseError"),
+    ("urllib.error.URLError", "OSError"),
+    ("urllib.error.HTTPError", "urllib.error.URLError"),
+    ("urllib.error.ContentTooShortError", "urllib.error.URLError"),
+    ("http.client.HTTPException", "Exception"),
+    ("http.client.InvalidURL", "http.client.HTTPException"),
+    ("http.client.UnknownProtocol", "http.client.HTTPException"),
+    ("http.client.IncompleteRead", "http.client.HTTPException"),
+    ("http.client.LineTooLong", "http.client.HTTPException"),
+    ("http.client.BadStatusLine", "http.client.HTTPException"),
+    ("http.client.RemoteDisconnected", "ConnectionResetError"),
+    ("ssl.SSLError", "OSError"),
+    ("ssl.SSLEOFError", "ssl.SSLError"),
+    ("ssl.SSLCertVerificationError", "ssl.SSLError"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -3150,7 +3299,20 @@ impl Exc {
     /// number stands for, and a file name is kept apart from `args`
     pub fn with_args(mut class: &'static str, mut args: Vec<Value>) -> Exc {
         let (mut file, mut windows) = (None, None);
-        if matches!(args.len(), 2..=5) && builtin_exc_is(class, "OSError") {
+        let refused = |text: &str| Exc::new("TypeError", text);
+        match class {
+            "urllib.error.URLError" => match args.len() {
+                0 => return refused("URLError.__init__() missing 1 required positional argument: 'reason'"),
+                // the second is the file name
+                2 => file = args.pop().filter(|name| !name.is_none()).map(|name| (name, Value::None)),
+                1 => {}
+                n => return refused(&format!("URLError.__init__() takes from 2 to 3 positional arguments but {} were given", n + 1)),
+            },
+            "http.client.IncompleteRead" if args.len() == 2 => file = args.pop().map(|more| (more, Value::None)),
+            "http.client.BadStatusLine" if args.len() == 1 && !args[0].truthy() => args = vec![Value::Str(Str::from(args[0].repr()))],
+            _ => {}
+        }
+        if class != "urllib.error.URLError" && matches!(args.len(), 2..=5) && builtin_exc_is(class, "OSError") {
             if let (true, Value::Int(number)) = (class == "OSError", &args[0]) {
                 class = os_subclass(*number).unwrap_or(class);
             }
@@ -3213,6 +3375,10 @@ impl Exc {
         }
         builtin_exc_is(self.0.class, class)
     }
+    /// What the server answered, of an `HTTPError`
+    fn answer(&self) -> Option<&Value> {
+        self.0.file.as_ref().filter(|_| self.0.class == "urllib.error.HTTPError").map(|(answer, _)| answer)
+    }
     pub fn object<T: Py>(&self) -> Res<T> {
         match &self.0.user {
             Some((_, obj)) => T::from_value(obj),
@@ -3235,9 +3401,18 @@ impl Exc {
     }
 }
 
+/// The second class these are based on
+fn second_base(class: &str) -> Option<&'static str> {
+    match class {
+        "http.client.RemoteDisconnected" => Some("http.client.BadStatusLine"),
+        "ssl.SSLCertVerificationError" => Some("ValueError"),
+        _ => None,
+    }
+}
+
 fn builtin_exc_is(mut class: &str, wanted: &str) -> bool {
     loop {
-        if class == wanted {
+        if class == wanted || second_base(class).is_some_and(|base| builtin_exc_is(base, wanted)) {
             return true;
         }
         match EXCEPTIONS.iter().find(|(name, _)| *name == class) {
@@ -3288,6 +3463,9 @@ pub fn exc_text(class: &str, args: &[Value]) -> String {
             _ => format!("Command '{}' returned non-zero exit status {code}.", cmd.py_str()),
         },
         [cmd, limit] if class == "subprocess.TimeoutExpired" => format!("Command '{}' timed out after {} seconds", cmd.py_str(), limit.py_str()),
+        [one] if class == "urllib.error.URLError" => format!("<urlopen error {}>", one.py_str()),
+        [Value::Bytes(data)] if class == "http.client.IncompleteRead" => format!("IncompleteRead({} bytes read)", data.len()),
+        [_, Value::Str(words)] if builtin_exc_is(class, "ssl.SSLError") => words.to_string(),
         [one] => one.py_str(),
         many if builtin_exc_is(class, "OSError") && os_error_text(many).is_some() => os_error_text(many).unwrap_or_default(),
         many => {
@@ -3325,12 +3503,23 @@ impl Object for Exc {
         if let Some((_, obj)) = &self.0.user {
             return obj.repr();
         }
+        if let Some(answer) = self.answer() {
+            return answer.repr();
+        }
+        if self.0.class == "http.client.IncompleteRead" {
+            return self.obj_str();
+        }
         let args: Vec<String> = self.0.args.iter().map(Value::repr).collect();
         format!("{}({})", self.class_name(), args.join(", "))
     }
     fn obj_str(&self) -> String {
         match &self.0.user {
             Some((_, obj)) => obj.py_str(),
+            None if self.answer().is_some() => self.answer().map_or(String::new(), Py::py_str),
+            None if self.0.class == "http.client.IncompleteRead" => match self.0.file.as_ref().map_or(&Value::None, |(expected, _)| expected) {
+                Value::None => exc_text(self.0.class, &self.0.args),
+                more => exc_text(self.0.class, &self.0.args).replace(" read)", &format!(" read, {} more expected)", more.py_str())),
+            },
             None => {
                 let mut text = match (self.0.windows, self.0.args.get(1)) {
                     (Some(code), Some(words)) => format!("[WinError {code}] {}", words.py_str()),
@@ -3355,6 +3544,12 @@ impl Object for Exc {
             (Some((_, obj)), "msg" | "name" | "path") if self.is("ImportError") => attr(obj, name).or_else(|_| Ok(self.of_import(name))),
             (Some((_, obj)), _) => attr(obj, name),
             (None, "args") => Ok(Value::Tuple(self.args())),
+            (None, "errno" | "strerror" | "winerror" | "filename2") if self.is("urllib.error.URLError") => Ok(Value::None),
+            (None, "filename") if self.is("urllib.error.URLError") && self.answer().is_none() => Ok(self.0.file.as_ref().map_or(Value::None, |(name, _)| name.clone())),
+            (None, "reason") if self.0.class == "urllib.error.URLError" && self.0.args.len() == 1 => Ok(self.0.args[0].clone()),
+            (None, "partial") if self.0.class == "http.client.IncompleteRead" && self.0.args.len() == 1 => Ok(self.0.args[0].clone()),
+            (None, "expected") if self.0.class == "http.client.IncompleteRead" => Ok(self.0.file.as_ref().map_or(Value::None, |(more, _)| more.clone())),
+            (None, _) if self.answer().is_some() => self.answer().map_or(Ok(Value::None), |answer| attr(answer, name)),
             (None, "code") if self.is("SystemExit") => Ok(match self.0.args.len() {
                 0 => Value::None,
                 1 => self.0.args[0].clone(),
@@ -3419,6 +3614,7 @@ impl Object for Exc {
         match (&self.0.user, name) {
             (_, "add_note" | "with_traceback") => cannot(&format!("{name}() of an exception")),
             (Some((_, obj)), _) => call(obj, name, args),
+            (None, _) if self.answer().is_some() => self.answer().map_or(Ok(Value::None), |answer| call(answer, name, args)),
             _ => Err(no_attribute(self.0.class.rsplit('.').next().unwrap_or_default(), name)),
         }
     }
@@ -3576,7 +3772,7 @@ pub enum Value {
 
 /// A file or the cursor of a database, which hands out one line or row at a time
 fn in_steps(obj: &Rc<dyn AnyObject>) -> bool {
-    matches!(obj.classes().first(), Some(&("file" | "sqlite3.Cursor")))
+    matches!(obj.classes().first(), Some(&("file" | "sqlite3.Cursor" | "HTTPResponse")))
 }
 
 impl Value {
@@ -3592,7 +3788,7 @@ impl Value {
             (Value::Dict(dict), "Counter") => dict.is_counter(),
             (Value::Obj(obj), _) => match obj.any().downcast_ref::<Exc>() {
                 Some(exc) => exc.is(class),
-                None => obj.classes().contains(&class),
+                None => obj.classes().contains(&class) || obj.plain().is_some_and(|plain| plain.is_a(class)),
             },
             _ => self.type_name() == class,
         }
@@ -3637,6 +3833,7 @@ impl Value {
             Value::Bool(b) => Some(*b as i64 as f64),
             Value::Int(i) => Some(*i as f64),
             Value::Float(f) => Some(*f),
+            Value::Obj(_) => self.plain()?.number(),
             _ => None,
         }
     }
@@ -3644,10 +3841,14 @@ impl Value {
         match self {
             Value::Bool(b) => Some(*b as i64),
             Value::Int(i) => Some(*i),
+            Value::Obj(_) => self.plain()?.whole(),
             _ => None,
         }
     }
     pub fn length(&self) -> Res<i64> {
+        if let Some(plain) = self.plain() {
+            return plain.length();
+        }
         Ok(match self {
             Value::Str(v) => v.length(),
             Value::Bytes(v) => v.length(),
@@ -3663,14 +3864,28 @@ impl Value {
             _ => return Err(Exc::new("TypeError", &format!("object of type '{}' has no len()", self.type_name()))),
         })
     }
+    /// What a member of an enum of numbers or texts is besides
+    pub fn plain(&self) -> Option<Value> {
+        if let Value::Obj(v) = self { v.plain() } else { None }
+    }
+    /// The parts of an address, which are a tuple wherever one is looked for
+    pub fn named_tuple(&self) -> Option<Value> {
+        match self {
+            Value::Obj(v) if matches!(v.classes().first(), Some(&("SplitResult" | "ParseResult"))) => self.as_tuple(),
+            _ => None,
+        }
+    }
     /// `p.parents` or a row of a database, which is walked as a tuple, as one
     fn as_tuple(&self) -> Option<Value> {
         match self {
-            Value::Obj(v) if matches!(v.classes().first(), Some(&("_PathParents" | "sqlite3.Row"))) => v.call("as a tuple", Vec::new()).ok(),
+            Value::Obj(v) if matches!(v.classes().first(), Some(&("_PathParents" | "sqlite3.Row" | "SplitResult" | "ParseResult" | "HTTPMessage"))) => v.call("as a tuple", Vec::new()).ok(),
             _ => None,
         }
     }
     pub fn iter(&self) -> Res<Box<dyn Iterator<Item = Value>>> {
+        if let Some(plain) = self.plain() {
+            return plain.iter();
+        }
         if let Some(all) = self.as_tuple() {
             return all.iter();
         }
@@ -3729,6 +3944,18 @@ impl Value {
         }
     }
     pub fn has(&self, item: &Value) -> Res<bool> {
+        if let Some(plain) = self.plain() {
+            return plain.has(item);
+        }
+        // a text looks for the text that a member is
+        if let (Value::Str(_), Some(plain)) = (self, item.plain()) {
+            return self.has(&plain);
+        }
+        if let Value::Obj(headers) = self {
+            if headers.class_name() == "HTTPMessage" {
+                return Ok(headers.call("__contains__", vec![item.clone()])?.truthy());
+            }
+        }
         if let Some(all) = self.as_tuple() {
             return all.has(item);
         }
@@ -3759,6 +3986,9 @@ impl Value {
         })
     }
     pub fn at(&self, index: &Value) -> Res<Value> {
+        if let Some(plain) = self.plain() {
+            return plain.at(index);
+        }
         match (self, index.whole()) {
             (Value::Dict(dict), _) => dict.at(index),
             (Value::List(v), Some(i)) => v.at(i),
@@ -3794,6 +4024,9 @@ impl Value {
         }
     }
     pub fn slice(&self, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Res<Value> {
+        if let Some(plain) = self.plain() {
+            return plain.slice(start, stop, step);
+        }
         if let Some(all) = self.as_tuple() {
             return all.slice(start, stop, step);
         }
@@ -3909,10 +4142,11 @@ impl Py for Value {
             (Value::Deque(a), Value::Deque(b)) => a.py_eq(b),
             (Value::Iter(a), Value::Iter(b)) => a.py_eq(b),
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
-            (Value::Obj(a), Value::Obj(b)) => a.eq(&**b),
+            (Value::Obj(a), Value::Obj(b)) => a.eq(&**b) || matches!((a.plain(), b.plain()), (Some(a), Some(b)) if a.py_eq(&b)),
             (Value::Obj(a), Value::Tuple(b)) | (Value::Tuple(b), Value::Obj(a)) => {
                 a.call("as a named tuple", Vec::new()).is_ok_and(|all| matches!(all, Value::Tuple(all) if all.py_eq(b)))
             }
+            (Value::Obj(a), b) | (b, Value::Obj(a)) => a.plain().is_some_and(|a| a.py_eq(b)),
             _ => match (self.whole(), other.whole()) {
                 (Some(a), Some(b)) => a == b,
                 _ => matches!((self.number(), other.number()), (Some(a), Some(b)) if a == b),
@@ -3941,6 +4175,8 @@ impl Py for Value {
             Value::Tuple(v) => v.py_hash(),
             Value::Func(v) => Rc::as_ptr(v) as *const u8 as u64,
             Value::Obj(v) => v.hash(),
+            // only a frozenset gets here: it and a set are one type
+            Value::Set(v) => v.py_hash(),
             _ => panic!("TypeError: unhashable type: '{}'", self.type_name()),
         }
     }
@@ -3950,6 +4186,7 @@ impl Py for Value {
             Value::Dict(v) => v.unhashed(),
             Value::Deque(v) => v.unhashed(),
             Value::Tuple(v) => v.unhashed(),
+            Value::Obj(v) => v.unhashed(),
             _ => None,
         }
     }
@@ -3961,6 +4198,12 @@ impl Py for Value {
             if let Some(answer) = a.rich(op, &**b) {
                 return answer;
             }
+        }
+        let (a, b) = (self.plain(), other.plain());
+        if a.is_some() || b.is_some() {
+            let (a, b) = (a.unwrap_or_else(|| self.clone()), b.unwrap_or_else(|| other.clone()));
+            let said = |_| op.refused(&self.type_name(), &other.type_name());
+            return a.py_rich(op, &b).map_err(said);
         }
         let compares = |v: &Value| matches!(v, Value::Obj(o) if o.compares());
         if compares(self) || compares(other) {
@@ -3985,6 +4228,8 @@ impl Py for Value {
             } else {
                 Ordering::Equal
             }),
+            (Value::Obj(a), b) if a.plain().is_some() => a.plain().map_or(Ok(Ordering::Equal), |a| a.py_cmp(b)),
+            (a, Value::Obj(b)) if b.plain().is_some() => b.plain().map_or(Ok(Ordering::Equal), |b| a.py_cmp(&b)),
             (Value::Str(a), Value::Str(b)) => a.py_cmp(b),
             (Value::Bytes(a), Value::Bytes(b)) => a.py_cmp(b),
             (Value::List(a), Value::List(b)) => a.py_cmp(b),
@@ -4038,6 +4283,7 @@ impl Py for Value {
             Value::Int(v) => v.py_format(spec),
             Value::Float(v) => v.py_format(spec),
             Value::Str(v) => v.py_format(spec),
+            Value::Obj(v) => v.format(spec),
             _ if spec.is_empty() => Ok(self.py_str()),
             _ => {
                 let text = format!("unsupported format string passed to {}.__format__", self.type_name());
@@ -4060,6 +4306,13 @@ pub fn attr(value: &Value, name: &str) -> Res<Value> {
 /// `left <op> right` when a type is only known at run time
 pub fn binary(op: &str, left: &Value, right: &Value) -> Res<Value> {
     use Value::*;
+    if let (Obj(_), _) | (_, Obj(_)) = (left, right) {
+        let text = op == "%" && matches!(left, Str(_) | Bytes(_));
+        let (a, b) = (left.plain(), right.plain().filter(|_| !text));
+        if a.is_some() || b.is_some() {
+            return binary(op, a.as_ref().unwrap_or(left), b.as_ref().unwrap_or(right));
+        }
+    }
     match (op, left, right) {
         ("+", Str(a), Str(b)) => return Ok(Str(a.add(b))),
         ("%", Bytes(a), b) => return modulo_bytes(a, b).map(Bytes),
@@ -4165,6 +4418,9 @@ pub fn augmented(op: &str, left: &Value, right: &Value) -> Res<Value> {
 
 /// `template % value`: a tuple gives several values, anything else is one
 pub fn modulo_text(template: &str, value: &Value) -> Res<Str> {
+    if let Some(parts) = value.named_tuple() {
+        return modulo_text(template, &parts);
+    }
     let (values, mapping, spare) = match value {
         Value::Tuple(items) => (items.iter().collect::<Vec<Value>>(), None, false),
         Value::Dict(map) => (vec![value.clone()], Some(map), true),
@@ -4595,6 +4851,9 @@ pub fn int_from_float(value: f64) -> Res<i64> {
     Ok(value as i64)
 }
 pub fn int_of(value: &Value) -> Res<i64> {
+    if let Some(plain) = value.plain() {
+        return int_of(&plain);
+    }
     match value {
         Value::Str(text) => int_from_str(text, 10),
         Value::Bytes(data) => int_from_bytes(data, 10),
@@ -4615,6 +4874,9 @@ pub fn float_from_str(text: &Str) -> Res<f64> {
         .ok_or_else(|| Exc::new("ValueError", &format!("could not convert string to float: {}", str_repr(text))))
 }
 pub fn float_of(value: &Value) -> Res<f64> {
+    if let Some(plain) = value.plain() {
+        return float_of(&plain);
+    }
     match value {
         Value::Str(text) => float_from_str(text),
         Value::Bytes(data) => float_from_bytes(data),
@@ -5049,7 +5311,7 @@ pub fn unpack<T: Py>(items: impl Iterator<Item = T>, count: usize) -> Res<std::v
 /// a loop over it gives its values. Anything else stays as it is
 pub fn by_names(value: &Value) -> Value {
     match value {
-        Value::Obj(row) if row.classes().first() == Some(&"sqlite3.Row") => row.call("as a dict", Vec::new()).unwrap_or(Value::None),
+        Value::Obj(row) if matches!(row.classes().first(), Some(&("sqlite3.Row" | "HTTPMessage"))) => row.call("as a dict", Vec::new()).unwrap_or(Value::None),
         _ => value.clone(),
     }
 }

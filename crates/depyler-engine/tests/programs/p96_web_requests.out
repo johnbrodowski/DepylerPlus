@@ -1,0 +1,88 @@
+/plain
+   200 OK http://127.0.0.1:PORT/plain text/plain b'hello\nworld\n'
+/json
+   200 OK http://127.0.0.1:PORT/json text/plain b'{"a": [1, null]}'
+/to-the-end
+   200 Fine then http://127.0.0.1:PORT/to-the-end text/plain b'all of it'
+/chunks
+   200 OK http://127.0.0.1:PORT/chunks text/plain b'one\ntwo\nt'
+/chunks-cut
+   IncompleteRead IncompleteRead(3 bytes read) b'abc' None
+/short
+   IncompleteRead IncompleteRead(7 bytes read, 43 more expected) b'not all' 43
+/nothing
+   RemoteDisconnected Remote end closed connection without response True
+/garbage
+   BadStatusLine who goes there
+ False
+/404
+   HTTPError HTTP Error 404: Not Found 404 http://127.0.0.1:PORT/404 None b'no such'
+/503
+   HTTPError HTTP Error 503: Busy 503 http://127.0.0.1:PORT/503 9 b''
+/204
+   204 No Content http://127.0.0.1:PORT/204 text/plain b''
+/moved
+   200 OK http://127.0.0.1:PORT/echo?a=b%20c#part text/plain b'GET /echo?a=b%20c HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\n'
+/moved-for-good
+   200 OK http://127.0.0.1:PORT/echo text/plain b'GET /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\n'
+/round
+   HTTPError HTTP Error 301: The HTTP server returned a redirect error that would lead to an infinite loop.
+The last 30x error message was:
+Moved 301 http://127.0.0.1:PORT/round None b''
+/to-a-file
+   HTTPError HTTP Error 302: Found - Redirection to url 'file:///etc/passwd' is not allowed 302 file:///etc/passwd None b''
+200 200 OK 11 12 False
+4 [('Content-Type', 'text/plain; charset=UTF-8'), ('X-A', '1'), ('x-a', '2'), ('Content-Length', '12')] {'Content-Type': 'text/plain; charset=UTF-8', 'X-A': '1', 'x-a': '1', 'Content-Length': '12'} 1 None True ['1', '2']
+utf-8 1, 2 none none ['Content-Type', 'X-A', 'x-a', 'Content-Length']
+b'he' b'llo\n' b'' 6 [b'world\n'] b'' True
+True 200
+b'one\n'
+b'two\n'
+b't'
+b'one\n' b'two\n' [b't']
+{'a': [1, None]} [1, None]
+http://127.0.0.1:PORT/echo#part /echo GET None {'User-agent': 'me', 'Accept': 'x/y', 'X-one': '1'} 2 False
+   200 OK http://127.0.0.1:PORT/echo#part text/plain b'GET /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nX-Two: 2\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: me\r\nAccept: x/y\r\nX-One: 1\r\nConnection: close\r\n\r\n'
+POST
+   200 OK http://127.0.0.1:PORT/echo#part text/plain b'POST /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nX-Two: 2\r\nHost: 127.0.0.1:PORT\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 4\r\nUser-Agent: me\r\nAccept: x/y\r\nX-One: 1\r\nX-Three: 3\r\nConnection: close\r\n\r\nmore'
+   200 OK http://127.0.0.1:PORT/echo#part text/plain b'PUT /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nX-Two: 2\r\nHost: 127.0.0.1:PORT\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 7\r\nUser-Agent: me\r\nAccept: x/y\r\nX-One: 1\r\nX-Three: 3\r\nConnection: close\r\n\r\ninstead'
+   200 OK http://127.0.0.1:PORT/echo text/plain b'DELETE /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\n'
+   200 OK http://127.0.0.1:PORT/echo text/plain b'POST /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: 0\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\n'
+   200 OK http://127.0.0.1:PORT/echo text/plain b'POST /echo HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 5\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nConnection: close\r\n\r\na=b+c'
+   200 OK http://127.0.0.1:PORT/echo?a=b%20c#part text/plain b'GET /echo?a=b%20c HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: Python-urllib/3.12\r\nX-Kept: 1\r\nConnection: close\r\n\r\n'
+   HTTPError HTTP Error 308: Permanent Redirect 308 http://127.0.0.1:PORT/moved-for-good None b''
+   TypeError POST data should be bytes, an iterable of bytes, or a file object. It cannot be of type str. False
+   ValueError Invalid header value b'a\nInjected: 1' False
+   ValueError Invalid header name b'X: 1\r\nInjected' False
+{'a': [1, None]}
+POST /echo HTTP/1.1
+Accept-Encoding: identity
+Content-Length: 15
+Host: 127.0.0.1:PORT
+User-Agent: Python-urllib/3.12
+Content-Type: application/json
+X-Token: t
+Connection: close
+
+{"b": [1, 2.5]}
+'nothing'
+   ValueError unknown url type: 'nothing' False
+''
+   ValueError unknown url type: '' False
+'foo://x'
+   URLError <urlopen error unknown url type: foo> str
+'http:///x'
+   URLError <urlopen error no host given> str
+'http://[::1/'
+   ValueError Invalid IPv6 URL False
+'http://127.0.0.1:ab/'
+   InvalidURL nonnumeric port: 'ab' False
+'http://a b/'
+   InvalidURL URL can't contain control characters. 'a b' (found at least ' ') False
+'http://a..b/'
+   UnicodeError label empty or too long False
+'http://127.0.0.1:PORT/a b'
+   InvalidURL URL can't contain control characters. '/a b' (found at least ' ') False
+200 b'GET http://somewhere.invalid/x?y=1 HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: somewhere.invalid\r\nUser-Agent: mine\r\nConnection: close\r\n\r\n'
+URLError True True
+<urlopen error made here> URLError('made here') made here ('made here',) True

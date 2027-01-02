@@ -16,6 +16,7 @@ mod narrow;
 mod stdlib;
 mod stmt;
 mod threading;
+mod web;
 
 use crate::mro::Entry;
 use crate::model::*;
