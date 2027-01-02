@@ -30,7 +30,11 @@ fn support(program: &str) -> String {
     let server = if served { inner("server", include_str!("../runtime/server.rs")) } else { String::new() };
     let net = if served || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
     let hashes = if program.contains("py::hashes::") { inner("hashes", include_str!("../runtime/hashes.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}}}\n")
+    let dates = if program.contains("py::dates::") { inner("dates", include_str!("../runtime/dates.rs")) } else { String::new() };
+    let chance = if program.contains("py::chance::") { inner("chance", include_str!("../runtime/chance.rs")) } else { String::new() };
+    let folders = if program.contains("py::folders::") { inner("folders", include_str!("../runtime/folders.rs")) } else { String::new() };
+    let process = if program.contains("py::process::") { inner("process", include_str!("../runtime/process.rs")) } else { String::new() };
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}{dates}{chance}{folders}{process}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`

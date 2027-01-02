@@ -1,0 +1,10 @@
+3 'hi\n' err 4
+['a', 'b']
+RAW
+['out', 'err'] True
+v
+['a', 'b']
+2 x echo x&& exit 2 True
+missing
+CalledProcessError
+failed

@@ -76,7 +76,7 @@ impl Gen {
         }
         let base = match self.m.imports.get(first) {
             Some(full) => full.clone(),
-            None if rest.is_none() || matches!(first, "str" | "int" | "float" | "bytes") => first.to_string(),
+            None if rest.is_none() || matches!(first, "str" | "int" | "float" | "bytes" | "dict") => first.to_string(),
             None => return None,
         };
         if matches!(base.as_str(), "IOError" | "EnvironmentError") {
@@ -306,6 +306,11 @@ impl Gen {
             },
             "Path" | "PurePath" => Ty::Native("path"),
             "datetime" | "date" => Ty::Native("datetime"),
+            _ if full == "datetime.timedelta" => Ty::Native("timedelta"),
+            _ if matches!(full.as_str(), "datetime.timezone" | "datetime.tzinfo") => Ty::Native("timezone"),
+            _ if full == "random.Random" => Ty::Native("random"),
+            _ if full == "pathlib.PurePosixPath" => Ty::Native("posix path"),
+            _ if full == "time.struct_time" => Ty::Native("struct_time"),
             "Match" => Ty::Native("match"),
             "Logger" => Ty::Native("logger"),
             "socket" if full == "socket.socket" => Ty::Native("socket"),

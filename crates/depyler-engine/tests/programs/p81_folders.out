@@ -1,0 +1,25 @@
+True 12 True False
+*.js ['zero.js']
+*/*.js ['a/one.js']
+**/*.js ['a/b/two.js', 'a/one.js', 'zero.js']
+** ['.', 'a', 'a/b']
+a/b ['a/b']
+?.js []
+a/[!x]/*.[jt]* ['a/b/three.TXT', 'a/b/two.js']
+['a', 'a/b', 'a/b/three.TXT', 'a/b/two.js', 'a/one.js', 'zero.js']
+('one.js',) True False
+True True
+False
+gone FileNotFoundError
+False
+PurePosixPath('js/app.js') False False False ('js', 'app.js') .js app.js app js
+PurePosixPath('/abs/x.tar.gz') True False False ('/', 'abs', 'x.tar.gz') .gz x.tar.gz x.tar /abs
+PurePosixPath('../up.js') False False True ('..', 'up.js') .js up.js up ..
+PurePosixPath('a/b/c') False True False ('a', 'b', 'c')  c c a/b
+PurePosixPath('.') False True False ()    .
+PurePosixPath('//host/x') True False False ('//', 'host', 'x')  x x //host
+PurePosixPath('.hidden') False False False ('.hidden',)  .hidden .hidden .
+PurePosixPath('a\\b.js') False False False ('a\\b.js',) .js a\b.js a\b .
+None True
+False False True
+False ('a', '..', 'b')

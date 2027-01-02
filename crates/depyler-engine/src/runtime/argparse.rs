@@ -245,6 +245,13 @@ impl ArgParser {
         leave(2)
     }
 
+    pub fn exit(&self, status: i64, message: Option<Str>) -> Exc {
+        if let Some(message) = message {
+            print_err(&message);
+        }
+        Exc::with_args("SystemExit", vec![Value::Int(status)])
+    }
+
     pub fn print_help(&self) -> Res<()> {
         print(&self.format_help()?);
         Ok(())

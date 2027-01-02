@@ -1,0 +1,18 @@
+50
+3
+8
+51 conf
+conf and main
+conf
+0
+50
+30 70
+8 51 16 -1 1000 99
+50 10 none
+step 0
+step 1
+4
+False
+loud 5 5
+1
+first 1 second 23 from main

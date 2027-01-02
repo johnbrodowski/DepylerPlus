@@ -837,11 +837,59 @@ impl Path {
     pub fn exists(&self) -> bool {
         self.0.exists()
     }
+    pub fn is_absolute(&self) -> bool {
+        self.0.is_absolute()
+    }
+    pub fn expanduser(&self) -> Res<Path> {
+        let text = Str::from(self.text());
+        if !text.starts_with('~') {
+            return Ok(self.clone());
+        }
+        let made = os_expanduser(&text);
+        if made.starts_with('~') {
+            return Err(Exc::new("RuntimeError", "Could not determine home directory."));
+        }
+        Ok(path(&*made))
+    }
     pub fn is_file(&self) -> bool {
         self.0.is_file()
     }
     pub fn is_dir(&self) -> bool {
         self.0.is_dir()
+    }
+    pub fn is_symlink(&self) -> bool {
+        std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.is_symlink())
+    }
+    pub fn as_posix(&self) -> Str {
+        Str::from(if cfg!(windows) { self.text().replace('\\', "/") } else { self.text() })
+    }
+    pub fn parts(&self) -> Tup<Str> {
+        let mut out: Vec<String> = Vec::new();
+        for c in self.0.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::RootDir if cfg!(windows) && !out.is_empty() => out[0].push('\\'),
+                other => out.push(other.as_os_str().to_string_lossy().into_owned()),
+            }
+        }
+        Tup::new(out.into_iter().map(Str::from).collect())
+    }
+    /// What is left of the path after `other`, if it starts with that
+    fn after(&self, other: &Path) -> Option<Path> {
+        let (mine, theirs) = (self.parts(), other.parts());
+        let same = |a: &Str, b: &Str| a == b || cfg!(windows) && a.to_lowercase() == b.to_lowercase();
+        let starts = mine.0.len() >= theirs.0.len() && mine.0.iter().zip(theirs.0.iter()).all(|(a, b)| same(a, b));
+        starts.then(|| path(mine.0[theirs.0.len()..].iter().map(|p| &**p).collect::<PathBuf>()))
+    }
+    pub fn relative_to(&self, other: &Path) -> Res<Path> {
+        let what = || format!("{} is not in the subpath of {}", str_repr(&self.text()), str_repr(&other.text()));
+        self.after(other).ok_or_else(|| Exc::new("ValueError", &what()))
+    }
+    pub fn is_relative_to(&self, other: &Path) -> bool {
+        self.after(other).is_some()
+    }
+    pub fn rmdir(&self) -> Res<()> {
+        std::fs::remove_dir(&self.0).map_err(self.fail())
     }
     pub fn resolve(&self) -> Path {
         abspath(&self.0).map_or(self.clone(), path)
@@ -1137,7 +1185,71 @@ pub fn os_getcwd() -> Str {
     std::env::current_dir().map_or(s("."), |p| Str::from(p.to_string_lossy().into_owned()))
 }
 pub fn os_getenv(name: &Str) -> Option<Str> {
-    std::env::var(&**name).ok().map(Str::from)
+    // such a name cannot be there
+    let asked = !name.is_empty() && !name.contains(['=', '\0']);
+    std::env::var_os(&**name).filter(|_| asked).map(|v| Str::from(v.to_string_lossy().into_owned()))
+}
+/// `os.environ`, as it is now
+pub fn environ() -> Dict<Str, Str> {
+    let text = |t: std::ffi::OsString| Str::from(t.to_string_lossy().into_owned());
+    // Windows also keeps each drive's folder there, under names like `=C:`
+    let shown = std::env::vars_os().map(|(k, v)| (text(k), text(v))).filter(|(k, _)| !k.starts_with('='));
+    Dict::collect(shown.map(|(k, v)| (if cfg!(windows) { Str::from(k.to_uppercase()) } else { k }, v)))
+}
+pub fn environ_at(name: &Str) -> Res<Str> {
+    os_getenv(name).ok_or_else(|| Exc::with_args("KeyError", vec![name.to_value()]))
+}
+pub fn environ_set(name: &Str, value: &Str) -> Res<()> {
+    if name.is_empty() || name.contains('=') {
+        return Err(Exc::new("ValueError", "illegal environment variable name"));
+    }
+    if name.contains('\0') || value.contains('\0') {
+        return Err(Exc::new("ValueError", "embedded null character"));
+    }
+    std::env::set_var(&**name, &**value);
+    Ok(())
+}
+pub fn environ_take(name: &Str) -> Option<Str> {
+    let old = os_getenv(name);
+    if old.is_some() {
+        std::env::remove_var(&**name);
+    }
+    old
+}
+pub fn environ_pop(name: &Str) -> Res<Str> {
+    environ_take(name).ok_or_else(|| Exc::with_args("KeyError", vec![name.to_value()]))
+}
+pub fn environ_default(name: &Str, value: &Str) -> Res<Str> {
+    if let Some(old) = os_getenv(name) {
+        return Ok(old);
+    }
+    environ_set(name, value)?;
+    Ok(value.clone())
+}
+/// The user's folder, as `os.path.expanduser("~")` finds it
+fn home() -> Option<Str> {
+    let var = |name: &str| os_getenv(&Str::from(name));
+    if cfg!(windows) {
+        return var("USERPROFILE").or_else(|| Some(os_join(&[var("HOMEDRIVE").unwrap_or(s("")), var("HOMEPATH")?])));
+    }
+    var("HOME")
+}
+pub fn os_expanduser(name: &Str) -> Str {
+    let Some(rest) = name.strip_prefix('~') else { return name.clone() };
+    let own = rest.is_empty() || rest.starts_with('/') || cfg!(windows) && rest.starts_with('\\');
+    match home().filter(|_| own) {
+        Some(home) if cfg!(windows) => Str::from(format!("{home}{rest}")),
+        Some(home) => {
+            let whole = format!("{}{rest}", home.trim_end_matches('/'));
+            Str::from(if whole.is_empty() { "/".to_string() } else { whole })
+        }
+        None => name.clone(),
+    }
+}
+/// `__file__` of a module, which is found from where the program is
+pub fn module_file(name: &str) -> Str {
+    let folder = std::env::current_exe().ok().and_then(|p| p.parent().map(StdPath::to_path_buf)).unwrap_or_default();
+    Str::from(name.split('/').fold(folder, |p, part| p.join(part)).to_string_lossy().into_owned())
 }
 /// `__file__`: the program itself
 pub fn program_file() -> Str {

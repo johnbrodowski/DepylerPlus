@@ -351,6 +351,12 @@ impl Gen {
                 }
                 self.assign_attr(obj, a.attr.as_str(), value, at(target))
             }
+            Expr::Subscript(s) if self.environ_read(&s.value).is_some() => {
+                let key = self.as_type(&s.slice, &Ty::Str)?;
+                let value = self.coerce(value, &Ty::Str)?;
+                let (key, value) = (typed(&key), typed(&value));
+                Ok(self.up(&format!("{{ let v = {value}; py::files::environ_set(&{key}, &v) }}")) + ";\n")
+            }
             Expr::Subscript(s) => {
                 let obj = self.value(&s.value)?;
                 let obj = self.unopt(obj);
@@ -1380,6 +1386,14 @@ impl Gen {
                         out.push('\n');
                     }
                 }
+                Ty::Native("temporary folder") => {
+                    let (folder, cleaner) = (self.temp("folder"), self.temp("_cleaner"));
+                    out.push_str(&format!("let {folder} = {};\nlet {cleaner} = py::folders::Cleaner({folder}.clone());\n", made.own()));
+                    if let Some(var) = &item.optional_vars {
+                        out.push_str(&self.assign_to(var, E::place(format!("{folder}.name()"), Ty::Str))?);
+                        out.push('\n');
+                    }
+                }
                 Ty::Native("socket") => {
                     let (socket, closer) = (self.temp("socket"), self.temp("_closer"));
                     out.push_str(&format!("let {socket} = {};\nlet {closer} = py::net::Closer({socket}.clone());\n", made.own()));
@@ -1576,6 +1590,12 @@ impl Gen {
                 continue;
             }
             let Expr::Subscript(s) = target else { return self.no(at(target), "`del` of anything but an item or an attribute") };
+            if self.environ_read(&s.value).is_some() {
+                let key = self.as_type(&s.slice, &Ty::Str)?;
+                out.push_str(&self.up(&format!("py::files::environ_pop({})", key.by_ref())));
+                out.push_str(";\n");
+                continue;
+            }
             let obj = self.value(&s.value)?;
             let obj = self.unopt(obj);
             let code = match self.t.see(&obj.ty) {

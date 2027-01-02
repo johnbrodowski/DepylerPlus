@@ -95,7 +95,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **99 / 99 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **112 / 112 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -171,15 +171,15 @@ Against CPython 3.14, DepylerPlus was about 6 times faster on the single SQL run
 | Compiler | Built | Needs Python to run |
 |----------|------:|---------------------|
 | Nuitka 4.4.4 | **116 of 116** | Yes |
-| **DepylerPlus** | **9 of 116 (8%)** | No |
+| **DepylerPlus** | **16 of 116 (14%)** | No |
 | Codon 0.20.9 | 0 of 116 | No |
 | Shed Skin 1.0 | 0 of 116 | No |
 
 What these numbers do and do not say:
 
 - **DepylerPlus had a head start.** It was improved while working on scripts from this same app. Before that, it converted 2 of the 116. The others were used as they come.
-- **The app itself does not convert.** The nine are standalone scripts of 75 to 448 lines.
-- **Built is not the same as correct.** Four of the nine were run and compared with Python, on made-up files: all 81 command lines matched, output files included. Nuitka's builds of the first three matched as well, on 27 command lines. Nothing else was run.
+- **The app itself does not convert.** The 16 are standalone scripts of 75 to 587 lines.
+- **Built is not the same as correct.** Four of the 16 were run and compared with Python, on made-up files: all 81 command lines matched, output files included. The other twelve have not been run. Nuitka's builds of the first three matched as well, on 27 command lines.
 - **Nuitka does a different job.** It keeps Python underneath, so it need not understand every feature. 51 of the 116 also use outside libraries, which must still be installed, and the app's own modules were left out of its builds (`--nofollow-imports`).
 - **Codon and Shed Skin** mostly stopped at parts of Python's standard library they do not have: `argparse` stopped Shed Skin on 81 files. Codon stopped on 68 at `from __future__ import ...`, so it was tried again on copies without that line, and still built none. Each built a small test program correctly.
 
@@ -191,7 +191,7 @@ The full list, with what was tried, is in [where the engine stands](docs/engine-
 
 - **Silent differences:** a few things give a different answer without saying so, such as `round(12345, -2)`, float powers that overflow, and `functools.lru_cache`, which is ignored.
 - **Whole numbers are 64-bit.** A bigger one stops the program with an error.
-- **Refused with a message:** `match`, `async`, `getattr` with a name worked out while running, decorators that pass on `*args, **kwargs`, `subprocess`, `gzip`, `hmac`, `Path.glob`, `Decimal`, `datetime.now`, `timedelta`, `os.environ.get`, and text files that are not UTF-8.
+- **Refused with a message:** `match`, `async`, `getattr` with a name worked out while running, decorators that pass on `*args, **kwargs`, `subprocess.Popen`, `sqlite3`, `gzip`, `hmac`, `Decimal`, and text files that are not UTF-8.
 - **Next:** three more scripts, and a chat program built on the `irc` library, which does not convert yet.
 
 ## Features
@@ -410,9 +410,9 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **99 / 99 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **112 / 112 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,535** |
+| **Total Unit + Engine Tests** | **23,548** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:
