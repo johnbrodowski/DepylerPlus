@@ -1,0 +1,58 @@
+3 2 x y 0
+True True
+True
+copy2 name ROOT/c2.txt
+True
+copy2 path ROOT/c3.txt
+copy2 into ROOT/a/sub/one.txt
+copy2 path into ROOT/a/sub/one.txt
+copy ROOT/c4.txt
+copyfile ROOT/c5.txt
+copyfile into PermissionError 13 [Errno 13] Permission denied: 'ROOT/a'
+same SameFileError 'ROOT/a/one.txt' and 'ROOT/a/one.txt' are the same file
+same by folder SameFileError 'ROOT/a/one.txt' and 'ROOT/a/one.txt' are the same file
+no source FileNotFoundError 2 [Errno 2] No such file or directory: 'ROOT/no'
+no source 2 FileNotFoundError 2 [WinError 2] The system cannot find the file specified
+no folder FileNotFoundError 2 [Errno 2] No such file or directory: 'ROOT/no/z'
+folder PermissionError 13 [Errno 13] Permission denied: 'ROOT/a'
+['a', 'c2.txt', 'c3.txt', 'c4.txt', 'c5.txt']
+tree ROOT/b
+['empty.py:', 'one.txt:1', 'sub/', 'sub/.env:4', 'sub/deep/', 'sub/deep/x.sqlite3:5', 'sub/one.txt:1', 'sub/three.txt:3', 'two.db:2']
+again FileExistsError 17 [WinError 183] Cannot create a file when that file already exists: 'ROOT/b'
+over ROOT/b
+['empty.py:', 'one.txt:1', 'sub/', 'sub/.env:4', 'sub/deep/', 'sub/deep/x.sqlite3:5', 'sub/one.txt:1', 'sub/three.txt:3', 'two.db:2']
+['side/', 'side/empty.py:', 'side/one.txt:1', 'side/sub/', 'side/sub/one.txt:1', 'side/sub/three.txt:3']
+no tree FileNotFoundError 2 [WinError 3] The system cannot find the path specified: 'ROOT/no'
+blocked Error 1 ROOT/a/one.txt
+True True False True
+True a
+True
+chdir FileNotFoundError 2 [WinError 2] The system cannot find the file specified: 'ROOT/no'
+no right to make links 22
+a.txt ('text/plain', None) text/plain
+a.HTML ('text/html', None) text/html
+b.tar.gz ('application/x-tar', 'gzip') application/x-tar
+b.tgz ('application/x-tar', 'gzip') application/x-tar
+c (None, None) None
+.txt (None, None) None
+dir.x/file (None, None) None
+a.json ('application/json', None) application/json
+a.py ('text/x-python', None) text/x-python
+a.md ('text/markdown', None) text/markdown
+x.svgz ('image/svg+xml', 'gzip') image/svg+xml
+http://h.io/p/q.png?x=1.txt#a.gif ('image/png', None) image/png
+http://h.io/q.css;v=2 ('text/css', None) text/css
+https://h.io (None, None) None
+data:image/png;base64,AA ('image/png', None) image/png
+data:,x ('text/plain', None) text/plain
+data:x (None, None) None
+data:a/b;c=d,x ('a/b', None) a/b
+C:x.pdf ('application/pdf', None) application/pdf
+a.unknownending (None, None) None
+a.b.Z (None, 'compress') None
+mailto:a.txt ('text/plain', None) text/plain
+?n?.csv ('text/csv', None) text/csv
+a.mp4 ('video/mp4', None) video/mp4
+a.jpg ('image/jpeg', None) image/jpeg
+a. (None, None) None
+True None

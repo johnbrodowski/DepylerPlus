@@ -152,6 +152,11 @@ impl Gen {
             "os.SEEK_END" => int("2"),
             "os.devnull" => text(if cfg!(windows) { "nul" } else { "/dev/null" }),
             "os.linesep" => text(if cfg!(windows) { "\r\n" } else { "\n" }),
+            "os.F_OK" => int("0"),
+            "os.X_OK" => int("1"),
+            "os.W_OK" => int("2"),
+            "os.R_OK" => int("4"),
+            "sys.executable" => Some(Ok(atom("py::system::executable()", Ty::Str))),
             "sys.argv" => Some(Ok(atom("py::argv()", list(Ty::Str)))),
             "sys.stdout" => Some(Ok(atom("py::files::stdout()", FILE))),
             "sys.stderr" => Some(Ok(atom("py::files::stderr()", FILE))),
@@ -629,6 +634,44 @@ impl Gen {
                 let name = self.str_at(g, 0)?;
                 atom(format!("py::folders::which({name})"), opt(Ty::Str))
             }
+            "shutil.copy" | "shutil.copy2" | "shutil.copyfile" => {
+                let slots = self.slots(g, path, &["src", "dst"], 2)?;
+                let from = self.value_of(self.required(slots[0], g.offset)?)?;
+                let to = self.arg(self.required(slots[1], g.offset)?, &Ty::Unknown)?;
+                let named = self.full(&to.ty) == Ty::Str;
+                let to = self.coerce(to, &Ty::Any)?;
+                let made = atom(self.up(&format!("py::folders::copy({:?}, {from}, {})", &path[7..], to.own())), Ty::Any);
+                // it gives back the name it was given, of the same type
+                if named { self.coerce(made, &Ty::Str)? } else { made }
+            }
+            "shutil.copytree" => {
+                let slots = self.slots(g, path, &["src", "dst", "ignore", "dirs_exist_ok"], 2)?;
+                let from = self.file_name(self.required(slots[0], g.offset)?)?;
+                let to = self.arg(self.required(slots[1], g.offset)?, &Ty::Unknown)?;
+                let ty = to.ty.clone();
+                let (held, name) = (self.temp("to"), self.temp("name"));
+                let to_name = self.file_name(&Arg::done(E::place(held.clone(), ty.clone())))?;
+                let mut patterns = Vec::new();
+                match slots[2].map(Arg::written) {
+                    None => {}
+                    Some(Some(e)) if is_none(e) => {}
+                    Some(Some(Expr::Call(c))) if self.path(&c.func).as_deref() == Some("shutil.ignore_patterns") && c.keywords.is_empty() => {
+                        for p in &c.args {
+                            if matches!(p, Expr::Starred(_)) {
+                                return self.no(at(p), "* in shutil.ignore_patterns()");
+                            }
+                            patterns.push(self.as_type(p, &Ty::Str)?.own());
+                        }
+                    }
+                    Some(_) => return self.no(g.offset, "an `ignore` other than shutil.ignore_patterns()"),
+                }
+                let fine = match slots[3] {
+                    Some(a) => self.arg_as(a, &Ty::Bool)?.own(),
+                    None => "false".to_string(),
+                };
+                let copy = self.up(&format!("py::folders::copytree({name}, {to_name}, &[{}], {fine})", patterns.join(", ")));
+                atom(format!("{{ let ({name}, {held}) = ({from}, {}); {copy}; {held} }}", to.own()), ty)
+            }
             "shutil.rmtree" => {
                 let slots = self.slots(g, path, &["path", "ignore_errors"], 2)?;
                 let name = self.file_name(self.required(slots[0], g.offset)?)?;
@@ -735,6 +778,27 @@ impl Gen {
                     None => "&py::s(\".\")".to_string(),
                 };
                 atom(self.up(&format!("py::files::os_listdir({name})")), list(Ty::Str))
+            }
+            "os.chdir" => {
+                let name = one(self)?;
+                atom(self.up(&format!("py::system::chdir({name})")), Ty::None)
+            }
+            "os.access" => {
+                let slots = self.slots(g, path, &["path", "mode"], 2)?;
+                let name = self.file_name(self.required(slots[0], g.offset)?)?;
+                let mode = self.arg_as(self.required(slots[1], g.offset)?, &Ty::Int)?.own();
+                atom(format!("py::system::access({name}, {mode})"), Ty::Bool)
+            }
+            "os.execv" | "os.execve" => {
+                let count = if path == "os.execve" { 3 } else { 2 };
+                let slots = self.slots(g, path, &["path", "argv", "env"][..count], count)?;
+                let name = self.file_name(self.required(slots[0], g.offset)?)?;
+                let args = self.arg_as(self.required(slots[1], g.offset)?, &list(Ty::Str))?.own();
+                let env = match slots.get(2) {
+                    Some(a) => format!("Some({})", self.arg_as(self.required(*a, g.offset)?, &dict(Ty::Str, Ty::Str))?.own()),
+                    None => "None".to_string(),
+                };
+                atom(self.up(&format!("py::system::exec({name}, {args}, {env})")), Ty::None)
             }
             "os.getcwd" => atom("py::files::os_getcwd()", Ty::Str),
             "tempfile.gettempdir" => atom("py::files::tempfile_gettempdir()", Ty::Str),
@@ -1312,6 +1376,16 @@ impl Gen {
                 };
                 let limit = self.maybe_int(g.get(1, "maxlen"))?;
                 atom(format!("py::Deque::new({items}, {limit})"), Ty::Deque(Box::new(part)))
+            }
+            "platform.machine" if g.at.is_empty() && g.named.is_empty() => atom("py::system::machine()", Ty::Str),
+            "mimetypes.guess_type" => {
+                let slots = self.slots(g, path, &["url", "strict"], 2)?;
+                let name = self.file_name(self.required(slots[0], g.offset)?)?;
+                let strict = match slots[1] {
+                    Some(a) => self.arg_as(a, &Ty::Bool)?.own(),
+                    None => "true".to_string(),
+                };
+                atom(format!("py::system::guess_type({name}, {strict})"), tuple(vec![opt(Ty::Str), opt(Ty::Str)]))
             }
             "platform.system" if g.at.is_empty() && g.named.is_empty() => {
                 E::text(if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "Darwin" } else { "Linux" })
@@ -2267,6 +2341,11 @@ impl Gen {
                 let ok = self.flag(g, "missing_ok", false)?;
                 atom(self.up(&format!("{p}.unlink({ok})")), Ty::None)
             }
+            "symlink_to" => {
+                let target = self.file_name(g.need(0)?)?;
+                let folder = self.flag(g, "target_is_directory", false)?;
+                atom(self.up(&format!("{p}.symlink_to({target}, {folder})")), Ty::None)
+            }
             "stat" => atom(self.up(&format!("{p}.stat()")), Ty::Native("stat")),
             "is_absolute" => atom(format!("{p}.is_absolute()"), Ty::Bool),
             "expanduser" => atom(self.up(&format!("{p}.expanduser()")), PATH),
@@ -2482,6 +2561,7 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("path"), "read_text") => ("Path", 1, &["encoding"]),
         (Ty::Native("path"), "write_text") => ("Path", 2, &["encoding"]),
         (Ty::Native("path"), "mkdir") => ("Path", 0, &["parents", "exist_ok"]),
+        (Ty::Native("path"), "symlink_to") => ("Path", 1, &["target_is_directory"]),
         (Ty::Native("path"), "unlink") => ("Path", 0, &["missing_ok"]),
         (Ty::Native("path"), "with_suffix" | "with_name") => ("Path", 1, &[]),
         (Ty::Native("path"), "open") => ("Path", 1, &["mode", "newline", "encoding", "errors"]),

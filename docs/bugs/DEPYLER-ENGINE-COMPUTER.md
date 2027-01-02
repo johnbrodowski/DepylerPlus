@@ -1,0 +1,35 @@
+# DEPYLER-ENGINE-COMPUTER: the simplest stops of the odysseus scripts
+
+**Done:** 2027-01-01
+
+Each of the 116 odysseus scripts stops at the first thing the converter does not know. This took
+the scripts that were closest to converting. Each addition was checked by itself against
+Python 3.12, and the full tests were run once at the end.
+
+## Added
+
+- **Copying** (`runtime/folders.rs`): `shutil.copy`, `copy2`, `copyfile`, and `copytree` with
+  `ignore=shutil.ignore_patterns(...)` and `dirs_exist_ok`. Also the errors `shutil.Error` and
+  `shutil.SameFileError`.
+- **The computer** (`runtime/system.rs`): `os.chdir`, `os.access`, `platform.machine`, `os.execv`
+  and `os.execve`.
+- **`sys.executable`** is the Python found on the `PATH`, or `""` if there is none. A converted
+  program does not run on Python, so this can be a different one from the one that would have
+  run the script.
+- **`mimetypes.guess_type`**, with Python's own tables and, as Python does, the types that the
+  computer itself lists.
+- **`Path.symlink_to`.**
+
+Test: `p87_computer_and_copies`. A wider check of `guess_type` on 1,126 file endings also gave
+what Python gives.
+
+## Not checked
+
+- Making a symbolic link that works. The computer used has no right to make one, so only the
+  error was compared.
+- `os.execv`, `os.execve`, and everything here on Linux and macOS.
+
+## Still refused
+
+- `os.execv` and `os.execve` on Windows: the program converts, and stops if it gets there.
+- An `ignore` for `copytree` other than `shutil.ignore_patterns(...)` written in the call.

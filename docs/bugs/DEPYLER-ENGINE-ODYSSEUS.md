@@ -151,6 +151,17 @@ other 100:
   after it was imported, 3 at `sys.executable`. The rest stop at 1 or 2 scripts each, many at
   outside libraries.
 
+## After the simplest stops, 2027-01-01
+
+What was added is in [the note](DEPYLER-ENGINE-COMPUTER.md). 20 of the 116 convert now, and all 20
+compile. The four new ones have not been run: `verify_frontend_runtime.py`,
+`run_odysseus_cases_chunked.py`, `ajax_router_server.py` and `agent_migration_manifest.py`. The
+third ends in `os.execve`, which the converted program refuses on Windows.
+
+Of the other 96, 31 still stop at `getattr(constants, name)`, 11 at `sqlite3`, 4 at `httpx.Client`
+and 4 at the changing name in `backend/agent/evidence.py`. The rest stop at 1 or 2 scripts each,
+many at `urllib` or outside libraries.
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built

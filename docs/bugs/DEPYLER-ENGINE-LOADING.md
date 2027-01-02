@@ -35,7 +35,7 @@ Windows, where Python sends `\r\n`. Fixed before this was finished (`p78_other_p
 
 ## Still refused or different
 
-- `subprocess.Popen`, and `sys.executable`: a converted program has no Python to start.
+- `subprocess.Popen`. (`sys.executable` was added [later](DEPYLER-ENGINE-COMPUTER.md).)
 - A class or function in a late module that needs a value its code makes first.
 - `Path.glob` on a path whose type is only known while running, as one from `argparse` is,
   converts and then stops when it gets there.

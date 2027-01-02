@@ -920,6 +920,18 @@ impl Path {
         }
         if exist_ok && self.is_dir() { Ok(()) } else { Err(self.fail()(err)) }
     }
+    pub fn symlink_to(&self, target: &Str, folder: bool) -> Res<()> {
+        #[cfg(windows)]
+        let made = {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            // Windows has two kinds; a folder that is there gets its own
+            let there = self.0.parent().map_or(PathBuf::from(&**target), |up| up.join(&**target));
+            if folder || there.is_dir() { symlink_dir(&**target, &self.0) } else { symlink_file(&**target, &self.0) }
+        };
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&**target, &self.0);
+        made.map_err(|e| system_error(&e, target, Some(&self.text())))
+    }
     pub fn unlink(&self, missing_ok: bool) -> Res<()> {
         match std::fs::remove_file(&self.0) {
             Err(e) if missing_ok && e.kind() == std::io::ErrorKind::NotFound => Ok(()),
