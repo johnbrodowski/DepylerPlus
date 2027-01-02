@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **121 of 121** engine tests pass. Most convert a Python program, compile it, and
+- **122 of 122** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -53,7 +53,7 @@ These matter most, because nothing warns you.
 | Printing a `range` whose type is only known while running | Prints as a tuple |
 | An import that fails where nothing in the program catches `ImportError` | Counts as having worked, where Python stops |
 | A plain value at the top of a file, read before its line has run, where the program catches the `NameError` | Gives the value |
-| A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]` | Becomes a float, and prints as `1.0` |
+| A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]`, or picked by `1 if c else 0.5` or by `getattr(module, name)` | Becomes a float, and prints as `1.0` |
 | `itertools.chain(*lists)` | Ignores the `*` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
 | `hash()` of a tuple, a fraction or `None` | Gives another number than Python's |
@@ -101,7 +101,7 @@ socket held only by a loop variable can close early.
 - **Language:** `match`, `async`, `class N(NamedTuple)`, `with a, b:` for the
   program's own objects, descriptors (`__get__`), a decorator that passes on
   `*args, **kwargs`, calling a class or object held in a list, exception classes
-  as values, `getattr` with a name worked out while running, and slicing a
+  as values, `getattr` with a name worked out while running (but see [a loop over names written out](bugs/DEPYLER-ENGINE-LOADING.md)), and slicing a
   `bytearray`.
 - **Missing libraries:** using one without a `try` that catches `ImportError`, and
   a class based on one outside that `try`.

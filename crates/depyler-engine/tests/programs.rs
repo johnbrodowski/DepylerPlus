@@ -393,6 +393,14 @@ fn modules_that_moved() {
     assert_eq!(run(&work("modules_moved"), &made.code, &[]), read(&base.join("main.out")));
 }
 
+/// `getattr(module, name)` where the name comes from a list written out
+#[test]
+fn modules_asked_for_one_name_after_another() {
+    let base = tests().join("modules").join("picked");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_picked"), &made.code, &[]), read(&base.join("main.out")));
+}
+
 /// The same deeper down and in functions, `import *`, and a name that a later
 /// definition replaces
 #[test]
@@ -437,6 +445,12 @@ fn modules_that_run_code_when_imported_late() {
 fn what_cannot_be_kept_across_modules_is_refused() {
     let cases = [
         ("as_value", "import other\nprint(other)\n", "x = 1\n", "used as a value"),
+        ("any_name", "import sys, other\nfor name in sys.argv:\n    print(getattr(other, name))\n", "x = 1\n", "used as a value"),
+        ("any_name_later", "import other\nfor name in ('x',):\n    name = name + ''\n    print(getattr(other, name))\n", "x = 1\n", "used as a value"),
+        ("any_name_within", "import other\ndef f():\n    for name in ('x',):\n        def g():\n            nonlocal name\n            name = 'y'\n        g()\n        print(getattr(other, name))\nf()\n", "x = 1\ny = 2\n", "used as a value"),
+        ("any_name_renamed", "import other\ndef f():\n    for name in ('x',):\n        assert (name := 'y')\n        print(getattr(other, name))\nf()\n", "x = 1\ny = 2\n", "used as a value"),
+        ("any_name_caught", "import other\nfor name in ('x',):\n    try:\n        print([][0])\n    except IndexError as name:\n        pass\nprint(getattr(other, name))\n", "x = 1\n", "used as a value"),
+        ("one_it_lacks", "import other\nfor name in ('x', 'y'):\n    print(getattr(other, name))\n", "x = 1\n", "has no name y"),
         ("set_attribute", "import other\nother.x = 2\nprint(other.x)\n", "x = 1\n", "setting"),
         ("eval", "import other\nprint(other.f())\n", "def f():\n    return eval('1')\n", "eval"),
         ("missing", "import other\nprint(other.nothing)\n", "x = 1\n", "has no name"),

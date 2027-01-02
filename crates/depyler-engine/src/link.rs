@@ -194,6 +194,12 @@ enum Use {
     Global { start: usize, end: usize, names: Vec<String> },
     /// `getattr(module, "name", default)`, until `settle_look` sees which it is
     Look { start: usize, end: usize, chain: Vec<(String, usize)>, local: Option<Raw>, name: String, default: Option<(usize, usize)> },
+    /// `getattr(module, by)` where `by` is a loop's variable and can only be
+    /// one of these names, until `settle_looks` has looked them up
+    Ask { start: usize, end: usize, chain: Vec<(String, usize)>, local: Option<Raw>, by: String, names: Vec<String>, default: Option<(usize, usize)> },
+    /// Such a call: the value for each name, or the default where it has none.
+    /// A `Name` for each of them comes with it
+    Pick { start: usize, end: usize, by: String, of: Vec<(String, Option<Vec<(String, usize)>>)>, local: Option<Raw>, default: Option<(usize, usize)> },
     /// Such a call where the module has no such name: what stands before the default
     Default { start: usize, end: usize },
     /// An annotation written as a string
@@ -1586,7 +1592,55 @@ struct Scan<'a> {
     module: &'a Module,
     /// Inner scopes: whether it is a class, and its names
     scopes: Vec<(bool, HashMap<String, Option<Raw>>)>,
+    /// What gives the names of each scope their values
+    givers: Vec<Giver>,
     uses: Vec<Use>,
+}
+
+#[derive(Clone, Copy)]
+enum Giver {
+    Loops(&'static [ast::Comprehension]),
+    Function(&'static ast::Arguments, Body),
+    Other,
+}
+
+/// Whether a function inside gives a name of this one a value
+fn changed_within(body: Body, name: &str) -> bool {
+    body.iter().any(|s| match s {
+        Stmt::Nonlocal(x) => x.names.iter().any(|n| n.as_str() == name),
+        Stmt::FunctionDef(f) => changed_within(&f.body, name),
+        Stmt::AsyncFunctionDef(f) => changed_within(&f.body, name),
+        Stmt::ClassDef(c) => changed_within(&c.body, name),
+        _ => blocks(s).into_iter().any(|b| changed_within(b, name)),
+    })
+}
+
+/// Whether the text has `name := ...` or `... as name` in it, wherever that is
+fn renamed_in(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + name.len()..]);
+        if before.ends_with(word) || after.starts_with(word) {
+            return false;
+        }
+        let kept = before.trim_end();
+        let alias = kept.len() < before.len() && kept.strip_suffix("as").is_some_and(|b| !b.ends_with(word));
+        alias || after.trim_start().starts_with(":=")
+    })
+}
+
+/// The `for` statements that give this name its values
+fn loops_over(body: Body, name: &str, out: &mut Vec<(X, X)>) {
+    for s in body {
+        if let Stmt::For(x) = s {
+            let mut names = Vec::new();
+            targets(&x.target, &mut names);
+            if names.iter().any(|n| n == name) {
+                out.push((&x.target, &x.iter));
+            }
+        }
+        blocks(s).into_iter().for_each(|b| loops_over(b, name, out));
+    }
 }
 
 impl Scan<'_> {
@@ -1614,6 +1668,105 @@ impl Scan<'_> {
         }
     }
 
+    fn within(&mut self, class: bool, names: HashMap<String, Option<Raw>>, giver: Giver) {
+        self.scopes.push((class, names));
+        self.givers.push(giver);
+    }
+
+    fn leave(&mut self) {
+        self.scopes.pop();
+        self.givers.pop();
+    }
+
+    /// The names a variable can hold, if it is only ever the variable of loops
+    /// over names written out
+    fn possible(&self, name: &str) -> Option<Vec<String>> {
+        let holder = self.scopes.iter().enumerate().rev().find(|(depth, (class, names))| !(*class && depth + 1 != self.scopes.len()) && names.contains_key(name));
+        let mut loops = Vec::new();
+        let body = match holder.map(|(depth, _)| self.givers[depth]) {
+            Some(Giver::Loops(generators)) => {
+                for g in generators {
+                    let mut names = Vec::new();
+                    targets(&g.target, &mut names);
+                    if names.iter().any(|n| n == name) {
+                        loops.push((&g.target, &g.iter));
+                    }
+                }
+                None
+            }
+            Some(Giver::Function(args, _)) if params(args).iter().any(|p| p.name == name) => return None,
+            Some(Giver::Function(_, body)) if !changed_within(body, name) => Some(body),
+            Some(_) => return None,
+            None if !self.module.changing.contains(name) => Some(self.module.body),
+            None => return None,
+        };
+        if let Some(body) = body {
+            loops_over(body, name, &mut loops);
+            let (mut all, mut imports) = (Vec::new(), Vec::new());
+            body.iter().for_each(|s| bound(s, &mut all));
+            local_imports(body, &mut imports);
+            let text = body.first().zip(body.last()).and_then(|(a, b)| self.module.source.get(start_of(a)..end_of(b)));
+            if text.is_none_or(|t| renamed_in(t, name)) {
+                return None;
+            }
+            let imported = imports.iter().filter_map(|s| self.module.imports.get(&start_of(*s))).any(|i| i.star_external || !i.stars.is_empty() || i.aliases.iter().any(|a| a.bind == name));
+            if imported || all.iter().filter(|n| *n == name).count() != loops.len() {
+                return None;
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for (target, over) in loops {
+            for found in self.written_names(target, over, name)? {
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The texts the variable gets in `for target in over`
+    fn written_names(&self, target: X, over: X, name: &str) -> Option<Vec<String>> {
+        let items = match over {
+            Expr::Tuple(x) => &x.elts,
+            Expr::List(x) => &x.elts,
+            Expr::Set(x) => &x.elts,
+            // a tuple of the module's own, which nothing can change
+            Expr::Name(n) => {
+                let of = n.id.as_str();
+                let plain = matches!(self.lookup(of), Some(None)) && !self.module.changing.contains(of) && matches!(self.module.names.get(of), Some(Raw::Own));
+                let [at] = self.module.binds.get(of).filter(|_| plain)?.as_slice() else { return None };
+                let value = match &self.module.body[*at] {
+                    Stmt::Assign(a) if matches!(a.targets.as_slice(), [Expr::Name(_)]) => &*a.value,
+                    Stmt::AnnAssign(a) => a.value.as_deref()?,
+                    _ => return None,
+                };
+                let Expr::Tuple(x) = value else { return None };
+                &x.elts
+            }
+            _ => return None,
+        };
+        let place = match target {
+            Expr::Name(_) => None,
+            Expr::Tuple(x) => {
+                let mut names = Vec::new();
+                targets(target, &mut names);
+                // `for a, a in ...` leaves the last
+                if names.iter().filter(|n| *n == name).count() != 1 || x.elts.iter().any(|e| matches!(e, Expr::Starred(_))) {
+                    return None;
+                }
+                Some((x.elts.iter().position(|e| crate::model::name_of(e) == Some(name))?, x.elts.len()))
+            }
+            _ => return None,
+        };
+        let text = |e: &Expr| match (place, e) {
+            (None, e) => crate::model::text(e).map(str::to_string),
+            (Some((at, size)), Expr::Tuple(x)) if x.elts.len() == size && !x.elts.iter().any(|e| matches!(e, Expr::Starred(_))) => crate::model::text(&x.elts[at]).map(str::to_string),
+            _ => None,
+        };
+        items.iter().map(text).collect()
+    }
+
     fn expr(&mut self, e: X) {
         if let Some((elts, generators)) = comprehension(e) {
             let mut hidden = HashMap::new();
@@ -1625,7 +1778,7 @@ impl Scan<'_> {
                 targets(&g.target, &mut names);
                 hidden.extend(names.into_iter().map(|n| (n, None)));
             }
-            self.scopes.push((false, hidden));
+            self.within(false, hidden, Giver::Loops(generators));
             for (i, g) in generators.iter().enumerate() {
                 if i > 0 {
                     self.expr(&g.iter);
@@ -1634,7 +1787,7 @@ impl Scan<'_> {
                 g.ifs.iter().for_each(|x| self.expr(x));
             }
             elts.into_iter().for_each(|x| self.expr(x));
-            self.scopes.pop();
+            self.leave();
             return;
         }
         if let Some(look) = self.look(e) {
@@ -1659,9 +1812,9 @@ impl Scan<'_> {
             Expr::Lambda(l) => {
                 let list = params(&l.args);
                 list.iter().filter_map(|p| p.default).for_each(|d| self.expr(d));
-                self.scopes.push((false, list.into_iter().map(|p| (p.name, None)).collect()));
+                self.within(false, list.into_iter().map(|p| (p.name, None)).collect(), Giver::Other);
                 self.expr(&l.body);
-                self.scopes.pop();
+                self.leave();
             }
             Expr::FormattedValue(x) => {
                 let mark = self.uses.len();
@@ -1686,8 +1839,10 @@ impl Scan<'_> {
         if crate::model::name_of(&call.func) != Some("getattr") || !matches!(self.lookup("getattr"), Some(None)) || self.module.names.contains_key("getattr") {
             return None;
         }
-        let Expr::Constant(c) = &call.args[1] else { return None };
-        let ast::Constant::Str(name) = &c.value else { return None };
+        let (name, possible) = match &call.args[1] {
+            Expr::Name(n) => (n.id.to_string(), Some(self.possible(n.id.as_str())?)),
+            other => (crate::model::text(other)?.to_string(), None),
+        };
         let mut chain = Vec::new();
         let mut inner = &call.args[0];
         while let Expr::Attribute(x) = inner {
@@ -1699,7 +1854,11 @@ impl Scan<'_> {
         chain.reverse();
         let local = self.lookup(first)?;
         let default = call.args.get(2).map(|d| (start_of(d), end_of(d)));
-        Some(Use::Look { start: start_of(e), end: end_of(e), chain, local, name: name.clone(), default })
+        let (start, end) = (start_of(e), end_of(e));
+        Some(match possible {
+            Some(names) => Use::Ask { start, end, chain, local, by: name, names, default },
+            None => Use::Look { start, end, chain, local, name, default },
+        })
     }
 
     fn annotation(&mut self, e: X) {
@@ -1757,9 +1916,9 @@ impl Scan<'_> {
         returns.into_iter().for_each(|r| self.annotation(r));
         let names = self.own_names(args, body);
         let _ = s;
-        self.scopes.push((false, names));
+        self.within(false, names, Giver::Function(args, body));
         body.iter().for_each(|s| self.stmt(s));
-        self.scopes.pop();
+        self.leave();
     }
 
     fn def_name(&mut self, s: &'static Stmt, decorators: &'static [Expr], name: &str) {
@@ -1783,7 +1942,7 @@ impl Scan<'_> {
                 self.def_name(s, &c.decorator_list, c.name.as_str());
                 c.decorator_list.iter().chain(&c.bases).for_each(|e| self.expr(e));
                 c.keywords.iter().for_each(|k| self.expr(&k.value));
-                self.scopes.push((true, HashMap::new()));
+                self.within(true, HashMap::new(), Giver::Other);
                 for inner in &c.body {
                     self.stmt(inner);
                     let mut names = Vec::new();
@@ -1792,7 +1951,7 @@ impl Scan<'_> {
                         scope.extend(names.into_iter().map(|n| (n, None)));
                     }
                 }
-                self.scopes.pop();
+                self.leave();
             }
             Stmt::Import(_) | Stmt::ImportFrom(_) => {
                 self.uses.push(Use::Import { start: start_of(s), end: end_of(s) });
@@ -1846,9 +2005,9 @@ impl Scan<'_> {
                     h.type_.iter().for_each(|e| self.expr(e));
                     // the name the exception gets is the handler's own
                     let own = h.name.iter().map(|n| (n.to_string(), None)).collect();
-                    self.scopes.push((false, own));
+                    self.within(false, own, Giver::Other);
                     h.body.iter().for_each(|s| self.stmt(s));
-                    self.scopes.pop();
+                    self.leave();
                 }
                 x.orelse.iter().chain(&x.finalbody).for_each(|s| self.stmt(s));
                 return;
@@ -1894,7 +2053,7 @@ struct Reach {
 
 impl Linker {
     fn scan(&self, m: usize, s: &'static Stmt) -> Vec<Use> {
-        let mut scan = Scan { module: &self.modules[m], scopes: Vec::new(), uses: Vec::new() };
+        let mut scan = Scan { module: &self.modules[m], scopes: Vec::new(), givers: Vec::new(), uses: Vec::new() };
         scan.stmt(s);
         self.settle_looks(m, scan.uses)
     }
@@ -1924,10 +2083,14 @@ impl Linker {
         let mut gone = 0..0;
         for u in uses {
             let at = match &u {
-                Use::Name { start, .. } | Use::Look { start, .. } | Use::Quoted { start, .. } => *start,
+                Use::Name { start, .. } | Use::Look { start, .. } | Use::Ask { start, .. } | Use::Quoted { start, .. } => *start,
                 _ => usize::MAX,
             };
             if gone.contains(&at) {
+                continue;
+            }
+            if let Use::Ask { .. } = u {
+                self.settle_ask(m, u, &mut out);
                 continue;
             }
             let Use::Look { start, end, chain, local, name, default } = u else {
@@ -1945,8 +2108,7 @@ impl Linker {
                 continue;
             }
             let module = &self.modules[x];
-            let unsure = module.names.contains_key(&name) || module.names.contains_key("__getattr__") || name.starts_with("__")
-                || module.imports.values().any(|i| i.star_external) || self.sets_attribute(&name);
+            let unsure = module.names.contains_key(&name) || self.may_get(x, &name);
             let closed = default.filter(|(_, to)| self.modules[m].source.get(*to..end).is_some_and(|rest| rest.trim() == ")"));
             match closed {
                 Some((from, _)) if !unsure => {
@@ -1957,6 +2119,46 @@ impl Linker {
             }
         }
         out
+    }
+
+    /// Whether the module can come to have a name that it does not write
+    fn may_get(&self, m: usize, name: &str) -> bool {
+        let module = &self.modules[m];
+        module.names.contains_key("__getattr__") || name.starts_with("__") || module.imports.values().any(|i| i.star_external) || self.sets_attribute(name)
+    }
+
+    /// `getattr(module, by)` where `by` can only be one of a few names
+    fn settle_ask(&self, m: usize, u: Use, out: &mut Vec<Use>) {
+        let Use::Ask { start, end, chain, local, by, names, default } = u else { return };
+        let at = chain[0].1 - chain[0].0.len();
+        let reading = |chain: Vec<(String, usize)>| Use::Name { start: at, chain, store: false, local: local.clone(), shown: false };
+        let Some(x) = self.module_at(m, &chain, &local) else { return out.push(reading(chain)) };
+        let source = self.modules[m].source;
+        // what is written out has no effect, so leaving it out changes nothing
+        let plain = default.filter(|(from, to)| ast::Expr::parse(&source[*from..*to], "<default>").is_ok_and(|e| matches!(e, Expr::Constant(_))));
+        let mut of = Vec::new();
+        for name in names {
+            let full: Vec<(String, usize)> = chain.iter().cloned().chain([(name.clone(), end)]).collect();
+            if matches!(self.member(x, &name, 0), Some(Found::Own(..))) && self.surely(x, &name, 0) {
+                of.push((name, Some(full)));
+            } else if self.member(x, &name, 0).is_none() && !self.modules[x].names.contains_key(&name) && !self.may_get(x, &name) {
+                if default.is_none() {
+                    // stops the conversion, and says which name is not there
+                    return out.push(reading(full));
+                }
+                if plain.is_none() {
+                    return out.push(reading(chain));
+                }
+                of.push((name, None));
+            } else {
+                return out.push(reading(chain));
+            }
+        }
+        if default.is_some() && plain.is_none() || source[end..].trim_start().strip_prefix('=').is_some_and(|rest| !rest.starts_with('=')) {
+            return out.push(reading(chain));
+        }
+        out.extend(of.iter().filter_map(|(_, full)| full.clone()).map(reading));
+        out.push(Use::Pick { start, end, by, of, local: local.clone(), default });
     }
 
     fn import_module(&self, m: usize, reach: &mut Reach) {
@@ -2274,8 +2476,33 @@ impl Linker {
         let start = decorators.and_then(|d| source[..start_of(d)].rfind('@')).map_or(start_of(s), |at| at.min(start_of(s)));
         let end = end_of(s);
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        for u in reach.uses.get(&(m, i)).into_iter().flatten() {
+        let uses = reach.uses.get(&(m, i)).map_or(&[][..], |u| u.as_slice());
+        let picks: Vec<(usize, usize)> = uses.iter().filter_map(|u| if let Use::Pick { start, end, .. } = u { Some((*start, *end)) } else { None }).collect();
+        for u in uses {
             match u {
+                // `Pick` writes these
+                Use::Name { start: from, .. } if picks.iter().any(|(a, b)| a <= from && from < b) => {}
+                Use::Pick { start: from, end: to, by, of, local, default } => {
+                    let value = |full: &Option<Vec<(String, usize)>>| match full {
+                        None => default.map(|(a, b)| source[a..b].to_string()),
+                        Some(full) => match self.follow(m, full, false, local) {
+                            Ok((Found::Own(x, name), _)) => names.own.get(&(x, name)).cloned(),
+                            _ => None,
+                        },
+                    };
+                    let written = of.iter().map(|(name, full)| Some((name, value(full)?))).collect::<Option<Vec<_>>>();
+                    let Some(mut written) = written else { return Err(self.problem(m, *from, "getattr() with a module")) };
+                    // the last one needs no question
+                    let last = written.pop().map(|w| w.1).unwrap_or_default();
+                    let with = |quote: char| {
+                        let asked: String = written.iter().map(|(name, value)| format!("{value} if {by} == {quote}{name}{quote} else ")).collect();
+                        format!("({asked}{last})")
+                    };
+                    // one of the quotes may be that of an f-string around this
+                    let fits = |text: &String| ast::Suite::parse(&format!("{}{text}{}", &source[start..*from], &source[*to..end]), "<statement>").is_ok();
+                    let Some(text) = ['"', '\''].into_iter().map(with).find(fits) else { return Err(self.problem(m, *from, "getattr() with a module inside this text")) };
+                    edits.push((*from, *to, text));
+                }
                 Use::Name { start: from, chain, store, local, shown } => {
                     let (found, used) = self.follow(m, chain, *store, local).map_err(|what| self.problem(m, *from, what))?;
                     let last = match found {
@@ -2314,7 +2541,7 @@ impl Linker {
                     text.extend(module.imports.get(from).and_then(|x| self.write_import(m, x, Some(names))));
                     edits.push((*from, *to, if text.is_empty() { "pass".to_string() } else { text.join("; ") }));
                 }
-                Use::Look { start: from, .. } => return Err(self.problem(m, *from, "getattr() with a module")),
+                Use::Look { start: from, .. } | Use::Ask { start: from, .. } => return Err(self.problem(m, *from, "getattr() with a module")),
                 Use::Default { start: from, end: to } => edits.push((*from, *to, "(".to_string())),
                 Use::Global { start: from, end: to, names: list } => {
                     let list: Vec<String> = list.iter().map(|n| names.own.get(&(m, n.clone())).unwrap_or(n).clone()).collect();
