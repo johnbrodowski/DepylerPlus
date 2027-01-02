@@ -141,6 +141,10 @@ impl Gen {
                 }
             }
             Ty::Ext(path) => return self.layer_iter(e, &path, offset),
+            Ty::None => {
+                let stop = self.throw("py::Exc::new(\"TypeError\", \"'NoneType' object is not iterable\")");
+                (format!("{{ {}; if true {{ {stop} }} std::iter::empty::<py::Value>() }}", e.own()), Ty::Any)
+            }
             other => return self.no(offset, format!("looping over {}", self.show(&other))),
         })
     }
@@ -1049,6 +1053,12 @@ impl Gen {
             "__depyler_stop__" => {
                 let what = self.arg_as(g.need(0)?, &Ty::Str)?;
                 E::atom(format!("py::unsupported(&{}.to_string())", what.head()), Ty::Never)
+            }
+            // nor is this for a program: the stand-ins for other web libraries send with it
+            "__depyler_ask__" => {
+                let asked = self.arg(g.need(0)?, &super::web::REQUEST)?;
+                let limit = self.seconds(g.at.get(1))?;
+                E::atom(self.up(&format!("py::web::ask_plainly({}, {limit})", asked.by_ref())), super::web::RESPONSE)
             }
             "open" => self.open(g)?,
             "id" => {

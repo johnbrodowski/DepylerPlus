@@ -30,11 +30,16 @@ struct Writer<'a> {
     indent: Option<String>,
     sort: bool,
     ascii: bool,
+    /// Whether `NaN` and the infinities may be written, which JSON itself has no form for
+    nan: bool,
     item_sep: String,
     key_sep: String,
 }
 
 impl Writer<'_> {
+    fn out_of_range(&self, f: f64) -> Exc {
+        Exc::new("ValueError", &format!("Out of range float values are not JSON compliant: {}", float_repr(f)))
+    }
     fn line(&self, depth: usize, out: &mut String) {
         if let Some(indent) = &self.indent {
             out.push('\n');
@@ -64,6 +69,7 @@ impl Writer<'_> {
             Value::None => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Int(i) => out.push_str(&i.to_string()),
+            Value::Float(f) if !self.nan && !f.is_finite() => return Err(self.out_of_range(*f)),
             Value::Float(f) if f.is_nan() => out.push_str("NaN"),
             Value::Float(f) if f.is_infinite() => out.push_str(if *f > 0.0 { "Infinity" } else { "-Infinity" }),
             Value::Float(f) => out.push_str(&float_repr(*f)),
@@ -113,12 +119,12 @@ impl Writer<'_> {
     }
 }
 
-pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>, default: Default) -> Res<Str> {
+pub fn dumps(value: &Value, indent: Option<i64>, sort: bool, ascii: bool, nan: bool, separators: Option<(Str, Str)>, default: Default) -> Res<Str> {
     let usual = if indent.is_some() { "," } else { ", " };
     let (item_sep, key_sep) = separators.map_or((usual.to_string(), ": ".to_string()), |(item, key)| (item.to_string(), key.to_string()));
     let indent = indent.map(|n| " ".repeat(n.max(0) as usize));
     let mut out = String::new();
-    Writer { default: RefCell::new(default), indent, sort, ascii, item_sep, key_sep }.value(value, 0, &mut out)?;
+    Writer { default: RefCell::new(default), indent, sort, ascii, nan, item_sep, key_sep }.value(value, 0, &mut out)?;
     Ok(Str::from(out))
 }
 
@@ -301,8 +307,8 @@ impl Reader<'_> {
     }
 }
 
-pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool, separators: Option<(Str, Str)>, default: Default) -> Res<()> {
-    file.write(&dumps(value, indent, sort, ascii, separators, default)?).map(|_| ())
+pub fn dump(value: &Value, file: &super::files::File, indent: Option<i64>, sort: bool, ascii: bool, nan: bool, separators: Option<(Str, Str)>, default: Default) -> Res<()> {
+    file.write(&dumps(value, indent, sort, ascii, nan, separators, default)?).map(|_| ())
 }
 
 pub fn load(file: &super::files::File) -> Res<Value> {

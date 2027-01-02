@@ -1191,6 +1191,8 @@ impl Object for Opener {
 struct Way {
     proxies: Vec<(String, String)>,
     says: Vec<(Str, Str)>,
+    /// Hand back any answer: follow no redirect and raise no `HTTPError`
+    plainly: bool,
 }
 
 fn says_python() -> List<(Str, Str)> {
@@ -1224,7 +1226,7 @@ impl Opener {
         *self.0 .1.borrow_mut() = headers;
     }
     pub fn open(&self, request: &Request, data: Value, limit: Option<f64>) -> Res<Response> {
-        open(&Way { proxies: self.0 .0.clone(), says: self.addheaders().iter().collect() }, request, data, limit)
+        open(&Way { proxies: self.0 .0.clone(), says: self.addheaders().iter().collect(), plainly: false }, request, data, limit)
     }
 }
 
@@ -1242,7 +1244,13 @@ static USUAL: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::
 /// `urlopen`
 pub fn urlopen(request: &Request, data: Value, limit: Option<f64>) -> Res<Response> {
     let proxies = USUAL.get_or_init(default_proxies).clone();
-    open(&Way { proxies, says: says_python().iter().collect() }, request, data, limit)
+    open(&Way { proxies, says: says_python().iter().collect(), plainly: false }, request, data, limit)
+}
+
+/// One request and its answer, whatever that is: what the stand-ins for other libraries are built on
+pub fn ask_plainly(request: &Request, limit: Option<f64>) -> Res<Response> {
+    let proxies = USUAL.get_or_init(default_proxies).clone();
+    open(&Way { proxies, says: Vec::new(), plainly: true }, request, Value::None, limit)
 }
 
 /// What `urlopen` is given when its type is only known at run time
@@ -1278,7 +1286,7 @@ fn open(way: &Way, request: &Request, data: Value, limit: Option<f64>) -> Res<Re
         return Err(url_error(Value::Str(st(&format!("unknown url type: {}", &*scheme)))));
     }
     let answer = send(request, &scheme, limit)?;
-    if (200..300).contains(&answer.status()) {
+    if way.plainly || (200..300).contains(&answer.status()) {
         return Ok(answer);
     }
     redirected(way, request, answer, limit)
@@ -1291,7 +1299,7 @@ fn prepare(way: &Way, request: &Request) -> Res<()> {
     match request.data() {
         Value::None => {}
         Value::Bytes(data) => {
-            if !request.has_header(&st("Content-type")) {
+            if !way.plainly && !request.has_header(&st("Content-type")) {
                 once("Content-type", "application/x-www-form-urlencoded");
             }
             if !request.has_header(&st("Content-length")) && !request.has_header(&st("Transfer-encoding")) {

@@ -14,6 +14,7 @@ pub enum Action {
     Count,
     Help,
     Version,
+    Command,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +25,8 @@ pub enum Nargs {
     ZeroOrMore,
     OneOrMore,
     Exactly(usize),
+    /// A command and all that follows it
+    Command,
 }
 
 /// Which `formatter_class` lays out the help
@@ -77,6 +80,7 @@ pub struct ArgSpec {
     pub hidden: bool,
     pub metavar: Option<Str>,
     pub version: Option<Str>,
+    pub commands: Option<Commands>,
 }
 
 impl Default for ArgSpec {
@@ -95,6 +99,7 @@ impl Default for ArgSpec {
             hidden: false,
             metavar: None,
             version: None,
+            commands: None,
         }
     }
 }
@@ -114,6 +119,72 @@ struct Entry {
     hidden: bool,
     metavar: Option<String>,
     version: String,
+    commands: Option<Commands>,
+}
+
+impl Entry {
+    fn choices(&self) -> Option<Vec<Value>> {
+        match &self.commands {
+            Some(commands) => Some(commands.0.borrow().parsers.iter().map(|(name, _)| Value::Str(Str::from(name.as_str()))).collect()),
+            None => self.choices.clone(),
+        }
+    }
+    /// Not among what was parsed: a command that no `dest` was asked for
+    fn unnamed(&self) -> bool {
+        self.commands.is_some() && self.dest.is_empty()
+    }
+}
+
+/// What `add_subparsers` gives: the commands, each with a parser of its own
+#[derive(Clone)]
+pub struct Commands(Rc<std::cell::RefCell<CommandList>>);
+struct CommandList {
+    prefix: String,
+    /// Its `metavar` or `dest`, for what is said when something is wrong
+    called: Option<String>,
+    title: Option<(String, Option<String>)>,
+    parsers: Vec<(String, ArgParser)>,
+    /// The lines of the help: for those that were given one
+    told: Vec<Rc<Entry>>,
+}
+
+impl Commands {
+    /// `add_parser`
+    pub fn add(&self, name: Str, aliases: Vec<Str>, help: Option<Str>, mut setup: Setup) -> Res<ArgParser> {
+        let taken = |name: &str| self.0.borrow().parsers.iter().any(|(have, _)| have == name);
+        if taken(&name) {
+            return Err(self.wrong(&format!("conflicting subparser: {name}")));
+        }
+        if let Some(alias) = aliases.iter().find(|alias| taken(alias)) {
+            return Err(self.wrong(&format!("conflicting subparser alias: {alias}")));
+        }
+        if setup.prog.is_none() {
+            setup.prog = Some(Str::from(format!("{} {name}", self.0.borrow().prefix)));
+        }
+        let parser = ArgParser::new(setup);
+        let mut list = self.0.borrow_mut();
+        if let Some(help) = help {
+            let others = aliases.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            let shown = if others.is_empty() { name.to_string() } else { format!("{name} ({others})") };
+            let spec = ArgSpec { flags: vec![name.clone()], help: Some(help), metavar: Some(Str::from(shown)), ..ArgSpec::default() };
+            list.told.push(Rc::new(entry_of(spec)));
+        }
+        for name in std::iter::once(&name).chain(&aliases) {
+            list.parsers.push((name.to_string(), parser.clone()));
+        }
+        Ok(parser)
+    }
+    fn wrong(&self, message: &str) -> Exc {
+        let list = self.0.borrow();
+        let names = || format!("{{{}}}", list.parsers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(","));
+        Exc::new("ArgumentError", &format!("argument {}: {message}", list.called.clone().unwrap_or_else(names)))
+    }
+    fn told(&self) -> Vec<Rc<Entry>> {
+        self.0.borrow().told.clone()
+    }
+    fn titled(&self) -> bool {
+        self.0.borrow().title.is_some()
+    }
 }
 
 /// Why parsing stopped: a message for the person, or an exception
@@ -141,6 +212,8 @@ struct Found {
 struct Parser {
     setup: Setup,
     entries: Vec<Rc<Entry>>,
+    /// From `set_defaults`
+    defaults: Vec<(Str, Value)>,
 }
 
 #[derive(Clone)]
@@ -153,6 +226,9 @@ fn quoted(text: &str) -> String {
     Str::from(text).repr()
 }
 
+/// Where a command leaves the strings its parser had no use for
+const LEFT_OVER: &str = "_unrecognized_args";
+
 fn leave(code: i64) -> Exc {
     Exc::with_args("SystemExit", vec![Value::Int(code)])
 }
@@ -160,7 +236,7 @@ fn leave(code: i64) -> Exc {
 impl ArgParser {
     pub fn new(setup: Setup) -> Self {
         let add_help = setup.add_help;
-        let parser = ArgParser(Rc::new(std::cell::RefCell::new(Parser { setup, entries: Vec::new() })));
+        let parser = ArgParser(Rc::new(std::cell::RefCell::new(Parser { setup, entries: Vec::new(), defaults: Vec::new() })));
         if add_help {
             parser.add_argument(ArgSpec {
                 flags: vec![Str::from("-h"), Str::from("--help")],
@@ -173,50 +249,44 @@ impl ArgParser {
     }
 
     pub fn add_argument(&self, spec: ArgSpec) {
-        let flags: Vec<String> = spec.flags.iter().map(|s| s.to_string()).collect();
-        let positional = flags.is_empty() || (flags.len() == 1 && !flags[0].starts_with('-'));
-        let dest = match &spec.dest {
-            Some(dest) => dest.to_string(),
-            None if positional => flags.first().cloned().unwrap_or_default(),
-            None => {
-                let pick = flags.iter().find(|f| f.starts_with("--")).or_else(|| flags.first());
-                pick.map(|f| f.trim_start_matches('-').replace('-', "_")).unwrap_or_default()
+        let mut entry = entry_of(spec.clone());
+        if spec.default.is_none() {
+            let set = self.0.borrow().defaults.iter().find(|(name, _)| **name == *entry.dest).map(|(_, value)| value.clone());
+            entry.default = set.unwrap_or(entry.default);
+        }
+        self.0.borrow_mut().entries.push(Rc::new(entry));
+    }
+
+    pub fn set_defaults(&self, given: Vec<(Str, Value)>) {
+        let mut parser = self.0.borrow_mut();
+        for (name, value) in given {
+            for entry in parser.entries.iter_mut().filter(|e| *e.dest == *name) {
+                if let Some(entry) = Rc::get_mut(entry) {
+                    entry.default = value.clone();
+                }
             }
+            parser.defaults.retain(|(have, _)| *have != name);
+            parser.defaults.push((name, value));
+        }
+    }
+
+    /// `add_subparsers`
+    pub fn commands(&self, mut spec: ArgSpec, title: Option<(Str, Option<Str>)>, prog: Option<Str>) -> Res<Commands> {
+        if self.entries().iter().any(|e| e.commands.is_some()) {
+            return Err(Exc::new("ArgumentError", "cannot have multiple subparser arguments"));
+        }
+        let usual = || match &self.0.borrow().setup.usage {
+            Some(usage) => usage.replace("%(prog)s", &self.prog()).replace("%%", "%"),
+            None => std::iter::once(self.prog()).chain(self.entries().iter().filter(|e| e.flags.is_empty()).map(|e| args_text(e))).collect::<Vec<_>>().join(" "),
         };
-        let nargs = match spec.action {
-            Action::Store | Action::Append => spec.nargs.unwrap_or(Nargs::Single),
-            _ => Nargs::Flag,
-        };
-        let (constant, default) = match spec.action {
-            Action::StoreTrue => (Value::Bool(true), spec.default.clone().unwrap_or(Value::Bool(false))),
-            Action::StoreFalse => (Value::Bool(false), spec.default.clone().unwrap_or(Value::Bool(true))),
-            _ => (spec.constant.clone().unwrap_or(Value::None), spec.default.clone().unwrap_or(Value::None)),
-        };
-        let required = if positional {
-            !matches!(nargs, Nargs::Optional | Nargs::ZeroOrMore)
-        } else {
-            spec.required.unwrap_or(false)
-        };
-        let help = match (&spec.help, spec.action) {
-            (Some(help), _) => help.to_string(),
-            (None, Action::Version) => "show program's version number and exit".to_string(),
-            (None, _) => String::new(),
-        };
-        self.0.borrow_mut().entries.push(Rc::new(Entry {
-            flags: if positional { Vec::new() } else { flags },
-            dest,
-            action: spec.action,
-            nargs,
-            constant,
-            default,
-            kind: spec.kind,
-            choices: spec.choices,
-            required,
-            help,
-            hidden: spec.hidden,
-            metavar: spec.metavar.map(|m| m.to_string()),
-            version: spec.version.map(|v| v.to_string()).unwrap_or_default(),
-        }));
+        let prefix = prog.map_or_else(usual, |p| p.to_string());
+        let title = title.map(|(title, more)| (title.to_string(), more.map(|m| m.to_string())));
+        let called = spec.metavar.as_ref().or(spec.dest.as_ref()).map(|name| name.to_string());
+        let made = Commands(Rc::new(std::cell::RefCell::new(CommandList { prefix, called, title, parsers: Vec::new(), told: Vec::new() })));
+        spec.action = Action::Command;
+        spec.commands = Some(made.clone());
+        self.add_argument(spec);
+        Ok(made)
     }
 
     pub fn parse_args(&self, argv: Option<List<Str>>) -> Res<Namespace> {
@@ -276,12 +346,27 @@ impl ArgParser {
     // ------------------------------------------------------- parsing ----
 
     fn parse(&self, args: &[String]) -> Result<Dict<Str, Value>, Stop> {
+        let (out, extras) = self.parse_known(args)?;
+        if !extras.is_empty() {
+            return Err(Stop::Usage(format!("unrecognized arguments: {}", extras.join(" "))));
+        }
+        Ok(out)
+    }
+
+    /// What was parsed, and the strings nothing here is for
+    fn parse_known(&self, args: &[String]) -> Result<(Dict<Str, Value>, Vec<String>), Stop> {
         let entries = self.entries();
         let out = Dict::<Str, Value>::new(Vec::new());
         for e in &entries {
             let dest = Str::from(e.dest.as_str());
-            if !matches!(e.action, Action::Help | Action::Version) && out.get(&dest).is_none() {
+            if !matches!(e.action, Action::Help | Action::Version) && !e.unnamed() && out.get(&dest).is_none() {
                 out.put(dest, e.default.clone());
+            }
+        }
+
+        for (name, value) in self.0.borrow().defaults.iter() {
+            if !out.has(name) {
+                out.put(name.clone(), value.clone());
             }
         }
 
@@ -345,10 +430,12 @@ impl ArgParser {
         if !missing.is_empty() {
             return Err(Stop::Usage(format!("the following arguments are required: {}", missing.join(", "))));
         }
-        if !extras.is_empty() {
-            return Err(Stop::Usage(format!("unrecognized arguments: {}", extras.join(" "))));
+        let more = Str::from(LEFT_OVER);
+        if let Some(Value::List(left)) = out.get(&more) {
+            extras.extend(left.iter().map(|one| one.py_str()));
+            out.delete(&more)?;
         }
-        Ok(out)
+        Ok((out, extras))
     }
 
     /// What this string may be as an option, or `None` for a plain value
@@ -503,7 +590,8 @@ impl ArgParser {
         }
         for (&at, &count) in left.iter().zip(&counts) {
             let mut strings = args[start.min(args.len())..(start + count).min(args.len())].to_vec();
-            if pattern[start.min(pattern.len())..(start + count).min(pattern.len())].contains(&b'-') {
+            let marked = &pattern[start.min(pattern.len())..(start + count).min(pattern.len())];
+            if if entries[at].commands.is_some() { marked.first() == Some(&b'-') } else { marked.contains(&b'-') } {
                 if let Some(i) = strings.iter().position(|s| s == "--") {
                     strings.remove(i);
                 }
@@ -535,6 +623,7 @@ impl ArgParser {
                 let before = out.get(&dest).and_then(|v| v.whole()).unwrap_or(0);
                 out.put(dest, Value::Int(before + 1));
             }
+            Action::Command => self.command(e, strings, out)?,
             Action::Help => {
                 self.print_help()?;
                 return Err(Stop::Raise(leave(0)));
@@ -545,6 +634,29 @@ impl ArgParser {
                 print(&finish(text_block(&text, layout, width())));
                 return Err(Stop::Raise(leave(0)));
             }
+        }
+        Ok(())
+    }
+
+    /// Hand the strings after a command to the parser of that command
+    fn command(&self, e: &Entry, strings: &[String], out: &Dict<Str, Value>) -> Result<(), Stop> {
+        let (Some(commands), Some((name, rest))) = (&e.commands, strings.split_first()) else { return Ok(()) };
+        let said = Value::Str(Str::from(name.as_str()));
+        check(e, &said)?;
+        if !e.unnamed() {
+            out.put(Str::from(e.dest.as_str()), said);
+        }
+        let found = commands.0.borrow().parsers.iter().find(|(have, _)| have == name).map(|(_, parser)| parser.clone());
+        let Some(parser) = found else { return Ok(()) };
+        let (inner, left) = match parser.parse_known(rest) {
+            Err(Stop::Usage(message)) => return Err(Stop::Raise(parser.error(Str::from(message)))),
+            other => other?,
+        };
+        for (name, value) in inner.items() {
+            out.put(name, value);
+        }
+        if !left.is_empty() {
+            out.put(Str::from(LEFT_OVER), List::new(left.iter().map(|one| Value::Str(Str::from(one.as_str()))).collect()).into_value());
         }
         Ok(())
     }
@@ -631,10 +743,10 @@ impl ArgParser {
         let entries = self.entries();
         let width = width();
         let max_help = 24.min(width.saturating_sub(20).max(4));
-        let longest = entries.iter().filter(|e| !e.hidden).map(|e| length(&invocation(e)) + 2).max().unwrap_or(0);
+        let under = entries.iter().filter_map(|e| e.commands.as_ref()).flat_map(Commands::told).map(|e| length(&invocation(&e)) + 4);
+        let longest = entries.iter().filter(|e| !e.hidden).map(|e| length(&invocation(e)) + 2).chain(under).max().unwrap_or(0);
         let help_position = (longest + 2).min(max_help);
         let help_width = width.saturating_sub(help_position).max(11);
-        let action_width = help_position.saturating_sub(4);
 
         let mut out = self.usage_block();
         if let Some(text) = &setup.description {
@@ -642,40 +754,61 @@ impl ArgParser {
         }
         for (title, positional) in [("positional arguments", true), ("options", false)] {
             let mut items = String::new();
-            for e in entries.iter().filter(|e| !e.hidden && e.flags.is_empty() == positional) {
-                let inv = invocation(e);
-                let mut indent_first = help_position;
-                if e.help.is_empty() {
-                    items.push_str(&format!("  {inv}\n"));
-                } else if length(&inv) <= action_width {
-                    items.push_str(&format!("  {inv:<action_width$}  "));
-                    indent_first = 0;
-                } else {
-                    items.push_str(&format!("  {inv}\n"));
-                }
-                if !e.help.trim().is_empty() {
-                    let text = self.help_text(e, layout)?;
-                    let lines = if layout == Layout::RawText {
-                        text.lines().map(str::to_string).collect()
-                    } else {
-                        wrap(&collapse(&text), help_width)
-                    };
-                    for (n, line) in lines.iter().enumerate() {
-                        let indent = if n == 0 { indent_first } else { help_position };
-                        items.push_str(&format!("{:indent$}{line}\n", ""));
-                    }
-                } else if !e.help.is_empty() && !items.ends_with('\n') {
-                    items.push('\n');
-                }
+            for e in entries.iter().filter(|e| !e.hidden && e.flags.is_empty() == positional && !e.commands.as_ref().is_some_and(Commands::titled)) {
+                self.help_item(e, 2, (help_position, help_width), layout, &mut items)?;
             }
             if !items.is_empty() {
                 out.push_str(&format!("\n{title}:\n{items}\n"));
             }
         }
+        for e in &entries {
+            let Some((title, about)) = e.commands.as_ref().and_then(|c| c.0.borrow().title.clone()) else { continue };
+            out.push_str(&format!("\n{title}:\n"));
+            if let Some(about) = about {
+                for line in text_block(&self.filled(&about)?, layout, width.saturating_sub(2).max(11)).lines() {
+                    out.push_str(&if line.is_empty() { "\n".to_string() } else { format!("  {line}\n") });
+                }
+            }
+            self.help_item(e, 2, (help_position, help_width), layout, &mut out)?;
+            out.push('\n');
+        }
         if let Some(text) = &setup.epilog {
             out.push_str(&text_block(&self.filled(text)?, layout, width));
         }
         Ok(Str::from(finish(out)))
+    }
+
+    /// One argument in the help, and the commands that go under it
+    fn help_item(&self, e: &Entry, indent: usize, (help_position, help_width): (usize, usize), layout: Layout, items: &mut String) -> Res<()> {
+        let (margin, action_width) = (" ".repeat(indent), help_position.saturating_sub(indent + 2));
+        let inv = invocation(e);
+        let mut indent_first = help_position;
+        if e.help.is_empty() {
+            items.push_str(&format!("{margin}{inv}\n"));
+        } else if length(&inv) <= action_width {
+            items.push_str(&format!("{margin}{inv:<action_width$}  "));
+            indent_first = 0;
+        } else {
+            items.push_str(&format!("{margin}{inv}\n"));
+        }
+        if !e.help.trim().is_empty() {
+            let text = self.help_text(e, layout)?;
+            let lines = if layout == Layout::RawText {
+                text.lines().map(str::to_string).collect()
+            } else {
+                wrap(&collapse(&text), help_width)
+            };
+            for (n, line) in lines.iter().enumerate() {
+                let indent = if n == 0 { indent_first } else { help_position };
+                items.push_str(&format!("{:indent$}{line}\n", ""));
+            }
+        } else if !e.help.is_empty() && !items.ends_with('\n') {
+            items.push('\n');
+        }
+        for under in e.commands.iter().flat_map(Commands::told) {
+            self.help_item(&under, indent + 2, (help_position, help_width), layout, items)?;
+        }
+        Ok(())
     }
 
     /// The help of one argument, with `%(default)s` and the like filled in
@@ -690,7 +823,7 @@ impl ArgParser {
         }
         let text = |t: &str| Value::Str(Str::from(t));
         let or_none = |found: Option<Value>| found.unwrap_or(Value::None);
-        let choices = e.choices.as_ref().map(|all| text(&all.iter().map(|c| c.py_str()).collect::<Vec<_>>().join(", ")));
+        let choices = e.choices().map(|all| text(&all.iter().map(|c| c.py_str()).collect::<Vec<_>>().join(", ")));
         let flags = List::new(e.flags.iter().map(|f| text(f)).collect()).into_value();
         let nargs = match e.nargs {
             Nargs::Flag => Value::Int(0),
@@ -699,6 +832,7 @@ impl ArgParser {
             Nargs::ZeroOrMore => text("*"),
             Nargs::OneOrMore => text("+"),
             Nargs::Exactly(n) => Value::Int(n as i64),
+            Nargs::Command => text("A..."),
         };
         let params = vec![
             ("prog", text(&self.prog())),
@@ -738,18 +872,68 @@ fn is_negative_number(text: &str) -> bool {
 }
 
 /// What an argument is called in messages
+/// What one `add_argument` adds
+fn entry_of(spec: ArgSpec) -> Entry {
+    let flags: Vec<String> = spec.flags.iter().map(|s| s.to_string()).collect();
+    let positional = flags.is_empty() || (flags.len() == 1 && !flags[0].starts_with('-'));
+    let dest = match &spec.dest {
+        Some(dest) => dest.to_string(),
+        None if positional => flags.first().cloned().unwrap_or_default(),
+        None => {
+            let pick = flags.iter().find(|f| f.starts_with("--")).or_else(|| flags.first());
+            pick.map(|f| f.trim_start_matches('-').replace('-', "_")).unwrap_or_default()
+        }
+    };
+    let nargs = match spec.action {
+        Action::Store | Action::Append => spec.nargs.unwrap_or(Nargs::Single),
+        Action::Command => Nargs::Command,
+        _ => Nargs::Flag,
+    };
+    let (constant, default) = match spec.action {
+        Action::StoreTrue => (Value::Bool(true), spec.default.clone().unwrap_or(Value::Bool(false))),
+        Action::StoreFalse => (Value::Bool(false), spec.default.clone().unwrap_or(Value::Bool(true))),
+        _ => (spec.constant.clone().unwrap_or(Value::None), spec.default.clone().unwrap_or(Value::None)),
+    };
+    let required = if positional && spec.commands.is_none() {
+        !matches!(nargs, Nargs::Optional | Nargs::ZeroOrMore)
+    } else {
+        spec.required.unwrap_or(false)
+    };
+    let help = match (&spec.help, spec.action) {
+        (Some(help), _) => help.to_string(),
+        (None, Action::Version) => "show program's version number and exit".to_string(),
+        (None, _) => String::new(),
+    };
+    Entry {
+        flags: if positional { Vec::new() } else { flags },
+        dest,
+        action: spec.action,
+        nargs,
+        constant,
+        default,
+        kind: spec.kind,
+        choices: spec.choices,
+        required,
+        help,
+        hidden: spec.hidden,
+        metavar: spec.metavar.map(|m| m.to_string()),
+        version: spec.version.map(|v| v.to_string()).unwrap_or_default(),
+        commands: spec.commands,
+    }
+}
+
 fn name_of(e: &Entry) -> String {
     if !e.flags.is_empty() {
         e.flags.join("/")
     } else {
-        e.metavar.clone().unwrap_or_else(|| e.dest.clone())
+        e.metavar.clone().unwrap_or_else(|| if e.unnamed() { metavar(e) } else { e.dest.clone() })
     }
 }
 
 fn metavar(e: &Entry) -> String {
     if let Some(name) = &e.metavar {
         name.clone()
-    } else if let Some(all) = &e.choices {
+    } else if let Some(all) = e.choices() {
         format!("{{{}}}", all.iter().map(|c| c.py_str()).collect::<Vec<_>>().join(","))
     } else if e.flags.is_empty() {
         e.dest.clone()
@@ -768,6 +952,7 @@ fn args_text(e: &Entry) -> String {
         Nargs::ZeroOrMore => format!("[{m} ...]"),
         Nargs::OneOrMore => format!("{m} [{m} ...]"),
         Nargs::Exactly(n) => vec![m; n].join(" "),
+        Nargs::Command => format!("{m} ..."),
     }
 }
 
@@ -796,7 +981,7 @@ fn value_of(e: &Entry, text: &str) -> Result<Value, Stop> {
 }
 
 fn check(e: &Entry, value: &Value) -> Result<(), Stop> {
-    let Some(all) = &e.choices else { return Ok(()) };
+    let Some(all) = e.choices() else { return Ok(()) };
     if all.iter().any(|c| c.py_eq(value)) {
         return Ok(());
     }
@@ -851,11 +1036,16 @@ fn how_many(nargs: Nargs, pattern: &[u8]) -> Result<usize, String> {
         Nargs::Exactly(n) if pattern.iter().take_while(|&&c| c == b'A' || c == b'O').count() >= n => Ok(n),
         Nargs::Exactly(1) => Err("expected 1 argument".to_string()),
         Nargs::Exactly(n) => Err(format!("expected {n} arguments")),
+        // only ever a positional argument
+        Nargs::Command => Ok(0),
     }
 }
 
 /// Whether a positional argument may take exactly this stretch
 fn fits(nargs: Nargs, part: &[u8]) -> bool {
+    if nargs == Nargs::Command {
+        return part.iter().find(|&&c| c != b'-') == Some(&b'A');
+    }
     if part.contains(&b'O') {
         return false;
     }
@@ -867,6 +1057,7 @@ fn fits(nargs: Nargs, part: &[u8]) -> bool {
         Nargs::ZeroOrMore => true,
         Nargs::OneOrMore => values >= 1,
         Nargs::Exactly(n) => values == n,
+        Nargs::Command => false,
     }
 }
 

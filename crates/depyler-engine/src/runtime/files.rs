@@ -170,12 +170,26 @@ struct FileObj {
     /// `name` and `mode`
     name: Str,
     opened: Str,
+    /// Gone once closed, as `tempfile.NamedTemporaryFile` has it
+    passing: bool,
+}
+
+impl Drop for FileObj {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl FileObj {
+    fn end(&mut self) {
+        self.mode = Mode::Closed;
+        if std::mem::take(&mut self.passing) {
+            let _ = std::fs::remove_file(&*self.name);
+        }
+    }
     fn standard(mode: Mode, name: &'static str) -> File {
         let (name, opened) = (s(name), s(if matches!(mode, Mode::Read(_)) { "r" } else { "w" }));
-        File(Rc::new(RefCell::new(FileObj { mode, native_lines: false, binary: false, any_end: false, name, opened })))
+        File(Rc::new(RefCell::new(FileObj { mode, native_lines: false, binary: false, any_end: false, name, opened, passing: false })))
     }
 }
 
@@ -246,7 +260,7 @@ pub fn open_decoding(name: impl AsRef<StdPath>, mode: &str, newline: Option<&str
         Some(how) => format!("{how}b{}", if mode.contains('+') { "+" } else { "" }),
         None => mode.to_string(),
     });
-    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines, binary, any_end, name, opened: opened_as }))))
+    Ok(File(Rc::new(RefCell::new(FileObj { mode: opened, native_lines, binary, any_end, name, opened: opened_as, passing: false }))))
 }
 
 fn check_mode(mode: &str) -> Res<()> {
@@ -366,6 +380,9 @@ pub fn os_fstat(number: i64) -> Res<Stat> {
 }
 
 impl File {
+    pub fn passes(&self) {
+        self.0.borrow_mut().passing = true;
+    }
     pub fn write_bytes(&self, bytes: &[u8]) -> Res<()> {
         let mut obj = self.0.borrow_mut();
         let (binary, both) = (obj.binary, obj.opened.contains('+'));
@@ -633,7 +650,7 @@ impl File {
         if !self.closed() {
             self.flush()?;
         }
-        self.0.borrow_mut().mode = Mode::Closed;
+        self.0.borrow_mut().end();
         Ok(())
     }
 }

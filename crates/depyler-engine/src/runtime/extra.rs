@@ -333,3 +333,71 @@ pub fn factorial(n: i64) -> Res<i64> {
 pub fn isclose(a: f64, b: f64, rel: f64, abs: f64) -> bool {
     a == b || (a - b).abs() <= (rel * a.abs().max(b.abs())).max(abs)
 }
+
+// ------------------------------------------------------------ deep copies ----
+
+type Copied = HashMap<usize, Value>;
+
+/// `copy.deepcopy`; what is in there twice is in the copy twice too
+pub fn deepcopy(value: &Value) -> Value {
+    deeper(value, &mut HashMap::new())
+}
+pub fn deepcopy_list(list: &List<Value>) -> List<Value> {
+    copied_list(list, &mut HashMap::new())
+}
+/// Only the values need a copy: what can be a key does not change
+pub fn deepcopy_dict<K: Py>(dict: &Dict<K, Value>) -> Dict<K, Value> {
+    copied_dict(dict, &mut HashMap::new())
+}
+
+fn copied_list(list: &List<Value>, done: &mut Copied) -> List<Value> {
+    let made = list.copy();
+    done.insert(Rc::as_ptr(&list.0) as usize, Value::List(made.clone()));
+    let items: Vec<Value> = list.iter().collect();
+    for (i, item) in items.iter().enumerate() {
+        let item = deeper(item, done);
+        made.0.borrow_mut()[i] = item;
+    }
+    made
+}
+fn copied_dict<K: Py>(dict: &Dict<K, Value>, done: &mut Copied) -> Dict<K, Value> {
+    let made = dict.copy();
+    for (key, item) in dict.items() {
+        made.put(key, deeper(&item, done));
+    }
+    made
+}
+fn deeper(value: &Value, done: &mut Copied) -> Value {
+    let known = |done: &Copied, at: usize| done.get(&at).cloned();
+    match value {
+        Value::List(list) => known(done, Rc::as_ptr(&list.0) as usize).unwrap_or_else(|| Value::List(copied_list(list, done))),
+        Value::Dict(dict) => {
+            let at = Rc::as_ptr(&dict.0) as usize;
+            if let Some(made) = known(done, at) {
+                return made;
+            }
+            let made = dict.copy();
+            done.insert(at, Value::Dict(made.clone()));
+            for (key, item) in dict.items() {
+                made.put(key, deeper(&item, done));
+            }
+            Value::Dict(made)
+        }
+        Value::Tuple(all) => {
+            let items: Vec<Value> = all.iter().collect();
+            let made: Vec<Value> = items.iter().map(|item| deeper(item, done)).collect();
+            if made.iter().zip(&items).all(|(new, old)| new.same(old)) { value.clone() } else { Value::Tuple(Tup::new(made)) }
+        }
+        Value::Set(set) if set.iter().all(|item| !matches!(item, Value::Obj(_) | Value::Tuple(_))) => {
+            let at = Rc::as_ptr(&set.0) as usize;
+            known(done, at).unwrap_or_else(|| {
+                let made = Value::Set(set.copy());
+                done.insert(at, made.clone());
+                made
+            })
+        }
+        Value::Set(_) | Value::Deque(_) | Value::Iter(_) => cannot(&format!("copy.deepcopy of a {}", value.type_name())),
+        Value::Obj(_) if value.plain().is_none() => cannot(&format!("copy.deepcopy of a {}", value.type_name())),
+        _ => value.clone(),
+    }
+}

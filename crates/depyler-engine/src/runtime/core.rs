@@ -383,6 +383,12 @@ impl Str {
     pub fn islower(&self) -> bool {
         self.chars().any(char::is_lowercase) && !self.chars().any(char::is_uppercase)
     }
+    pub fn isascii(&self) -> bool {
+        self.is_ascii()
+    }
+    pub fn isprintable(&self) -> bool {
+        self.chars().all(printable)
+    }
     pub fn isidentifier(&self) -> bool {
         let first = self.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic());
         first && self.chars().all(|c| c == '_' || c.is_alphanumeric())
@@ -3260,6 +3266,9 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("ssl.SSLError", "OSError"),
     ("ssl.SSLEOFError", "ssl.SSLError"),
     ("ssl.SSLCertVerificationError", "ssl.SSLError"),
+    ("SyntaxError", "Exception"),
+    ("IndentationError", "SyntaxError"),
+    ("TabError", "IndentationError"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -3274,6 +3283,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("struct.error", "Exception"),
     ("re.error", "Exception"),
     ("ArgumentTypeError", "Exception"),
+    ("ArgumentError", "Exception"),
     ("binascii.Error", "ValueError"),
     ("Warning", "Exception"),
     ("UserWarning", "Warning"),
@@ -4595,7 +4605,7 @@ fn most_arguments(value: &Value, name: &str) -> Option<usize> {
 /// types, and then the program stops instead of raising `AttributeError`
 fn missing_method(type_name: &str, name: &str) -> Exc {
     let has = match type_name {
-        "str" => "format_map isascii isprintable istitle maketrans translate",
+        "str" => "format_map istitle maketrans translate",
         "list" => "",
         "collections.deque" => "count extendleft index insert remove",
         "dict" => "fromkeys",
@@ -4615,7 +4625,7 @@ fn str_call(v: &Str, name: &str, args: &[Value]) -> Res<Value> {
     let most = match name {
         "format" => usize::MAX,
         "lower" | "upper" | "title" | "capitalize" | "swapcase" | "casefold" => 0,
-        "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isnumeric" | "isdecimal" => 0,
+        "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isnumeric" | "isdecimal" | "isascii" | "isprintable" => 0,
         "strip" | "lstrip" | "rstrip" | "removeprefix" | "removesuffix" | "partition" | "rpartition" => 1,
         "join" | "zfill" | "splitlines" | "expandtabs" => 1,
         "split" | "rsplit" | "ljust" | "rjust" | "center" => 2,
@@ -4645,6 +4655,8 @@ fn str_call(v: &Str, name: &str, args: &[Value]) -> Res<Value> {
         "isupper" => v.isupper().to_value(),
         "islower" => v.islower().to_value(),
         "isidentifier" => v.isidentifier().to_value(),
+        "isascii" => v.is_ascii().to_value(),
+        "isprintable" => v.isprintable().to_value(),
         "strip" => v.strip(maybe(0)?.as_ref()).to_value(),
         "lstrip" => v.lstrip(maybe(0)?.as_ref()).to_value(),
         "rstrip" => v.rstrip(maybe(0)?.as_ref()).to_value(),

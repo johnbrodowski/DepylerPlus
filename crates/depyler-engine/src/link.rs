@@ -591,11 +591,14 @@ impl Linker {
             "dateutil" => ("dateutil", include_str!("standins/dateutil.py"), true),
             "dateutil.tz" => ("dateutil", include_str!("standins/dateutil_tz.py"), true),
             "dateutil.parser" => ("dateutil", include_str!("standins/dateutil_parser.py"), true),
+            "uuid" => ("uuid", include_str!("standins/uuid.py"), false),
+            "httpx" => ("httpx", include_str!("standins/httpx.py"), true),
             _ => return None,
         };
         let real = match self.file_of(top) {
             None => true,
             Some(_) if top == "dateutil" => ["tz/tz.py", "parser/_parser.py", "relativedelta.py", "rrule.py"].iter().all(|f| self.root.join(top).join(f).is_file()),
+            Some(_) if top == "httpx" => ["_client.py", "_models.py", "_transports/base.py"].iter().all(|f| self.root.join(top).join(f).is_file()),
             Some((file, _)) => file.and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|t| t.contains("Super-special typing primitives")),
         };
         real.then_some((source, package))

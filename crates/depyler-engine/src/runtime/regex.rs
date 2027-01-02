@@ -623,6 +623,19 @@ impl Pattern {
     fn find_from(&self, text: &Rc<Vec<char>>, from: usize) -> Option<Match> {
         (from..=text.len()).find_map(|at| self.try_at(text, at, false))
     }
+    /// `match`, `fullmatch` and `search` from a place in the text on
+    pub fn match_from(&self, text: &Str, from: i64) -> Option<Match> {
+        let text = Rc::new(text.chars().collect::<Vec<char>>());
+        self.try_at(&text, (from.max(0) as usize).min(text.len()), false)
+    }
+    pub fn fullmatch_from(&self, text: &Str, from: i64) -> Option<Match> {
+        let text = Rc::new(text.chars().collect::<Vec<char>>());
+        self.try_at(&text, (from.max(0) as usize).min(text.len()), true)
+    }
+    pub fn search_from(&self, text: &Str, from: i64) -> Option<Match> {
+        let text = Rc::new(text.chars().collect::<Vec<char>>());
+        self.find_from(&text, (from.max(0) as usize).min(text.len()))
+    }
     pub fn match_(&self, text: &Str) -> Option<Match> {
         self.try_at(&Rc::new(text.chars().collect()), 0, false)
     }

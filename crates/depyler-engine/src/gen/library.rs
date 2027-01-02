@@ -686,6 +686,7 @@ impl Gen {
                 };
                 atom(self.up(&format!("py::folders::rmtree({name}, {ignore})")), Ty::None)
             }
+            "tempfile.NamedTemporaryFile" => return self.temporary_file(g).map(Some),
             "tempfile.TemporaryDirectory" | "tempfile.mkdtemp" => {
                 let slots = self.slots(g, path, &["suffix", "prefix", "dir"], 3)?;
                 let mut parts = Vec::new();
@@ -790,6 +791,10 @@ impl Gen {
             "os.chdir" => {
                 let name = one(self)?;
                 atom(self.up(&format!("py::system::chdir({name})")), Ty::None)
+            }
+            "os.urandom" if g.at.len() == 1 && g.named.is_empty() => {
+                let count = self.int_at(g, 0)?;
+                atom(self.up(&format!("py::system::urandom({count})")), Ty::Bytes)
             }
             "os.access" => {
                 let slots = self.slots(g, path, &["path", "mode"], 2)?;
@@ -1015,12 +1020,13 @@ impl Gen {
     /// What follows the value, and the file, in `dumps` and `dump`
     fn json_options(&mut self, g: &Given) -> R<String> {
         // one left out without a word would change what is written
-        if let Some(name) = g.named.iter().filter_map(|a| a.name.as_deref()).find(|n| matches!(*n, "allow_nan" | "cls" | "skipkeys")) {
+        if let Some(name) = g.named.iter().filter_map(|a| a.name.as_deref()).find(|n| matches!(*n, "cls" | "skipkeys")) {
             return self.no(g.offset, format!("{name}= in json.dumps"));
         }
         let indent = self.maybe_int(g.named("indent"))?;
         let sort = self.flag(g, "sort_keys", false)?;
         let ascii = self.flag(g, "ensure_ascii", true)?;
+        let nan = self.flag(g, "allow_nan", true)?;
         let separators = match g.named("separators").filter(|a| !a.written().is_some_and(is_none)) {
             Some(a) => typed(&self.arg_as(a, &Ty::Opt(Box::new(tuple(vec![Ty::Str, Ty::Str]))))?),
             None => "None".to_string(),
@@ -1034,7 +1040,7 @@ impl Gen {
             }
             None => "None".to_string(),
         };
-        Ok(format!("{indent}, {sort}, {ascii}, {separators}, {default}"))
+        Ok(format!("{indent}, {sort}, {ascii}, {nan}, {separators}, {default}"))
     }
 
     fn json(&mut self, name: &str, g: &Given) -> R<Option<E>> {
@@ -1473,6 +1479,22 @@ impl Gen {
                     _ => return Ok(None),
                 }
             }
+            "copy.deepcopy" => {
+                if g.at.len() != 1 || !g.named.is_empty() {
+                    return Ok(None);
+                }
+                let e = self.arg(g.need(0)?, &Ty::Unknown)?;
+                let still = |ty: &Ty| matches!(ty, Ty::Int | Ty::Float | Ty::Str | Ty::Bytes | Ty::Bool | Ty::None);
+                match self.full(&e.ty) {
+                    ty if still(&ty) => e,
+                    Ty::Opt(inner) if still(&inner) => e,
+                    Ty::Any => atom(format!("py::extra::deepcopy({})", e.by_ref()), Ty::Any),
+                    Ty::List(t) if *t == Ty::Any => atom(format!("py::extra::deepcopy_list({})", e.by_ref()), e.ty),
+                    Ty::Dict(_, t) if *t == Ty::Any => atom(format!("py::extra::deepcopy_dict({})", e.by_ref()), e.ty),
+                    Ty::List(t) | Ty::Set(t) | Ty::Deque(t) | Ty::Dict(_, t) if still(&t) => atom(format!("{}.copy()", e.head()), self.t.fresh(&e.ty)),
+                    other => return self.no(g.offset, format!("copy.deepcopy of {}", self.show(&other))),
+                }
+            }
             _ => return Ok(None),
         }))
     }
@@ -1699,6 +1721,7 @@ impl Gen {
             }
             Ty::Native("datetime") => self.date_method(&obj, name, &g)?,
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
+            Ty::Native("commands") if name == "add_parser" => self.add_command(&obj, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
             Ty::Native("socket") => self.socket_method(&obj, name, &g)?,
             Ty::Native(kind @ ("url parts" | "web request" | "web response" | "web headers" | "web opener")) => self.web_method(&obj, kind, name, &g)?,
@@ -1812,7 +1835,7 @@ impl Gen {
                 let (start, stop) = (self.maybe_int(g.at.get(1))?, self.maybe_int(g.at.get(2))?);
                 atom(format!("{s}.count_of({part}, {start}, {stop})"), Ty::Int)
             }
-            "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" => atom(format!("{s}.{name}()"), Ty::Bool),
+            "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isascii" | "isprintable" => atom(format!("{s}.{name}()"), Ty::Bool),
             "isnumeric" | "isdecimal" => atom(format!("{s}.isdigit()"), Ty::Bool),
             "ljust" | "rjust" | "center" => {
                 let width = self.int_at(g, 0)?;
@@ -2152,6 +2175,11 @@ impl Gen {
 
     /// `ArgumentParser(...)`
     fn argument_parser(&mut self, g: &Given) -> R<E> {
+        let setup = self.parser_setup(g)?;
+        Ok(atom(format!("py::argparse::ArgParser::new({setup})"), Ty::Native("argparser")))
+    }
+
+    fn parser_setup(&mut self, g: &Given) -> R<String> {
         const NAMES: [&str; 7] = ["prog", "usage", "description", "epilog", "formatter_class", "add_help", "allow_abbrev"];
         let slots = self.slots(g, "ArgumentParser", &NAMES, 1)?;
         let mut fields = Vec::new();
@@ -2177,8 +2205,56 @@ impl Gen {
             fields.push(format!("{name}: {value}"));
         }
         fields.push("..Default::default()".to_string());
-        let code = format!("py::argparse::ArgParser::new(py::argparse::Setup {{ {} }})", fields.join(", "));
-        Ok(atom(code, Ty::Native("argparser")))
+        Ok(format!("py::argparse::Setup {{ {} }}", fields.join(", ")))
+    }
+
+    /// `parser.add_subparsers(...)`
+    fn add_commands(&mut self, parser: &str, g: &Given) -> R<E> {
+        const NAMES: [&str; 7] = ["title", "description", "prog", "dest", "required", "help", "metavar"];
+        let slots = self.slots(g, "add_subparsers", &NAMES, 0)?;
+        let given = |i: usize| slots[i].filter(|a| !a.written().is_some_and(is_none));
+        let mut texts = Vec::new();
+        for i in [0, 1, 2, 3, 5, 6] {
+            texts.push(match given(i) {
+                Some(a) if a.written().and_then(last_name) == Some("SUPPRESS") => return self.no(g.offset, "argparse.SUPPRESS here"),
+                Some(a) => format!("Some({})", self.arg_as(a, &Ty::Str)?.own()),
+                None => "None".to_string(),
+            });
+        }
+        let required = match given(4) {
+            Some(a) => self.truth_arg(a)?,
+            None => "false".to_string(),
+        };
+        let [title, about, prog, dest, help, metavar] = texts.as_slice() else { return self.no(g.offset, "these arguments for add_subparsers()") };
+        let titled = match (slots[0].is_some(), slots[1].is_some()) {
+            (false, false) => "None".to_string(),
+            (true, _) => format!("{title}.map(|title| (title, {about}))"),
+            (false, true) => format!("Some((py::Str::from(\"subcommands\"), {about}))"),
+        };
+        let spec = format!("py::argparse::ArgSpec {{ dest: {dest}, help: {help}, metavar: {metavar}, required: Some({required}), ..Default::default() }}");
+        Ok(atom(self.up(&format!("{parser}.commands({spec}, {titled}, {prog})")), Ty::Native("commands")))
+    }
+
+    /// `commands.add_parser(name, ...)`
+    fn add_command(&mut self, obj: &E, g: &Given) -> R<Option<E>> {
+        if g.at.len() != 1 || g.at[0].star {
+            return Ok(None);
+        }
+        let name = self.arg_as(&g.at[0], &Ty::Str)?.own();
+        let help = match g.named("help") {
+            Some(a) if a.written().and_then(last_name) == Some("SUPPRESS") => return self.no(g.offset, "argparse.SUPPRESS here"),
+            Some(a) if !a.written().is_some_and(is_none) => format!("Some({})", self.arg_as(a, &Ty::Str)?.own()),
+            Some(_) => "Some(py::Str::from(\"\"))".to_string(),
+            None => "None".to_string(),
+        };
+        let aliases = match g.named("aliases") {
+            Some(a) => format!("({}).collect()", self.iter_arg_as(a, &Ty::Str)?),
+            None => "Vec::new()".to_string(),
+        };
+        let mut rest = Given::new(g.named.clone(), g.offset);
+        rest.named.retain(|a| !matches!(a.name.as_deref(), Some("help" | "aliases")));
+        let setup = self.parser_setup(&rest)?;
+        Ok(Some(atom(self.up(&format!("{}.add({name}, {aliases}, {help}, {setup})", obj.head())), Ty::Native("argparser"))))
     }
 
     fn truth_arg(&mut self, a: &Arg) -> R<String> {
@@ -2274,6 +2350,14 @@ impl Gen {
         let p = obj.head();
         Ok(Some(match name {
             "add_argument" => self.add_argument(&p, g)?,
+            "add_subparsers" => self.add_commands(&p, g)?,
+            "set_defaults" if g.at.is_empty() && g.named.iter().all(|a| a.name.is_some()) => {
+                let mut pairs = Vec::new();
+                for a in &g.named {
+                    pairs.push(format!("(py::Str::from({:?}), {})", a.name.as_deref().unwrap_or_default(), self.arg_as(a, &Ty::Any)?.own()));
+                }
+                atom(format!("{p}.set_defaults(vec![{}])", pairs.join(", ")), Ty::None)
+            }
             "parse_args" => {
                 let slots = self.slots(g, name, &["args"], 1)?;
                 let argv = match slots[0] {
@@ -2444,6 +2528,10 @@ impl Gen {
             "match" | "fullmatch" | "search" => {
                 let text = self.str_at(g, 0)?;
                 let method = if name == "match" { "match_" } else { name };
+                if g.get(1, "pos").is_some() {
+                    let from = self.int_or(g.get(1, "pos"), "0")?;
+                    return Ok(Some(atom(format!("{p}.{name}_from({text}, {from})"), opt(MATCH))));
+                }
                 atom(format!("{p}.{method}({text})"), opt(MATCH))
             }
             "finditer" => {
@@ -2565,7 +2653,7 @@ impl Gen {
 fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'static str])> {
     let (kind, most, names): (&str, usize, &[&str]) = match (ty, name) {
         (Ty::Str, "lower" | "upper" | "capitalize" | "swapcase" | "title" | "casefold") => ("str", 0, &[]),
-        (Ty::Str, "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isnumeric" | "isdecimal") => ("str", 0, &[]),
+        (Ty::Str, "isdigit" | "isalpha" | "isalnum" | "isspace" | "isupper" | "islower" | "isidentifier" | "isnumeric" | "isdecimal" | "isascii" | "isprintable") => ("str", 0, &[]),
         (Ty::Str, "strip" | "lstrip" | "rstrip" | "removeprefix" | "removesuffix" | "partition" | "rpartition" | "join" | "zfill") => ("str", 1, &[]),
         (Ty::Str, "split" | "rsplit") => ("str", 2, &["sep", "maxsplit"]),
         (Ty::Str, "splitlines") => ("str", 1, &["keepends"]),
@@ -2605,7 +2693,8 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("path"), "open") => ("Path", 1, &["mode", "newline", "encoding", "errors"]),
         (Ty::Native("match"), "groups" | "groupdict") => ("Match", 0, &[]),
         (Ty::Native("match"), "start" | "end") => ("Match", 1, &[]),
-        (Ty::Native("regex"), "match" | "fullmatch" | "search" | "finditer" | "findall") => ("Pattern", 1, &[]),
+        (Ty::Native("regex"), "match" | "fullmatch" | "search") => ("Pattern", 2, &["pos"]),
+        (Ty::Native("regex"), "finditer" | "findall") => ("Pattern", 1, &[]),
         (Ty::Native("regex"), "split") => ("Pattern", 2, &["maxsplit"]),
         (Ty::Native("regex"), "sub") => ("Pattern", 3, &["count"]),
         (Ty::Native("csvwriter"), "writerow" | "writerows") => ("writer", 1, &[]),

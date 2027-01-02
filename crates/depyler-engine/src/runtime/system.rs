@@ -244,3 +244,30 @@ pub fn guess_type(name: &str, strict: bool) -> (Option<Str>, Option<Str>) {
     let kind = known.or_else(|| look(COMMON_TYPES, &end).filter(|_| !strict));
     (kind.map(Str::from), packed.map(Str::from))
 }
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    /// RtlGenRandom, which the system offers under this name
+    #[link_name = "SystemFunction036"]
+    fn fill_by_chance(into: *mut u8, size: u32) -> u8;
+}
+#[cfg(windows)]
+fn by_chance(into: &mut [u8]) -> bool {
+    // SAFETY: each piece is writable for as many bytes as the call is told
+    into.chunks_mut(1 << 20).all(|piece| unsafe { fill_by_chance(piece.as_mut_ptr(), piece.len() as u32) } != 0)
+}
+#[cfg(not(windows))]
+fn by_chance(into: &mut [u8]) -> bool {
+    std::fs::File::open("/dev/urandom").and_then(|mut source| std::io::Read::read_exact(&mut source, into)).is_ok()
+}
+
+/// `os.urandom`
+pub fn urandom(count: i64) -> Res<Bytes> {
+    let Ok(count) = usize::try_from(count) else { return Err(Exc::new("ValueError", "negative argument not allowed")) };
+    let mut data = vec![0; count];
+    if !by_chance(&mut data) {
+        return Err(Exc::new("NotImplementedError", "the system has no source of random bytes"));
+    }
+    Ok(Bytes::from(data))
+}

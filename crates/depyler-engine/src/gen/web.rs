@@ -5,7 +5,7 @@ use super::*;
 use rustpython_parser::ast::Expr;
 
 const PARTS: Ty = Ty::Native("url parts");
-const REQUEST: Ty = Ty::Native("web request");
+pub(super) const REQUEST: Ty = Ty::Native("web request");
 pub(super) const RESPONSE: Ty = Ty::Native("web response");
 const HEADERS: Ty = Ty::Native("web headers");
 const OPENER: Ty = Ty::Native("web opener");
@@ -323,5 +323,35 @@ impl Gen {
 impl Gen {
     pub(super) fn parts_as_tuple(&self, e: E) -> E {
         if self.t.see(&e.ty) == PARTS { self.as_sequence(e) } else { e }
+    }
+}
+
+impl Gen {
+    /// `tempfile.NamedTemporaryFile`
+    pub(super) fn temporary_file(&mut self, g: &Given) -> R<E> {
+        let names = ["mode", "buffering", "encoding", "newline", "suffix", "prefix", "dir", "delete"];
+        let slots = self.slots(g, "tempfile.NamedTemporaryFile", &names, names.len())?;
+        let written = |a: Option<&Arg>| a.and_then(Arg::written).and_then(super::text).map(str::to_string);
+        let mode = if slots[0].is_some() { written(slots[0]) } else { Some("w+b".to_string()) };
+        let Some(mode) = mode.filter(|m| !m.contains('+') || m.contains('b')) else {
+            return self.no(g.offset, "this mode for NamedTemporaryFile()");
+        };
+        let plain = |a: Option<&Arg>| a.is_none_or(|a| a.written().is_some_and(is_none));
+        let known = written(slots[2]).is_some_and(|e| e.to_ascii_lowercase().replace(['-', '_'], "") == "utf8");
+        if !plain(slots[1]) || !(plain(slots[2]) || known) || !(plain(slots[3]) || written(slots[3]).is_some()) {
+            return self.no(g.offset, "these arguments for NamedTemporaryFile()");
+        }
+        let newline = written(slots[3]).map_or("None".to_string(), |n| format!("Some({n:?})"));
+        let mut parts = Vec::new();
+        for (i, a) in slots[4..7].iter().enumerate() {
+            parts.push(match a {
+                None => "None".to_string(),
+                Some(a) if i == 2 && !a.written().is_some_and(is_none) => format!("Some(({}).clone())", self.file_name(a)?),
+                Some(a) => self.arg_as(a, &opt(Ty::Str))?.own(),
+            });
+        }
+        let passing = self.truth_or(slots[7], true)?;
+        let ty = Ty::Native(if mode.contains('b') { "binary file" } else { "file" });
+        Ok(E::atom(self.up(&format!("py::folders::temporary({mode:?}, {newline}, [{}], {passing})", parts.join(", "))), ty))
     }
 }

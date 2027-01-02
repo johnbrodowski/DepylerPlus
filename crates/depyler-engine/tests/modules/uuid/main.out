@@ -1,0 +1,13 @@
+False 32 4 36 4 True
+20ecd233-a9e7-5067-a96f-fd6600ca3fda ec794efe-a384-3b11-a0b6-ec8995bc6acc
+6ba7b810-9dad-11d1-80b4-00c04fd430c8 UUID('6ba7b810-9dad-11d1-80b4-00c04fd430c8') urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8 True 1 1 True b'k\xa7\xb8\x10\x9d\xad\x11\xd1\x80\xb4\x00\xc0O\xd40\xc8'
+badly formed hexadecimal UUID string
+7 <class 'bytes'> True
+negative argument not allowed
+True True .txt line é
+ True
+True False
+b'abc' True
+False
+True
+False

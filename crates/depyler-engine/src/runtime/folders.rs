@@ -182,6 +182,11 @@ impl Drop for Folder {
 
 /// `tempfile.mkdtemp`
 pub fn mkdtemp(suffix: Option<Str>, prefix: Option<Str>, dir: Option<Str>) -> Res<Str> {
+    made_up(suffix, prefix, dir, |name| std::fs::create_dir(name))
+}
+
+/// Make something under a new name that nobody can guess
+pub fn made_up(suffix: Option<Str>, prefix: Option<Str>, dir: Option<Str>, make: impl Fn(&str) -> std::io::Result<()>) -> Res<Str> {
     use std::hash::{BuildHasher, Hasher};
     let (suffix, prefix) = (suffix.unwrap_or_else(|| s("")), prefix.unwrap_or_else(|| s("tmp")));
     let dir = dir.unwrap_or_else(files::tempfile_gettempdir);
@@ -193,7 +198,7 @@ pub fn mkdtemp(suffix: Option<Str>, prefix: Option<Str>, dir: Option<Str>) -> Re
             char::from(letter)
         }).take(8).collect();
         let name = files::os_join(&[dir.clone(), Str::from(format!("{prefix}{letters}{suffix}"))]);
-        match std::fs::create_dir(&*name) {
+        match make(&name) {
             Ok(()) => return Ok(files::os_abspath(&name)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(files::system_error(&e, &name, None)),
@@ -426,4 +431,19 @@ impl Object for PosixPath {
     fn obj_cmp(&self, other: &PosixPath) -> Res<std::cmp::Ordering> {
         Ok((self.root, &self.parts).cmp(&(other.root, &other.parts)))
     }
+}
+
+/// `tempfile.NamedTemporaryFile`
+pub fn temporary(mode: &str, newline: Option<&str>, [suffix, prefix, dir]: [Option<Str>; 3], passing: bool) -> Res<files::File> {
+    let name = made_up(suffix, prefix, dir, |name| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(name).map(|_| ())
+    })?;
+    let file = files::open(&*name, mode, newline)?;
+    if passing {
+        file.passes();
+    }
+    Ok(file)
 }

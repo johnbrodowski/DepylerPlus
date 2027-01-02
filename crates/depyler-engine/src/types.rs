@@ -67,6 +67,7 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("timezone", "py::dates::Zone"),
     ("struct_time", "py::dates::TimeTuple"),
     ("argparser", "py::argparse::ArgParser"),
+    ("commands", "py::argparse::Commands"),
     ("namespace", "py::argparse::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
     ("logger", "py::logging::Logger"),

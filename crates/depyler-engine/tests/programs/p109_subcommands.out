@@ -1,0 +1,121 @@
+$ ['status']
+[('cmd', 'status'), ('level', 3), ('verbose', False)]
+$ ['-v', 'seed']
+[('cmd', 'seed'), ('dry_run', False), ('level', 3), ('targets', 'all'), ('verbose', True)]
+$ ['seed', '--targets', 'x', '--dry-run']
+[('cmd', 'seed'), ('dry_run', True), ('level', 3), ('targets', 'x'), ('verbose', False)]
+$ ['s']
+[('cmd', 's'), ('dry_run', False), ('level', 3), ('targets', 'all'), ('verbose', False)]
+$ ['sd', '--dry']
+[('cmd', 'sd'), ('dry_run', True), ('level', 3), ('targets', 'all'), ('verbose', False)]
+$ []
+exit 2
+$ ['nope']
+exit 2
+$ ['-h']
+usage: tool [-h] [-v] [--level LEVEL]
+            {status,seed,s,sd,run-a-very-long-command-name} ...
+
+Does things.
+
+positional arguments:
+  {status,seed,s,sd,run-a-very-long-command-name}
+    seed (s, sd)        plant the seeds that were asked for, all of them,
+                        every last one in the list
+    run-a-very-long-command-name
+                        run it
+
+options:
+  -h, --help            show this help message and exit
+  -v, --verbose         say more
+  --level LEVEL
+exit 0
+$ ['seed', '-h']
+usage: tool seed [-h] [--targets TARGETS] [--dry-run]
+
+Seeds.
+
+options:
+  -h, --help         show this help message and exit
+  --targets TARGETS  which (all)
+  --dry-run
+exit 0
+$ ['run-a-very-long-command-name']
+exit 2
+$ ['run-a-very-long-command-name', 'p', 'q', 'r', '--limit', '2']
+[('cmd', 'run-a-very-long-command-name'), ('level', 3), ('limit', 2), ('mode', 'fast'), ('more', ['q', 'r']), ('plan', 'p'), ('verbose', False)]
+$ ['run-a-very-long-command-name', 'p', '--what']
+exit 2
+$ ['status', 'extra']
+exit 2
+$ ['status', '--level', '4']
+exit 2
+$ ['--level', '4', 'status']
+[('cmd', 'status'), ('level', 4), ('verbose', False)]
+$ ['--level', 'x', 'status']
+exit 2
+$ ['seed', '--', 'x']
+exit 2
+$ ['--', 'status']
+[('cmd', 'status'), ('level', 3), ('verbose', False)]
+$ ['status', '-v']
+exit 2
+$ ['run-a-very-long-command-name', '--', 'p', '-q']
+[('cmd', 'run-a-very-long-command-name'), ('level', 3), ('limit', 9), ('mode', 'fast'), ('more', ['-q']), ('plan', 'p'), ('verbose', False)]
+$ ['f']
+[('first', 'f')]
+$ ['f', 'a', '1']
+[('first', 'f'), ('kind', 'A'), ('n', 1)]
+$ ['f', 'a', '3']
+exit 2
+$ ['f', 'b']
+[('first', 'f')]
+$ ['-h']
+usage: two [-h] first CMD ...
+
+positional arguments:
+  first
+
+options:
+  -h, --help  show this help message and exit
+
+the commands:
+  What it can do.
+
+  CMD         pick one
+    a         letter a
+exit 0
+$ ['f', 'c']
+exit 2
+$ ['f', 'a', '-h']
+usage: two first a [-h] {1,2}
+
+positional arguments:
+  {1,2}
+
+options:
+  -h, --help  show this help message and exit
+exit 0
+$ []
+exit 2
+$ []
+exit 2
+$ ['only']
+[]
+$ ['x']
+exit 2
+$ ['-h']
+usage: three [-h] {only} ...
+
+positional arguments:
+  {only}
+
+options:
+  -h, --help  show this help message and exit
+exit 0
+usage: tool [-h] [-v] [--level LEVEL]
+            {status,seed,s,sd,run-a-very-long-command-name} ...
+
+cannot have multiple subparser arguments
+argument cmd: conflicting subparser: seed
+argument cmd: conflicting subparser alias: sd

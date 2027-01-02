@@ -324,6 +324,7 @@ impl Gen {
             _ if full == "queue.Queue" => Ty::Native("queue"),
             _ if full == "argparse.Namespace" => Ty::Native("namespace"),
             _ if full == "argparse.ArgumentParser" => Ty::Native("argparser"),
+            _ if full == "argparse._SubParsersAction" => Ty::Native("commands"),
             _ if super::net::exception_name(&full).is_some() => Ty::Exc,
             "Pattern" => match part(self, 0)? {
                 Ty::Bytes => Ty::Native("bytes regex"),

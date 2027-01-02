@@ -1,0 +1,43 @@
+200 OK /echo [] POST /echo HTTP/1.1|Accept-Encoding: identity|Content-Length: 33|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Content-Type: application/json|Connection: close||{"b":[1,2.5,null,true],"é":"ü"}
+200 OK /echo [] POST /echo HTTP/1.1|Accept-Encoding: identity|Content-Length: 31|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Content-Type: application/x-www-form-urlencoded|Connection: close||n=1&t=true&f=false&z=&l=a&l=b+c
+200 OK /echo [] POST /echo HTTP/1.1|Accept-Encoding: identity|Content-Length: 0|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Connection: close||
+200 OK /echo [] PUT /echo HTTP/1.1|Accept-Encoding: identity|Content-Length: 7|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Content-Type: text/plain|Connection: close||text é
+200 OK /echo?q=a+b%26c&n=3 [] GET /echo?q=a+b%26c&n=3 HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 2|Connection: close||
+200 OK /echo?x=1 [] DELETE /echo?x=1 HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Connection: close||
+200 OK /set [] ok
+[('a', '1'), ('b', '"q r"'), ('s', '6')]
+200 OK /echo [] GET /echo HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Cookie: a=1|Connection: close||
+200 OK /deep/er [] GET /deep/er HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Cookie: b="q r"; a=1|Connection: close||
+302 Found /go [] moved
+200 OK /echo?from=go [302] GET /echo?from=go HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Cookie: a=1|Connection: close||
+200 OK /echo [307] POST /echo HTTP/1.1|Accept-Encoding: identity|Content-Length: 3|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Content-Type: application/x-www-form-urlencoded|Cookie: a=1|Connection: close||a=1
+200 OK /echo?from=go [302] GET /echo?from=go HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Content-Type: application/x-www-form-urlencoded|Cookie: a=1|Connection: close||
+TooManyRedirects Exceeded maximum allowed redirects.
+Client error '404 Not Found' for url '/missing'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/404 no
+Server error '503 Service Unavailable' for url '/broken'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503 {"x":1}
+Redirect response '302 Found' for url '/go'
+Redirect location: '/echo?from=go'
+For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/302 moved
+Attempted to access streaming response content, without having called `read()`.
+'data: {"a": 1}'
+''
+'data: é'
+''
+'two'
+'one'
+'end'
+StreamConsumed
+200 OK /latin [] é
+ReadTimeout timed out
+RemoteProtocolError peer closed connection without sending complete message body (received 5 bytes, expected 50)
+RemoteProtocolError Server disconnected without sending a response.
+200 OK /echo [] GET /echo HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|X-One: 1|Cookie: a=1; extra=1|Authorization: Basic bWU6d8O2cmQ=|Connection: close||
+Cannot send a request, as the client has been closed.
+ConnectError
+200 OK /echo/sub?k=1 [] GET /echo/sub?k=1 HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|Cookie: s=x|Connection: close||
+200 OK /echo/sub?k=2&j=3 [] GET /echo/sub?k=2&j=3 HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|Cookie: s=x|Connection: close||
+200 OK /echo [] GET /echo HTTP/1.1|Accept-Encoding: identity|Host: 127.0.0.1:PORT|Accept: */*|User-Agent: python-httpx/0.28.1|Connection: close||
+text/plain; charset=ISO-8859-1 False
+38 200
