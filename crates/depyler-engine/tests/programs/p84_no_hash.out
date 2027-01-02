@@ -1,0 +1,335 @@
+-- [1]
+in set TypeError: unhashable type: 'list'
+not in set TypeError: unhashable type: 'list'
+in numbers TypeError: unhashable type: 'list'
+in shown set TypeError: unhashable type: 'list'
+in shown tuple False
+in shown list False
+in dict TypeError: unhashable type: 'list'
+get TypeError: unhashable type: 'list'
+get or TypeError: unhashable type: 'list'
+index TypeError: unhashable type: 'list'
+put TypeError: unhashable type: 'list'
+grow TypeError: unhashable type: 'list'
+add TypeError: unhashable type: 'list'
+drop TypeError: unhashable type: 'list'
+remove TypeError: unhashable type: 'list'
+setdefault TypeError: unhashable type: 'list'
+delete TypeError: unhashable type: 'list'
+extend TypeError: unhashable type: 'list'
+widen TypeError: unhashable type: 'list'
+dict TypeError: unhashable type: 'list'
+set TypeError: unhashable type: 'list'
+dict of TypeError: unhashable type: 'list'
+set of TypeError: unhashable type: 'list'
+set() TypeError: unhashable type: 'list'
+dict() TypeError: unhashable type: 'list'
+fromkeys TypeError: unhashable type: 'list'
+counter TypeError: unhashable type: 'list'
+pair TypeError: unhashable type: 'list'
+pop TypeError: unhashable type: 'list'
+-- {'x': 1}
+in set TypeError: unhashable type: 'dict'
+not in set TypeError: unhashable type: 'dict'
+in numbers TypeError: unhashable type: 'dict'
+in shown set TypeError: unhashable type: 'dict'
+in shown tuple False
+in shown list False
+in dict TypeError: unhashable type: 'dict'
+get TypeError: unhashable type: 'dict'
+get or TypeError: unhashable type: 'dict'
+index TypeError: unhashable type: 'dict'
+put TypeError: unhashable type: 'dict'
+grow TypeError: unhashable type: 'dict'
+add TypeError: unhashable type: 'dict'
+drop TypeError: unhashable type: 'dict'
+remove TypeError: unhashable type: 'dict'
+setdefault TypeError: unhashable type: 'dict'
+delete TypeError: unhashable type: 'dict'
+extend TypeError: unhashable type: 'dict'
+widen TypeError: unhashable type: 'dict'
+dict TypeError: unhashable type: 'dict'
+set TypeError: unhashable type: 'dict'
+dict of TypeError: unhashable type: 'dict'
+set of TypeError: unhashable type: 'dict'
+set() TypeError: unhashable type: 'dict'
+dict() TypeError: unhashable type: 'dict'
+fromkeys TypeError: unhashable type: 'dict'
+counter TypeError: unhashable type: 'dict'
+pair TypeError: unhashable type: 'dict'
+pop TypeError: unhashable type: 'dict'
+-- a
+in set True
+not in set False
+in numbers False
+in shown set True
+in shown tuple True
+in shown list True
+in dict True
+get 1
+get or 1
+index 1
+put {'a': 1}
+grow {'a': 2, 1: 5}
+add 2
+drop 1
+remove 2
+setdefault {'a': [1, 2]}
+delete {1: 2}
+extend {'k': 0, 'a': 1}
+widen 2
+dict {'a': 1, 'k': 2}
+set 2
+dict of {'a': 1, 'k': 1}
+set of 2
+set() 2
+dict() {'a': 1}
+fromkeys {'a': 0, 'k': 0}
+counter 2
+pair {('a', 1): 2}
+pop 1
+-- 1
+in set False
+not in set True
+in numbers True
+in shown set False
+in shown tuple False
+in shown list True
+in dict False
+get None
+get or 9
+index KeyError: 1
+put {1: 1}
+grow {'a': 1, 1: 6}
+add 2
+drop 1
+remove 2
+setdefault {'a': [1], 1: [2]}
+delete {'a': 1}
+extend {'k': 0, 1: 1}
+widen 2
+dict {1: 1, 'k': 2}
+set 2
+dict of {1: 1, 'k': 1}
+set of 2
+set() 2
+dict() {1: 1}
+fromkeys {1: 0, 'k': 0}
+counter 2
+pair {(1, 1): 2}
+pop None
+-- 1.0
+in set False
+not in set True
+in numbers True
+in shown set False
+in shown tuple False
+in shown list True
+in dict False
+get None
+get or 9
+index KeyError: 1.0
+put {1.0: 1}
+grow {'a': 1, 1: 6}
+add 2
+drop 1
+remove 2
+setdefault {'a': [1], 1.0: [2]}
+delete {'a': 1}
+extend {'k': 0, 1.0: 1}
+widen 2
+dict {1.0: 1, 'k': 2}
+set 2
+dict of {1.0: 1, 'k': 1}
+set of 2
+set() 2
+dict() {1.0: 1}
+fromkeys {1.0: 0, 'k': 0}
+counter 2
+pair {(1.0, 1): 2}
+pop None
+-- None
+in set False
+not in set True
+in numbers False
+in shown set False
+in shown tuple False
+in shown list False
+in dict False
+get None
+get or 9
+index KeyError: None
+put {None: 1}
+grow KeyError: None
+add 2
+drop 2
+remove 2
+setdefault {'a': [1], None: [2]}
+delete KeyError: None
+extend {'k': 0, None: 1}
+widen 2
+dict {None: 1, 'k': 2}
+set 2
+dict of {None: 1, 'k': 1}
+set of 2
+set() 2
+dict() {None: 1}
+fromkeys {None: 0, 'k': 0}
+counter 2
+pair {(None, 1): 2}
+pop None
+-- True
+in set False
+not in set True
+in numbers True
+in shown set False
+in shown tuple False
+in shown list True
+in dict False
+get None
+get or 9
+index KeyError: True
+put {True: 1}
+grow {'a': 1, 1: 6}
+add 2
+drop 1
+remove 2
+setdefault {'a': [1], True: [2]}
+delete {'a': 1}
+extend {'k': 0, True: 1}
+widen 2
+dict {True: 1, 'k': 2}
+set 2
+dict of {True: 1, 'k': 1}
+set of 2
+set() 2
+dict() {True: 1}
+fromkeys {True: 0, 'k': 0}
+counter 2
+pair {(True, 1): 2}
+pop None
+-- z
+in set False
+not in set True
+in numbers False
+in shown set False
+in shown tuple False
+in shown list False
+in dict False
+get None
+get or 9
+index KeyError: 'z'
+put {'z': 1}
+grow KeyError: 'z'
+add 2
+drop 2
+remove KeyError: 'z'
+setdefault {'a': [1], 'z': [2]}
+delete KeyError: 'z'
+extend {'k': 0, 'z': 1}
+widen 2
+dict {'z': 1, 'k': 2}
+set 2
+dict of {'z': 1, 'k': 1}
+set of 2
+set() 2
+dict() {'z': 1}
+fromkeys {'z': 0, 'k': 0}
+counter 2
+pair {('z', 1): 2}
+pop None
+-- []
+in set TypeError: unhashable type: 'list'
+not in set TypeError: unhashable type: 'list'
+in numbers TypeError: unhashable type: 'list'
+in shown set TypeError: unhashable type: 'list'
+in shown tuple False
+in shown list False
+in dict TypeError: unhashable type: 'list'
+get TypeError: unhashable type: 'list'
+get or TypeError: unhashable type: 'list'
+index TypeError: unhashable type: 'list'
+put TypeError: unhashable type: 'list'
+grow TypeError: unhashable type: 'list'
+add TypeError: unhashable type: 'list'
+drop TypeError: unhashable type: 'list'
+remove TypeError: unhashable type: 'list'
+setdefault TypeError: unhashable type: 'list'
+delete TypeError: unhashable type: 'list'
+extend TypeError: unhashable type: 'list'
+widen TypeError: unhashable type: 'list'
+dict TypeError: unhashable type: 'list'
+set TypeError: unhashable type: 'list'
+dict of TypeError: unhashable type: 'list'
+set of TypeError: unhashable type: 'list'
+set() TypeError: unhashable type: 'list'
+dict() TypeError: unhashable type: 'list'
+fromkeys TypeError: unhashable type: 'list'
+counter TypeError: unhashable type: 'list'
+pair TypeError: unhashable type: 'list'
+pop TypeError: unhashable type: 'list'
+-- [[2]]
+in set TypeError: unhashable type: 'list'
+not in set TypeError: unhashable type: 'list'
+in numbers TypeError: unhashable type: 'list'
+in shown set TypeError: unhashable type: 'list'
+in shown tuple False
+in shown list False
+in dict TypeError: unhashable type: 'list'
+get TypeError: unhashable type: 'list'
+get or TypeError: unhashable type: 'list'
+index TypeError: unhashable type: 'list'
+put TypeError: unhashable type: 'list'
+grow TypeError: unhashable type: 'list'
+add TypeError: unhashable type: 'list'
+drop TypeError: unhashable type: 'list'
+remove TypeError: unhashable type: 'list'
+setdefault TypeError: unhashable type: 'list'
+delete TypeError: unhashable type: 'list'
+extend TypeError: unhashable type: 'list'
+widen TypeError: unhashable type: 'list'
+dict TypeError: unhashable type: 'list'
+set TypeError: unhashable type: 'list'
+dict of TypeError: unhashable type: 'list'
+set of TypeError: unhashable type: 'list'
+set() TypeError: unhashable type: 'list'
+dict() TypeError: unhashable type: 'list'
+fromkeys TypeError: unhashable type: 'list'
+counter TypeError: unhashable type: 'list'
+pair TypeError: unhashable type: 'list'
+pop TypeError: unhashable type: 'list'
+loose in dict TypeError: unhashable type: 'list'
+loose in set TypeError: unhashable type: 'list'
+loose get TypeError: unhashable type: 'list'
+loose in dict TypeError: unhashable type: 'dict'
+loose in set TypeError: unhashable type: 'dict'
+loose get TypeError: unhashable type: 'dict'
+loose in dict True
+loose in set True
+loose get 1
+loose in dict False
+loose in set False
+loose get None
+loose in dict False
+loose in set False
+loose get None
+loose in dict False
+loose in set False
+loose get None
+loose in dict False
+loose in set False
+loose get None
+loose in dict False
+loose in set False
+loose get None
+loose in dict TypeError: unhashable type: 'list'
+loose in set TypeError: unhashable type: 'list'
+loose get TypeError: unhashable type: 'list'
+loose in dict TypeError: unhashable type: 'list'
+loose in set TypeError: unhashable type: 'list'
+loose get TypeError: unhashable type: 'list'
+kind TypeError: unhashable type: 'list'
+kind TypeError: unhashable type: 'dict'
+kind TypeError: unhashable type: 'collections.deque'
+kind TypeError: unhashable type: 'Counter'
+kind TypeError: unhashable type: 'list'

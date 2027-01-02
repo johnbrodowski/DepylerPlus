@@ -522,6 +522,11 @@ pub trait Py: Clone + 'static {
     fn py_hash(&self) -> u64 {
         panic!("TypeError: unhashable type: '{}'", self.type_name())
     }
+    /// The type in it that Python has no hash for, as a list; asked before
+    /// `py_hash` wherever a key may be of such a type
+    fn unhashed(&self) -> Option<String> {
+        None
+    }
     fn py_cmp(&self, _other: &Self) -> Res<Ordering> {
         let name = self.type_name();
         Err(Exc::new("TypeError", &format!("'<' not supported between instances of '{name}' and '{name}'")))
@@ -761,6 +766,17 @@ pub fn class_name<T: Py>(value: &T) -> Str {
 pub fn type_repr<T: Py>(value: &T) -> Str {
     Str::from(value.type_repr())
 }
+/// A key on its way into a dict or set, or Python's error if it has no hash
+pub fn key<T: Py>(value: T) -> Res<T> {
+    key_ref(&value)?;
+    Ok(value)
+}
+pub fn key_ref<T: Py>(value: &T) -> Res<&T> {
+    match value.unhashed() {
+        Some(name) => Err(Exc::new("TypeError", &format!("unhashable type: '{name}'"))),
+        None => Ok(value),
+    }
+}
 pub fn hash<T: Py>(value: &T) -> i64 {
     const PRIME: i64 = (1 << 61) - 1;
     let made = match value.look() {
@@ -983,6 +999,9 @@ impl<T: Py> Py for Option<T> {
     fn py_hash(&self) -> u64 {
         self.as_ref().map_or(7, T::py_hash)
     }
+    fn unhashed(&self) -> Option<String> {
+        self.as_ref().and_then(T::unhashed)
+    }
     fn py_rich(&self, op: Cmp, other: &Self) -> Res<bool> {
         match (self, other) {
             (Some(a), Some(b)) => a.py_rich(op, b),
@@ -1045,6 +1064,9 @@ macro_rules! tuple_py {
                 let mut h = $n;
                 $(h = mix(h, self.$i.py_hash());)+
                 h
+            }
+            fn unhashed(&self) -> Option<String> {
+                None$(.or_else(|| self.$i.unhashed()))+
             }
             fn py_cmp(&self, other: &Self) -> Res<Ordering> {
                 $(if !self.$i.py_eq(&other.$i) { return self.$i.py_cmp(&other.$i); })+
@@ -1228,6 +1250,9 @@ impl<T: Py> Py for Tup<T> {
     }
     fn py_cmp(&self, other: &Self) -> Res<Ordering> {
         seq_cmp(&self.0, &other.0)
+    }
+    fn unhashed(&self) -> Option<String> {
+        self.0.iter().find_map(T::unhashed)
     }
     fn to_value(&self) -> Value {
         Value::Tuple(Tup::new(self.0.iter().map(T::to_value).collect()))
@@ -1428,6 +1453,9 @@ impl<T: Py> Py for List<T> {
     fn py_cmp(&self, other: &Self) -> Res<Ordering> {
         seq_cmp(&self.0.borrow(), &other.0.borrow())
     }
+    fn unhashed(&self) -> Option<String> {
+        Some("list".to_string())
+    }
     fn to_value(&self) -> Value {
         Value::List(self.unknown().unwrap_or_else(|| copied("list")))
     }
@@ -1564,6 +1592,9 @@ impl<T: Py> Py for Deque<T> {
     }
     fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+    fn unhashed(&self) -> Option<String> {
+        Some("collections.deque".to_string())
     }
     fn to_value(&self) -> Value {
         Value::Deque(self.unknown().unwrap_or_else(|| copied("deque")))
@@ -1987,6 +2018,14 @@ impl<K: Py, V: Py> Dict<K, V> {
         items.for_each(|(k, v)| table.insert(k, v));
         Dict(Rc::new(RefCell::new(table)))
     }
+    /// `collect` where a key may have no hash
+    pub fn gather(items: impl Iterator<Item = (K, V)>) -> Res<Self> {
+        let dict = Dict::new(Vec::new());
+        for (k, v) in items {
+            dict.put(key(k)?, v);
+        }
+        Ok(dict)
+    }
     pub fn length(&self) -> i64 {
         self.0.borrow().len() as i64
     }
@@ -1995,6 +2034,7 @@ impl<K: Py, V: Py> Dict<K, V> {
     }
     /// `d[key]`, which a `defaultdict` fills in when it has nothing there
     pub fn at(&self, key: &K) -> Res<V> {
+        key_ref(key)?;
         if let Some(found) = self.get(key) {
             return Ok(found);
         }
@@ -2048,6 +2088,7 @@ impl<K: Py, V: Py> Dict<K, V> {
         if self.is_counter() { Ok(()) } else { gone }
     }
     pub fn pop(&self, key: &K) -> Res<V> {
+        key_ref(key)?;
         let gone = self.0.borrow_mut().remove(key);
         gone.map(|(_, v)| v).ok_or_else(|| Exc::with_args("KeyError", vec![key.to_value()]))
     }
@@ -2372,6 +2413,9 @@ impl<K: Py, V: Py> Py for Dict<K, V> {
     fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+    fn unhashed(&self) -> Option<String> {
+        Some(if self.is_counter() { "Counter".to_string() } else { self.type_repr() })
+    }
     fn to_value(&self) -> Value {
         Value::Dict(self.unknown().unwrap_or_else(|| copied("dict")))
     }
@@ -2424,6 +2468,14 @@ impl<T: Py> Set<T> {
         items.for_each(|k| table.insert(k, ()));
         Set(Rc::new(RefCell::new(table)))
     }
+    /// `collect` where an item may have no hash
+    pub fn gather(items: impl Iterator<Item = T>) -> Res<Self> {
+        let set = Set::new(Vec::new());
+        for item in items {
+            set.add(key(item)?);
+        }
+        Ok(set)
+    }
     pub fn new(items: Vec<T>) -> Self {
         Set::collect(items.into_iter())
     }
@@ -2446,6 +2498,7 @@ impl<T: Py> Set<T> {
         self.0.borrow_mut().remove(item);
     }
     pub fn remove(&self, item: &T) -> Res<()> {
+        key_ref(item)?;
         let gone = self.0.borrow_mut().remove(item);
         gone.map(|_| ()).ok_or_else(|| Exc::with_args("KeyError", vec![item.to_value()]))
     }
@@ -3633,8 +3686,8 @@ impl Value {
                     return Err(Exc::new("TypeError", &text));
                 }
             },
-            (Value::Dict(dict), _) => dict.has(item),
-            (Value::Set(set), _) => set.has(item),
+            (Value::Dict(dict), _) => dict.has(key_ref(item)?),
+            (Value::Set(set), _) => set.has(key_ref(item)?),
             (Value::Iter(source), _) => loop {
                 match source.step()? {
                     Some(x) if x.py_eq(item) => break true,
@@ -3673,7 +3726,7 @@ impl Value {
     pub fn put(&self, index: &Value, value: Value) -> Res<()> {
         match (self, index.whole()) {
             (Value::Dict(dict), _) => {
-                dict.put(index.clone(), value);
+                dict.put(key(index.clone())?, value);
                 Ok(())
             }
             (Value::List(v), Some(i)) => v.put(i, value),
@@ -3830,6 +3883,15 @@ impl Py for Value {
             Value::Func(v) => Rc::as_ptr(v) as *const u8 as u64,
             Value::Obj(v) => v.hash(),
             _ => panic!("TypeError: unhashable type: '{}'", self.type_name()),
+        }
+    }
+    fn unhashed(&self) -> Option<String> {
+        match self {
+            Value::List(v) => v.unhashed(),
+            Value::Dict(v) => v.unhashed(),
+            Value::Deque(v) => v.unhashed(),
+            Value::Tuple(v) => v.unhashed(),
+            _ => None,
         }
     }
     fn py_rich(&self, op: Cmp, other: &Value) -> Res<bool> {
@@ -4103,15 +4165,15 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         (Value::List(v), "clear") => v.clear().to_value(),
         (Value::List(v), "reverse") => v.reverse().to_value(),
         (Value::List(v), "sort") => v.sort(false)?.to_value(),
-        (Value::Dict(v), "get") if args.len() < 2 => v.get(&arg(0)?).unwrap_or(Value::None),
+        (Value::Dict(v), "get") if args.len() < 2 => v.get(&key(arg(0)?)?).unwrap_or(Value::None),
         (Value::Dict(v), "popitem") => v.popitem()?.to_value(),
-        (Value::Dict(v), "get") => v.get_or(&arg(0)?, arg(1)?),
+        (Value::Dict(v), "get") => v.get_or(&key(arg(0)?)?, arg(1)?),
         (Value::Dict(v), "keys") => List::collect(v.iter()).to_value(),
         (Value::Dict(v), "values") => List::collect(v.values()).to_value(),
         (Value::Dict(v), "items") => List::collect(v.items().map(|pair| pair.to_value())).to_value(),
         (Value::Dict(v), "pop") if args.len() < 2 => v.pop(&arg(0)?)?,
-        (Value::Dict(v), "pop") => v.pop_or(&arg(0)?, arg(1)?),
-        (Value::Dict(v), "setdefault") => v.setdefault(arg(0)?, arg(1).unwrap_or(Value::None)),
+        (Value::Dict(v), "pop") => v.pop_or(&key(arg(0)?)?, arg(1)?),
+        (Value::Dict(v), "setdefault") => v.setdefault(key(arg(0)?)?, arg(1).unwrap_or(Value::None)),
         (Value::Dict(_), "update") if args.is_empty() => Value::None,
         (Value::Dict(v), "update") if v.is_counter() => v.count_value("+", &arg(0)?, Ok)?.to_value(),
         (Value::Dict(v), "subtract") if v.is_counter() => args.first().map_or(Ok(()), |from| v.count_value("-", from, Ok))?.to_value(),
@@ -4124,8 +4186,8 @@ pub fn call(value: &Value, name: &str, args: Vec<Value>) -> Res<Value> {
         },
         (Value::Dict(v), "copy") => v.copy().to_value(),
         (Value::Dict(v), "clear") => v.clear().to_value(),
-        (Value::Set(v), "add") => v.add(arg(0)?).to_value(),
-        (Value::Set(v), "discard") => v.discard(&arg(0)?).to_value(),
+        (Value::Set(v), "add") => v.add(key(arg(0)?)?).to_value(),
+        (Value::Set(v), "discard") => v.discard(&key(arg(0)?)?).to_value(),
         (Value::Set(v), "remove") => v.remove(&arg(0)?)?.to_value(),
         (Value::Deque(v), "append") => v.append(arg(0)?).to_value(),
         (Value::Deque(v), "appendleft") => v.appendleft(arg(0)?).to_value(),

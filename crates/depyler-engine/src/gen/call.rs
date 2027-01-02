@@ -244,9 +244,10 @@ impl Gen {
                         order.push(i);
                     }
                     (None, Some(k)) => {
-                        let Ty::Dict(_, item) = self.fact(&wanted[k].key) else { continue };
+                        let Ty::Dict(key, item) = self.fact(&wanted[k].key) else { continue };
                         let made = self.arg(&a, &item)?;
-                        extra.push(format!("(py::s({name:?}), {})", typed(&self.put_made(made, &item)?)));
+                        let key = self.coerce(E::text(name), &key)?;
+                        extra.push(format!("({}, {})", typed(&key), typed(&self.put_made(made, &item)?)));
                     }
                     _ => return self.no(offset, format!("the keyword argument {name}")),
                 }

@@ -355,7 +355,8 @@ impl Gen {
                 let key = self.as_type(&s.slice, &Ty::Str)?;
                 let value = self.coerce(value, &Ty::Str)?;
                 let (key, value) = (typed(&key), typed(&value));
-                Ok(self.up(&format!("{{ let v = {value}; py::files::environ_set(&{key}, &v) }}")) + ";\n")
+                let v = self.temp("v");
+                Ok(self.up(&format!("{{ let {v} = {value}; py::files::environ_set(&{key}, &{v}) }}")) + ";\n")
             }
             Expr::Subscript(s) => {
                 let obj = self.value(&s.value)?;
@@ -492,7 +493,8 @@ impl Gen {
                     }
                     let (a, b) = (self.bound(s.lower.as_deref())?, self.bound(s.upper.as_deref())?);
                     let data = self.held_bytes(value)?;
-                    return Ok(format!("{{ let v = {}; {}.put_slice({a}, {b}, &v); }}", data.own(), obj.head()));
+                    let v = self.temp("v");
+                    return Ok(format!("{{ let {v} = {}; {}.put_slice({a}, {b}, &{v}); }}", data.own(), obj.head()));
                 }
                 let made = self.coerce(value, &Ty::Int)?;
                 let v = self.temp("v");
@@ -504,6 +506,7 @@ impl Gen {
                 let made = self.put_made(value, &val)?;
                 let v = self.temp("v");
                 let key = self.put(slice, &k)?;
+                let key = self.as_key(key, &k);
                 Ok(format!("{{ let {v} = {}; {}.put({}, {v}); }}", typed(&made), obj.head(), typed(&key)))
             }
             Ty::Any => {
@@ -688,7 +691,8 @@ impl Gen {
             (Ty::Native("bytearray"), "+") => {
                 let made = self.expr(value, &Ty::Bytes)?;
                 let data = self.held_bytes(made)?;
-                format!("{{ let a = {}.clone(); let v = {}; a.extend(&v); }}", cur.head(), data.own())
+                let (a, v) = (self.temp("a"), self.temp("v"));
+                format!("{{ let ({a}, {v}) = ({}.clone(), {}); {a}.extend(&{v}); }}", cur.head(), data.own())
             }
             (Ty::Set(t), "|") => {
                 let items = self.iter_as(value, &t)?;
@@ -705,7 +709,8 @@ impl Gen {
                     "-" => "difference_update",
                     _ => "symmetric_difference_update",
                 };
-                format!("{{ let other = {}; {}.{method}(&other); }}", other.own(), cur.head())
+                let v = self.temp("v");
+                format!("{{ let {v} = {}; {}.{method}(&{v}); }}", other.own(), cur.head())
             }
             (Ty::Opt(inner), _) if matches!(self.t.see(&inner), Ty::List(_) | Ty::Set(_) | Ty::Dict(..) | Ty::Deque(_) | Ty::Native("bytearray")) => {
                 let some = self.up(&format!("py::some({})", cur.own()));

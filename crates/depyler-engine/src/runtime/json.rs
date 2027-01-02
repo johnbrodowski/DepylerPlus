@@ -195,9 +195,11 @@ impl Reader<'_> {
         text.parse().map(Value::Int).map_err(|_| Exc::new("OverflowError", "whole number too large for the converted program"))
     }
     fn unit(&mut self) -> Res<u32> {
-        let digits = self.text.get(self.at..self.at + 4).and_then(|d| u32::from_str_radix(d, 16).ok());
+        // something must follow the four digits, and a sign is not one
+        let digits = self.text.get(self.at..self.at + 4).filter(|d| self.at + 4 < self.text.len() && d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let unit = digits.and_then(|d| u32::from_str_radix(d, 16).ok());
         self.at += 4;
-        digits.map_or_else(|| self.fail("Invalid \\uXXXX escape", self.at - 4), Ok)
+        unit.map_or_else(|| self.fail("Invalid \\uXXXX escape", self.at - 5), Ok)
     }
     fn string(&mut self) -> Res<Str> {
         let start = self.at;
@@ -211,7 +213,7 @@ impl Reader<'_> {
             match c {
                 '"' => return Ok(Str::from(out)),
                 '\\' => {
-                    let esc = self.peek().unwrap_or(b' ');
+                    let Some(esc) = self.peek() else { return self.fail("Unterminated string starting at", start) };
                     self.at += 1;
                     match esc {
                         b'n' => out.push('\n'),
@@ -222,8 +224,13 @@ impl Reader<'_> {
                         b'u' => {
                             let mut code = self.unit()?;
                             if (0xD800..0xDC00).contains(&code) && self.text[self.at..].starts_with("\\u") {
+                                let single = self.at;
                                 self.at += 2;
-                                code = 0x10000 + ((code - 0xD800) << 10) + (self.unit()?.wrapping_sub(0xDC00) & 0x3FF);
+                                match self.unit()? {
+                                    low @ 0xDC00..=0xDFFF => code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00),
+                                    // not its other half: read on its own next
+                                    _ => self.at = single,
+                                }
                             }
                             out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
