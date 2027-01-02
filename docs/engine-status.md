@@ -7,13 +7,13 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **112 of 112** engine tests pass. Most convert a Python program, compile it, and
+- **116 of 116** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
   prints. `examples/mini_git` does too, apart from the `unittest` report, which
   goes to standard output and leaves out the time taken.
-- Five scripts from other people's projects were taken one at a time until each
+- Six scripts from other people's projects were taken one at a time until each
   converted, compiled and matched Python:
 
 | # | Script | Lines | Compared with Python |
@@ -23,8 +23,9 @@ there will be more that nobody has run into yet.
 | 3 | `cooperative_sweep_table.py`, a benchmark table writer | 251 | Sample files |
 | 4 | `camtable.py`, a camera table writer | 222 | 20 command lines, output files included |
 | 5 | `truncate_gguf.py`, which shortens an AI model file | 259 | 65 command lines and a 70 MB file, output files byte for byte |
+| 6 | `sched-validate.py`, a schedule document checker | 1,615 | 5,436 runs on good and damaged documents; only those with a number over 64 bits differ |
 
-Scripts 1 and 3 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnifiedNPU),
+Scripts 1, 3 and 6 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnifiedNPU),
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
@@ -55,6 +56,8 @@ These matter most, because nothing warns you.
 | `itertools.chain(*lists)` | Ignores the `*` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
 | `hash()` of a tuple, a fraction or `None` | Gives another number than Python's |
+| `x in d` where `x` is a set | Says False instead of raising an error |
+| Half of a character pair in JSON, as in `"\ud83d"` alone | Becomes the "unknown character" sign |
 | Printing `d.keys()`, `d.values()` or a `frozenset` | Prints a plain list or set |
 
 Also known, and not tried again that day: `struct.pack("c", ...)` accepts a
@@ -74,7 +77,8 @@ socket held only by a loop variable can close early.
 - `errno` and `strerror` of a program's own subclass of `OSError`.
 - `"{} {}".format(*values)`, with `IndexError`.
 - `|` between a dict read from JSON and another dict.
-- A list used as a key or set member: Python's `TypeError` cannot be caught.
+- A set, or an object that has no hash, used as a key or set member: Python's
+  `TypeError` cannot be caught. (For a list, dict or deque it can.)
 - `csv.writer` kept in a name that held something else before.
 - `%` on bytes with names, as in `b"%(a)s"`.
 - An unsigned 64-bit field of 2^63 or more, read with `struct`.
@@ -145,12 +149,11 @@ Written down when they were found, and not tried again on 2026-12-27.
 
 ## What is next
 
-1. Three scripts are left from the list. Each stops here first, and there may be
+1. Two scripts are left from the list. Each stops here first, and there may be
    more behind it:
 
    | Script | Lines | Stops at |
    |---|---:|---|
-   | `sched-validate.py` | 1,615 | Nothing: it converts, but its Rust has one compile error |
    | `trace_summary.py` | 339 | `gzip.open` |
    | `gen-cjk-font.py` | 161 | A text file that is not UTF-8 |
 

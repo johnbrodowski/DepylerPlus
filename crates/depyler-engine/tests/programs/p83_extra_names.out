@@ -1,0 +1,5 @@
+["1: direction 'sideways' is unknown"]
+{"count": 3, "rows": [{"detail": "made here", "op": "add", "shape": "2x2"}, {"detail": "made here", "direction": "sideways", "op": "move", "shape": "2x2", "size": 3}, {"detail": "made here", "direction": "up", "op": "last"}]}
+{'op': 'add', 'detail': 'made here', 'shape': '2x2', 'size': None, 'parts': [1, 2], 'share': 0.5}
+{'op': 'x', 'detail': 'made here', 'shape': '2x2', 'op2': 'y'}
+[('c', 1), ('d', 2), ('total', 4)]

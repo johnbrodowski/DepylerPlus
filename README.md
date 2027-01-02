@@ -47,7 +47,7 @@
 - **Untyped Application Engine (`depyler-engine`)**: Infers types across functions and classes without requiring type annotations, falling back to a checked dynamic `py::Value` only where a single static type cannot be proven.
 - **Python Runtime Semantics**: Preserves shared references for lists, dicts, and objects; multi-level class inheritance, `super()`, and `isinstance()`; exception propagation across calls (`try`/`except`/`finally`); `yield` generators; closures; and checked 64-bit integer arithmetic.
 - **Stand-In Rust Library Layer**: Converts programs using external Python libraries (such as `pygame`) against native Rust stand-in crates guided by type stubs.
-- **Real programs, one at a time**: five scripts from other people's projects now convert, compile and match Python. See [where the engine stands](docs/engine-status.md).
+- **Real programs, one at a time**: six scripts from other people's projects now convert, compile and match Python. See [where the engine stands](docs/engine-status.md).
 - **Recent Fixes**:
   - **Files**: read as they are asked for instead of whole, so large files work; `tell`, `seek`, `fileno`, `"r+b"` and the like, `sys.stdin`, and Windows error numbers and wording as Python gives them.
   - **Binary data**: `bytes`, `bytearray`, `struct` (also with a format worked out while running), and `base64`.
@@ -95,7 +95,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **112 / 112 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **116 / 116 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -122,6 +122,7 @@ Taken one at a time, each fixed until it converted, compiled and matched Python,
 | `cooperative_sweep_table.py` (OpenUnifiedNPU) | 251 | Sample files |
 | `camtable.py` (baremetal.llm) | 222 | 20 command lines, output files included |
 | `truncate_gguf.py` (baremetal.llm) | 259 | 65 command lines and a 70 MB file, output files byte for byte |
+| `sched-validate.py` (OpenUnifiedNPU) | 1,615 | 5,436 runs on good and damaged documents. Only those with a number over 64 bits differ |
 | `assemble_sft_clean_corpus.py`, `filter_sft_seed_hygiene.py`, `curate_sft_trace_run.py` ([odysseus](https://github.com/odysseus-dev/odysseus)) | 75, 91, 179 | 27 command lines, output files byte for byte |
 | `build_sft_expansion_manifest.py` (odysseus) | 162 | 54 command lines, output files byte for byte |
 
@@ -410,9 +411,9 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **112 / 112 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **116 / 116 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,548** |
+| **Total Unit + Engine Tests** | **23,552** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:

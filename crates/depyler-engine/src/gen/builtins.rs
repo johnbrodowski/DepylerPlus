@@ -243,30 +243,31 @@ impl Gen {
                 let types: Vec<Ty> = parts.iter().map(|(_, t)| t.clone()).collect();
                 let (first, function) = self.once(g.need(0)?, &types)?;
                 let (f, ret) = self.inline(&function, &types, &Ty::Unknown)?;
+                let x = self.temp("x");
                 let (items, args) = match parts.as_slice() {
-                    [(a, _)] => (a.clone(), "x".to_string()),
-                    [(a, _), (b, _)] => (format!("{a}.zip({b})"), "x.0, x.1".to_string()),
+                    [(a, _)] => (a.clone(), x.clone()),
+                    [(a, _), (b, _)] => (format!("{a}.zip({b})"), format!("{x}.0, {x}.1")),
                     _ => return self.no(g.offset, "map with this many arguments"),
                 };
                 let ty = self.rust(&ret);
-                let all = self.up(&format!("{items}.map(|x| ({f})({args})).collect::<py::Res<Vec<{ty}>>>()"));
+                let all = self.up(&format!("{items}.map(|{x}| ({f})({args})).collect::<py::Res<Vec<{ty}>>>()"));
                 (if first.is_empty() { format!("{all}.into_iter()") } else { format!("{{ {first}{all}.into_iter() }}") }, ret)
             }
             "filter" => {
                 let (items, ty) = self.iter_arg(g.need(1)?)?;
-                let out = self.temp("out");
+                let (out, x) = (self.temp("out"), self.temp("x"));
                 let mut first = String::new();
                 let test = if g.need(0)?.written().is_some_and(is_none) {
-                    self.truth(&E::place("x", ty.clone()))
+                    self.truth(&E::place(x.clone(), ty.clone()))
                 } else {
                     let (made_once, function) = self.once(g.need(0)?, std::slice::from_ref(&ty))?;
                     first = made_once;
                     let (f, ret) = self.inline(&function, &[ty.clone()], &Ty::Unknown)?;
-                    let kept = self.up(&format!("({f})(x.clone())"));
+                    let kept = self.up(&format!("({f})({x}.clone())"));
                     self.truth(&E::atom(kept, ret))
                 };
                 let item = self.rust(&ty);
-                (format!("{{ {first}let mut {out} = Vec::<{item}>::new(); for x in {items} {{ if {test} {{ {out}.push(x); }} }} {out}.into_iter() }}"), ty)
+                (format!("{{ {first}let mut {out} = Vec::<{item}>::new(); for {x} in {items} {{ if {test} {{ {out}.push({x}); }} }} {out}.into_iter() }}"), ty)
             }
             "itertools.islice" => {
                 // only as much is taken as is asked for
@@ -689,7 +690,7 @@ impl Gen {
         Ok(match name {
             "list" => E::atom(format!("py::List::collect({items})"), Ty::List(part)),
             "tuple" => E::atom(format!("py::Tup::new({items}.collect())"), Ty::VTuple(part)),
-            _ => E::atom(format!("py::Set::collect({items})"), Ty::Set(part)),
+            _ => E::atom(self.gathered("Set", &items, &part), Ty::Set(part)),
         })
     }
 
@@ -723,7 +724,10 @@ impl Gen {
                         self.coerce(copy, &ty)?.code
                     }
                     Ty::Unknown => return Ok(E::unknown()),
-                    _ => format!("py::Dict::collect({})", self.entries(a, &k, &v, g.offset)?),
+                    _ => {
+                        let pairs = self.entries(a, &k, &v, g.offset)?;
+                        self.gathered("Dict", &pairs, &k)
+                    }
                 }
             }
         };

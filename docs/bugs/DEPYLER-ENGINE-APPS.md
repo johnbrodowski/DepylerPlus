@@ -166,7 +166,40 @@ Two more reviewers compared those fixes with Python. Fixed, with
   `pickle.load`, and `dict()` of lists of unknown type.
 - The last digit of a float halfway between two texts.
 
+## Program 6: a schedule document checker (`json`, `os`, `re`, `sys`)
+
+`OpenUnifiedNPU/tools/sched-validate.py`, 1,615 lines. Converts and compiles since 2027-01-01. It first
+stopped at `os.environ.get`, added in [the loading work](DEPYLER-ENGINE-LOADING.md). One compile
+error was left:
+
+| What | Was |
+|------|-----|
+| `f(a=1)` for a function with `**extra`, where `extra` goes into a dict of unknown types | the names were always written as plain text, and the Rust did not compile |
+
+Fixed in `gen/call.rs`. Test: `p83_extra_names`.
+
+Then it was run. Its own self-test passes (81 cases), and 5,436 runs on made-up documents, most of
+them damaged on purpose, were compared with Python: what it prints, its errors and its exit code.
+What differed:
+
+| What | Was |
+|------|-----|
+| A list or dict looked up in a set or dict (`x in KINDS`, `d.get(x)`, `d[x] = 1`, `{x}`) | `in` **silently** answered False; the others stopped the program where Python raises a `TypeError` that can be caught |
+| The position json gives for a broken `\u` escape | one too far; `"\u+123"` was accepted, and half a pair before another escape gave a wrong character |
+| A number over 64 bits | stops with `OverflowError`. Not fixed: a known limit |
+
+The test for the first one showed an older and worse fault: the Rust had short names of its own
+(`x`, `v`, `d`, `a`, `other`) that hid the program's variables of those names. So
+`map(lambda a: a + x, [1, 2])` with `x = 10` **silently** gave `[2, 4]` and not `[11, 12]`. The same
+held for `filter`, `dict.fromkeys`, `{**a, key: value}`, `&=`, `-=` and `^=` on sets,
+`os.environ[name] = value`, and changing a `bytearray`. Those names are now ones no program has.
+
+Tests: `p84_no_hash`, `p85_short_names`, `p86_json_escapes`.
+
 ## Not fixed
+
+This list is from when it was written. Since 2027-01-01, tuples of more
+than twelve values and `update(name=value)` work.
 
 - A function inside a function whose default names a module variable is as it
   was: it can fail to build.

@@ -1332,7 +1332,9 @@ impl Gen {
                 let value = self.t.site(site, 1);
                 let value = self.t.merge(&value, &given.ty);
                 let given = self.coerce(given, &value)?;
-                atom(format!("{{ let v = {}; py::Dict::collect(({items}).map(|k| (k, v.clone()))) }}", given.own()), dict(key, value))
+                let (keys, v) = (self.temp("keys"), self.temp("v"));
+                let made = self.gathered("Dict", &format!("{keys}.map(|k| (k, {v}.clone()))"), &key);
+                atom(format!("{{ let ({keys}, {v}) = ({items}, {}); {made} }}", given.own()), dict(key, value))
             }
             "pathlib.PurePosixPath" if g.at.len() == 1 && g.named.is_empty() => {
                 let text = self.str_at(g, 0)?;
@@ -1624,7 +1626,8 @@ impl Gen {
             }
             "extend" => {
                 let data = self.bytes_like(g.need(0)?)?;
-                format!("{{ let a = {}.clone(); let v = {}; a.extend(&v) }}", obj.head(), data.own())
+                let (a, v) = (self.temp("a"), self.temp("v"));
+                format!("{{ let ({a}, {v}) = ({}.clone(), {}); {a}.extend(&{v}) }}", obj.head(), data.own())
             }
             _ => return Ok(None),
         };
@@ -1840,6 +1843,7 @@ impl Gen {
         Ok(Some(match name {
             "get" => {
                 let key = self.item(g.need(0)?, k)?;
+                let key = self.as_key(key, k);
                 let key = typed_ref(&key);
                 match g.at.get(1) {
                     Some(a) if !(a.written().is_some_and(is_none)) => {
@@ -1862,6 +1866,7 @@ impl Gen {
             "items" => atom(format!("py::List::collect({d}.items())"), list(tuple(vec![self.t.see(k), value]))),
             "pop" => {
                 let key = self.item(g.need(0)?, k)?;
+                let key = self.as_key(key, k);
                 let key = typed_ref(&key);
                 match g.at.get(1) {
                     None => atom(self.up(&format!("{d}.pop({key})")), value),
@@ -1875,6 +1880,7 @@ impl Gen {
             "popitem" => atom(self.up(&format!("{d}.popitem()")), tuple(vec![self.t.see(k), value])),
             "setdefault" => {
                 let key = self.item(g.need(0)?, k)?;
+                let key = self.as_key(key, k);
                 let other = match g.at.get(1) {
                     Some(a) => self.item(a, v)?,
                     None => {
@@ -1903,7 +1909,13 @@ impl Gen {
                         }
                         _ if named => return Ok(None),
                         Ty::Dict(..) | Ty::Any => format!("{d}.update({}.items());", self.coerce(other, &hint)?.head()),
-                        _ => format!("{d}.update_pairs({});", self.iter_arg_as(a, &tuple(vec![k.clone(), v.clone()]))?),
+                        _ => {
+                            let mut pairs = self.iter_arg_as(a, &tuple(vec![k.clone(), v.clone()]))?;
+                            if self.may_lack_hash(k) {
+                                pairs = format!("{}.items()", self.gathered("Dict", &pairs, k));
+                            }
+                            format!("{d}.update_pairs({pairs});")
+                        }
                     });
                 }
                 for a in &g.named {
@@ -1927,25 +1939,30 @@ impl Gen {
         Ok(Some(match name {
             "add" => {
                 let v = self.item(g.need(0)?, item)?;
+                let v = self.as_key(v, item);
                 let t = self.temp("v");
                 none(format!("{{ let {t} = {}; {s}.add({t}) }}", typed(&v)))
             }
             "discard" | "remove" => {
                 let v = self.item(g.need(0)?, item)?;
+                let v = self.as_key(v, item);
                 let call = format!("{s}.{name}({})", typed_ref(&v));
                 none(if name == "remove" { self.up(&call) } else { call })
             }
             "pop" => atom(self.up(&format!("{s}.pop()")), self.t.see(item)),
             "clear" => none(format!("{s}.clear()")),
             "update" => {
-                let items = self.iter_arg_as(g.need(0)?, item)?;
+                let mut items = self.iter_arg_as(g.need(0)?, item)?;
+                if self.may_lack_hash(item) {
+                    items = format!("{}.iter()", self.gathered("Set", &items, item));
+                }
                 none(format!("{s}.update({items})"))
             }
             "copy" => atom(format!("{s}.copy()"), self.t.fresh(&obj.ty)),
             "union" | "intersection" | "difference" | "symmetric_difference" | "issubset" | "issuperset" | "isdisjoint" => {
                 let part = self.t.see(item);
                 let other = self.iter_arg_as(g.need(0)?, item)?;
-                let other = format!("py::Set::collect({other})");
+                let other = self.gathered("Set", &other, item);
                 match name {
                     "issubset" | "isdisjoint" => atom(format!("{s}.{name}(&{other})"), Ty::Bool),
                     "issuperset" => atom(format!("{other}.issubset(&{s})"), Ty::Bool),

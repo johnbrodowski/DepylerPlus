@@ -896,6 +896,33 @@ impl Gen {
         Ok(self.up(&format!("py::{name}({}, {})", typed_ref(&l), typed_ref(&r))))
     }
 
+    /// Whether a value of this type may be one Python has no hash for
+    pub fn may_lack_hash(&self, ty: &Ty) -> bool {
+        match self.full(ty) {
+            Ty::Any | Ty::List(_) | Ty::Dict(..) | Ty::Deque(_) => true,
+            Ty::Opt(t) | Ty::VTuple(t) => self.may_lack_hash(&t),
+            Ty::Tuple(items) => items.iter().any(|t| self.may_lack_hash(t)),
+            _ => false,
+        }
+    }
+    /// A key for a dict or an item for a set, which Python refuses if it has
+    /// no hash
+    pub fn as_key(&self, key: E, ty: &Ty) -> E {
+        let text = key.code.strip_prefix("py::Value::Str(py::s(\"").and_then(|c| c.strip_suffix("\"))"));
+        if !self.may_lack_hash(ty) || text.is_some_and(|t| !t.contains('"')) {
+            return key;
+        }
+        let ty = key.ty.clone();
+        E::atom(self.up(&format!("py::key({})", typed(&key))), ty)
+    }
+    /// A dict or set made of what an iterator gives
+    pub fn gathered(&self, kind: &str, items: &str, key: &Ty) -> String {
+        if self.may_lack_hash(key) {
+            return self.up(&format!("py::{kind}::gather({items})"));
+        }
+        format!("py::{kind}::collect({items})")
+    }
+
     /// `x in y`
     fn contains(&mut self, left: X, right: X, offset: u32) -> R<String> {
         let l = self.value(left)?;
@@ -906,6 +933,8 @@ impl Gen {
             _ => None,
         };
         if let Some(elts) = shown.filter(|x| !x.iter().any(|e| matches!(e, Expr::Starred(_)))) {
+            let ty = l.ty.clone();
+            let l = if matches!(right, Expr::Set(_)) { self.as_key(l, &ty) } else { l };
             return self.one_of(l, elts);
         }
         let r = match self.environ_read(right) {
@@ -932,6 +961,7 @@ impl Gen {
             (Ty::List(t) | Ty::Set(t) | Ty::Deque(t) | Ty::VTuple(t) | Ty::Dict(t, _), _) => {
                 // Looking for a value teaches nothing about what is stored
                 let (have, item) = (self.full(&l.ty), self.full(t));
+                let l = if matches!(seen, Ty::Set(_) | Ty::Dict(..)) { self.as_key(l, &have) } else { l };
                 if have == Ty::Any && !matches!(item, Ty::Any | Ty::Unknown) {
                     // a value of another type is not in it, unless it is equal
                     // all the same, as 1.0 and 1 are
@@ -1524,7 +1554,8 @@ impl Gen {
     fn set(&mut self, e: X, elts: &'static [Expr], want: &Ty) -> R<E> {
         let part = self.part_types(e, want, 1).remove(0);
         let items = self.sequence(elts, &part)?;
-        Ok(E::atom(format!("py::Set::new({items})"), Ty::Set(Box::new(part))))
+        let made = if self.may_lack_hash(&part) { self.gathered("Set", &format!("{items}.into_iter()"), &part) } else { format!("py::Set::new({items})") };
+        Ok(E::atom(made, Ty::Set(Box::new(part))))
     }
 
     pub fn tuple(&mut self, elts: &'static [Expr], want: &Ty) -> R<E> {
@@ -1566,12 +1597,14 @@ impl Gen {
         let ty = dict(parts[0].clone(), parts[1].clone());
         let spread = d.keys.iter().any(Option::is_none);
         let mut code = Vec::new();
+        let out = self.temp("d");
         for (k, v) in d.keys.iter().zip(&d.values) {
             match k {
                 Some(k) => {
                     let (k, v) = (self.put(k, &parts[0])?, self.put(v, &parts[1])?);
+                    let k = self.as_key(k, &parts[0]);
                     let (k, v) = (typed(&k), typed(&v));
-                    code.push(if spread { format!("d.put({k}, {v});") } else { format!("({k}, {v})") });
+                    code.push(if spread { format!("{out}.put({k}, {v});") } else { format!("({k}, {v})") });
                 }
                 None => {
                     let mut other = match self.environ_read(v) {
@@ -1582,14 +1615,14 @@ impl Gen {
                         other = E::atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
                     }
                     let other = self.coerce(other, &ty).map_err(|err| if err.offset == 0 { Unsupported { offset: at(v), ..err } } else { err })?;
-                    code.push(format!("d.update({}.items());", other.head()));
+                    code.push(format!("{out}.update({}.items());", other.head()));
                 }
             }
         }
         let names = format!("py::Dict::<{}, {}>", self.rust(&parts[0]), self.rust(&parts[1]));
         Ok(E::atom(
             if spread {
-                format!("{{ let d = {names}::new(vec![]); {} d }}", code.join(" "))
+                format!("{{ let {out} = {names}::new(vec![]); {} {out} }}", code.join(" "))
             } else {
                 format!("{names}::new(vec![{}])", code.join(", "))
             },
@@ -1757,7 +1790,12 @@ impl Gen {
         let out = self.temp("out");
         let ready = self.cx.assigned.clone();
         let body = self.loops(gens, "", &mut |g| {
-            let made = elts.iter().zip(&parts).map(|(e, t)| Ok(typed(&g.put(e, t)?))).collect::<R<Vec<String>>>()?;
+            let keyed = matches!(e, Expr::SetComp(_) | Expr::DictComp(_));
+            let mut made = Vec::new();
+            for (i, (e, t)) in elts.iter().zip(&parts).enumerate() {
+                let part = g.put(e, t)?;
+                made.push(typed(&if keyed && i == 0 { g.as_key(part, t) } else { part }));
+            }
             Ok(if made.len() == 2 { format!("{out}.push(({}, {}));", made[0], made[1]) } else { format!("{out}.push({});", made[0]) })
         });
         self.cx.assigned = ready;
