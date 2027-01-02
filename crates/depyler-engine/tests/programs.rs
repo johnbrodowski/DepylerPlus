@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib p75_half_an_import p76_half_an_import_unused p77_environ p78_other_programs p79_dates_and_zones p80_seeded_random p81_folders p82_small_gaps p83_extra_names p84_no_hash p85_short_names p86_json_escapes p87_computer_and_copies p88_paths_of_any_type p89_json_from_bytes p90_looking_behind p91_types_asked_about p92_database p93_spread_and_renamed p94_database_in_use
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib p75_half_an_import p76_half_an_import_unused p77_environ p78_other_programs p79_dates_and_zones p80_seeded_random p81_folders p82_small_gaps p83_extra_names p84_no_hash p85_short_names p86_json_escapes p87_computer_and_copies p88_paths_of_any_type p89_json_from_bytes p90_looking_behind p91_types_asked_about p92_database p93_spread_and_renamed p94_database_in_use p95_web_addresses p96_web_requests p97_kept_answers p98_caches_and_enums
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -244,6 +244,49 @@ fn says_which_uses_of_sockets_it_does_not_support() {
     ];
     for (source, about) in cases {
         let said = refusal(source);
+        assert!(said.contains(about), "{source}: {said}");
+    }
+}
+
+/// Code that is not needed is not put in, and above all nothing that talks to
+/// other computers
+#[test]
+fn a_program_without_web_requests_has_no_web_code() {
+    let made = depyler_engine::convert("from urllib.parse import quote\nprint(quote(\"a b\"))\n", None).expect("converts");
+    assert!(made.code.contains("mod urls") && !made.code.contains("mod web") && !made.code.contains("mod tls"), "web code without a request");
+    let made = depyler_engine::convert("print(1)\n", None).expect("converts");
+    assert!(!made.code.contains("mod urls"), "code for addresses in a program without them");
+}
+
+#[test]
+fn says_which_web_requests_it_does_not_support() {
+    let cases = [
+        ("urllib.request.urlopen(\"http://a\", context=None)", "urlopen"),
+        ("urllib.request.urlretrieve(\"http://a\", \"b\")", "urlretrieve"),
+        ("urllib.request.install_opener(urllib.request.build_opener())", "install_opener"),
+        ("urllib.request.build_opener(urllib.request.HTTPCookieProcessor())", "anything but a ProxyHandler"),
+        ("urllib.request.Request(\"http://a\", unverifiable=True)", "unverifiable"),
+        ("print(urllib.parse.quote(\"a\", encoding=\"latin-1\"))", "quote"),
+        ("print(urllib.parse.urlencode({}, quote_via=lambda *a: \"\"))", "quote_via"),
+        ("urllib.request.urlopen(\"http://a\").headers.add_header(\"a\", \"b\")", "add_header"),
+        ("print(urllib.parse.urldefrag(\"a#b\"))", "urldefrag"),
+    ];
+    for (line, about) in cases {
+        let said = refusal(&format!("import urllib.parse\nimport urllib.request\n{line}\n"));
+        assert!(said.contains(about), "{line}: {said}");
+    }
+}
+
+#[test]
+fn says_which_caches_it_does_not_support() {
+    let cases = [
+        ("@functools.lru_cache(maxsize=SIZE)\ndef f(n: int) -> int:\n    return n\nprint(f(1))\n", "a size that is worked out"),
+        ("@functools.lru_cache\ndef f(n: int) -> int:\n    return n\nprint(f(1), f.cache_info())\n", "cache_info"),
+        ("class K(str, enum.Enum):\n    A = 'a'\n    def __eq__(self, other: object) -> bool:\n        return True\nprint(K.A == 'b')\n", "an enum with its own __eq__"),
+        ("class K(str, enum.Enum):\n    A = 1\nprint(K.A)\n", "whose values are of another type"),
+    ];
+    for (source, about) in cases {
+        let said = refusal(&format!("import enum\nimport functools\nSIZE = 3\n{source}"));
         assert!(said.contains(about), "{source}: {said}");
     }
 }

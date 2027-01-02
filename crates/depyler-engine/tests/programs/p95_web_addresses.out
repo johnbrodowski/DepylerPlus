@@ -1,0 +1,160 @@
+'https://user:pa:ss@Example.COM:8080/a/b;p=1/c;q=2?x=1&y=&z#top'
+   SplitResult(scheme='https', netloc='user:pa:ss@Example.COM:8080', path='/a/b;p=1/c;q=2', query='x=1&y=&z', fragment='top')
+   ParseResult(scheme='https', netloc='user:pa:ss@Example.COM:8080', path='/a/b;p=1/c', params='q=2', query='x=1&y=&z#top', fragment='')
+   ['user', 'pa:ss', 'example.com', 8080]
+   ['https://user:pa:ss@Example.COM:8080/a/b;p=1/c;q=2?x=1&y=&z#top', 'https://user:pa:ss@Example.COM:8080/a/b;p=1/c;q=2?x=1&y=&z#top']
+'http://[::1%25eth0]:80/'
+   SplitResult(scheme='http', netloc='[::1%25eth0]:80', path='/', query='', fragment='')
+   ParseResult(scheme='http', netloc='[::1%25eth0]:80', path='/', params='', query='', fragment='')
+   [None, None, '::1%25eth0', 80]
+   ['http://[::1%25eth0]:80/', 'http://[::1%25eth0]:80/']
+'mailto:a@b.c'
+   SplitResult(scheme='mailto', netloc='', path='a@b.c', query='', fragment='')
+   ParseResult(scheme='mailto', netloc='', path='a@b.c', params='', query='', fragment='')
+   [None, None, None, None]
+   ['mailto:a@b.c', 'mailto:a@b.c']
+'//host/path'
+   SplitResult(scheme='', netloc='host', path='/path', query='', fragment='')
+   ParseResult(scheme='ftp', netloc='host', path='/path', params='', query='', fragment='')
+   [None, None, 'host', None]
+   ['//host/path', '//host/path']
+'path/only?q#f'
+   SplitResult(scheme='', netloc='', path='path/only', query='q', fragment='f')
+   ParseResult(scheme='ftp', netloc='', path='path/only', params='', query='q#f', fragment='')
+   [None, None, None, None]
+   ['path/only?q#f', 'path/only?q#f']
+'HTTP:/one'
+   SplitResult(scheme='http', netloc='', path='/one', query='', fragment='')
+   ParseResult(scheme='http', netloc='', path='/one', params='', query='', fragment='')
+   [None, None, None, None]
+   ['http:///one', 'http:///one']
+' \thttp://a\n/b'
+   SplitResult(scheme='http', netloc='a', path='/b', query='', fragment='')
+   ParseResult(scheme='http', netloc='a', path='/b', params='', query='', fragment='')
+   [None, None, 'a', None]
+   ['http://a/b', 'http://a/b']
+'1a://x'
+   SplitResult(scheme='', netloc='', path='1a://x', query='', fragment='')
+   ParseResult(scheme='ftp', netloc='', path='1a://x', params='', query='', fragment='')
+   [None, None, None, None]
+   ['1a://x', '1a://x']
+'http://h:/x'
+   SplitResult(scheme='http', netloc='h:', path='/x', query='', fragment='')
+   ParseResult(scheme='http', netloc='h:', path='/x', params='', query='', fragment='')
+   [None, None, 'h', None]
+   ['http://h:/x', 'http://h:/x']
+'svn+ssh://h//p'
+   SplitResult(scheme='svn+ssh', netloc='h', path='//p', query='', fragment='')
+   ParseResult(scheme='svn+ssh', netloc='h', path='//p', params='', query='', fragment='')
+   [None, None, 'h', None]
+   ['svn+ssh://h//p', 'svn+ssh://h//p']
+''
+   SplitResult(scheme='', netloc='', path='', query='', fragment='')
+   ParseResult(scheme='ftp', netloc='', path='', params='', query='', fragment='')
+   [None, None, None, None]
+   ['', '']
+'x:'
+   SplitResult(scheme='x', netloc='', path='', query='', fragment='')
+   ParseResult(scheme='x', netloc='', path='', params='', query='', fragment='')
+   [None, None, None, None]
+   ['x:', 'x:']
+'http://a?b#c'
+   SplitResult(scheme='http', netloc='a', path='', query='b', fragment='c')
+   ParseResult(scheme='http', netloc='a', path='', params='', query='b#c', fragment='')
+   [None, None, 'a', None]
+   ['http://a?b#c', 'http://a?b#c']
+'http://h#a?b'
+   SplitResult(scheme='http', netloc='h', path='', query='', fragment='a?b')
+   ParseResult(scheme='http', netloc='h', path='#a', params='', query='b', fragment='')
+   [None, None, 'h', None]
+   ['http://h#a?b', 'http://h#a?b']
+'http://[::1'
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+'http://[1.2.3.4]/'
+   ValueError: An IPv4 address cannot be in brackets
+   ValueError: An IPv4 address cannot be in brackets
+   ValueError: An IPv4 address cannot be in brackets
+   ValueError: An IPv4 address cannot be in brackets
+'http://[zz]/'
+   ValueError: 'zz' does not appear to be an IPv4 or IPv6 address
+   ValueError: 'zz' does not appear to be an IPv4 or IPv6 address
+   ValueError: 'zz' does not appear to be an IPv4 or IPv6 address
+   ValueError: 'zz' does not appear to be an IPv4 or IPv6 address
+'http://a[::1]/'
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+   ValueError: Invalid IPv6 URL
+'http://a℀b/'
+   ValueError: netloc 'a℀b' contains invalid characters under NFKC normalization
+   ValueError: netloc 'a℀b' contains invalid characters under NFKC normalization
+   ValueError: netloc 'a℀b' contains invalid characters under NFKC normalization
+   ValueError: netloc 'a℀b' contains invalid characters under NFKC normalization
+'http://h:99999/'
+   SplitResult(scheme='http', netloc='h:99999', path='/', query='', fragment='')
+   ParseResult(scheme='http', netloc='h:99999', path='/', params='', query='', fragment='')
+   ValueError: Port out of range 0-65535
+   ['http://h:99999/', 'http://h:99999/']
+'http://h:ab/'
+   SplitResult(scheme='http', netloc='h:ab', path='/', query='', fragment='')
+   ParseResult(scheme='http', netloc='h:ab', path='/', params='', query='', fragment='')
+   ValueError: Port could not be cast to integer value as 'ab'
+   ['http://h:ab/', 'http://h:ab/']
+'http://h:0080/'
+   SplitResult(scheme='http', netloc='h:0080', path='/', query='', fragment='')
+   ParseResult(scheme='http', netloc='h:0080', path='/', params='', query='', fragment='')
+   [None, None, 'h', 80]
+   ['http://h:0080/', 'http://h:0080/']
+'g' http://a/b/c/g b/g
+'./g' http://a/b/c/g b/g
+'g/' http://a/b/c/g/ b/g/
+'/g' http://a/g /g
+'//g' http://g //g
+'?y' http://a/b/c/d;p?y b/c?y
+'#s' http://a/b/c/d;p?q#s b/c#s
+';x' http://a/b/c/;x b/;x
+'' http://a/b/c/d;p?q b/c
+'.' http://a/b/c/ b/
+'..' http://a/b/ /
+'../g' http://a/b/g g
+'../../../g' http://a/g g
+'g/./h/../i' http://a/b/c/g/i b/g/i
+'http:g' http://a/b/c/g http:g
+'ftp://q' ftp://q ftp://q
+'g;x=1/../y' http://a/b/c/y b/y
+'a//b' http://a/b/c/a/b b/a/b
+/a%20b/%C3%A9~%26%3D %2Fa%20b a+b%2Bc%2F %FF%20x x+y 
+'é+%zz%2' 'a b+' '�éA'
+a=b+c&n=None&f=1.5&%C3%A9=%FF k=1&k=x+y
+q=a%20b%2Fc q=a+b/c 
+{'a': ['1', '2']} {'a': ['1', '2'], 'b': [''], 'c': ['']} [('a', '1&b=&c&a=2')]
+{'a b': [' &'], '': ['x']} {'a b': [' &'], '': ['x']} [('a b', ' &&&=x')]
+{'a;b': ['1']} {'a;b': ['1']} [('a', ''), ('b', '1')]
+{} {} []
+ValueError: bad query field: 'a' ValueError: Max number of fields exceeded
+ValueError: not enough values to unpack (expected 6, got 5)
+https://h.example/p?key=%2A%2A%2A&x=&y=1
+https h:1 /a b c h:1 c ('h:1', '/a') 5 ['https', 'h:1', '/a', 'b', 'c'] True
+True True True
+https://h:1/z#c c ('', '', 'x', '', '', '')
+SplitResult True True False
+ParseResult True False True
+tuple True False False
+int False False False
+h:1 1 https https://h:1/a?b#c True 5 {'parts': SplitResult(scheme='https', netloc='h:1', path='/a', query='b', fragment='c')}
+{"parts": ["https", "h:1", "/a", "b", "c"], "all": [["", "", "x", "", "", ""]]} https|h:1|/a|b|c
+http://a/b c {} []
+TypeError argument of type 'NoneType' is not iterable
+AttributeError 'NoneType' object has no attribute 'replace'
+TypeError Cannot mix str and non-str arguments
+IndexError tuple index out of range
+URLError <urlopen error mine> URLError('mine') ('mine',)
+URLError <urlopen error mine> URLError('mine') ('mine',)
+IncompleteRead IncompleteRead(2 bytes read, 5 more expected) IncompleteRead(2 bytes read, 5 more expected) (b'ab',)
+IncompleteRead IncompleteRead(2 bytes read) IncompleteRead(2 bytes read) (b'ab',)
+BadStatusLine '' BadStatusLine("''") ("''",)
+BadStatusLine x BadStatusLine('x') ('x',)
+LineTooLong got more than 65536 bytes when reading x LineTooLong('got more than 65536 bytes when reading x') ('got more than 65536 bytes when reading x',)

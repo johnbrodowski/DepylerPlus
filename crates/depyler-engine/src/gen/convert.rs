@@ -59,6 +59,10 @@ impl Gen {
         let done = |code: String| Ok(E::atom(code, to.clone()));
         match (&from, &to) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(E { ty: to.clone(), ..e }),
+            (Ty::Class(c), Ty::Str | Ty::Int | Ty::Float) if self.also_plain(*c) => {
+                let plain = self.as_plain(e);
+                self.coerce(plain, &to)
+            }
             // a class kept where its type is not followed: it can be named and
             // compared, and stops the program if more is asked of it
             (Ty::Type(c), Ty::Any) => done(self.class_value_code(*c)),

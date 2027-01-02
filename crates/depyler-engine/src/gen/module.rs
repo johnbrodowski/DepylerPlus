@@ -28,7 +28,10 @@ fn support(program: &str) -> String {
     let thread = inner("thread", include_str!("../runtime/thread.rs"));
     let served = program.contains("py::server::");
     let server = if served { inner("server", include_str!("../runtime/server.rs")) } else { String::new() };
-    let net = if served || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
+    let asks = program.contains("py::web::");
+    let web = if asks { inner("tls", include_str!("../runtime/tls.rs")) + &inner("web", include_str!("../runtime/web.rs")) } else { String::new() };
+    let urls = if asks || program.contains("py::urls::") { inner("urls", include_str!("../runtime/urls.rs")) } else { String::new() };
+    let net = if served || asks || program.contains("py::net::") { inner("net", include_str!("../runtime/net.rs")) } else { String::new() };
     let hashes = if program.contains("py::hashes::") { inner("hashes", include_str!("../runtime/hashes.rs")) } else { String::new() };
     let dates = if program.contains("py::dates::") { inner("dates", include_str!("../runtime/dates.rs")) } else { String::new() };
     let chance = if program.contains("py::chance::") { inner("chance", include_str!("../runtime/chance.rs")) } else { String::new() };
@@ -36,7 +39,7 @@ fn support(program: &str) -> String {
     let process = if program.contains("py::process::") { inner("process", include_str!("../runtime/process.rs")) } else { String::new() };
     let system = if program.contains("py::system::") { inner("system", include_str!("../runtime/system.rs")) } else { String::new() };
     let sqlite = if program.contains("py::sqlite::") { inner("sqlite", include_str!("../runtime/sqlite.rs")) } else { String::new() };
-    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}{dates}{chance}{folders}{process}{system}{sqlite}}}\n")
+    format!("\n// ------------------------------------------------------- support code ----\n\nmod py {{\n{core}{bytes}{unicode}{argparse}{extra}{files}{json}{regex}{heap}{codecs}{logging}{tools}{thread}{net}{server}{hashes}{dates}{chance}{folders}{process}{system}{sqlite}{urls}{web}}}\n")
 }
 
 /// A module value that never changes and can be a Rust `const`
@@ -144,6 +147,15 @@ impl Gen {
             }
         }
         for id in 1..self.m.funcs.len() {
+            if let (Some(class), true) = (self.m.funcs[id].class, self.keeps_on_object(id)) {
+                let name = self.m.funcs[id].name.clone();
+                let owner = self.declare_field(class, &name);
+                self.late.insert((owner, name.clone()));
+                if let Some(ann) = self.m.funcs[id].returns {
+                    let ty = self.annotation(ann)?;
+                    self.fix((Slot::Field, owner, name), ty);
+                }
+            }
             let params = self.m.funcs[id].params.clone();
             for p in params {
                 let key = local(id, &p.name);
@@ -224,6 +236,10 @@ impl Gen {
                 }
             }
         }
+        let kept: Vec<(String, Ty)> = (1..self.m.funcs.len())
+            .filter(|id| self.m.funcs[*id].remembers.is_some_and(|kept| !kept.on_object))
+            .map(|id| (format!("G_kept_{id}"), self.fact(&(Slot::Return, id, String::new()))))
+            .collect();
         for class in 0..self.m.classes.len() {
             if self.class(class).is_enum {
                 continue;
@@ -243,20 +259,22 @@ impl Gen {
                 slots.push((self.attr_static(*class, name), self.fact(&(Slot::Attr, owner, name.clone()))));
             }
         }
-        if slots.is_empty() {
+        if slots.is_empty() && kept.is_empty() {
             return String::new();
         }
+        let mut types: Vec<(String, String)> = slots.into_iter().map(|(name, ty)| (name, self.rust(&ty))).collect();
+        types.extend(kept.into_iter().map(|(name, ty)| (name, format!("py::Kept<{}>", self.rust(&ty)))));
         // a program with threads keeps one copy of each for all of them
         if self.threaded() {
-            return slots
+            return types
                 .into_iter()
-                .map(|(name, ty)| format!("static {name}: py::thread::Global<{}> = py::thread::Global::empty();\n", self.rust(&ty)))
+                .map(|(name, ty)| format!("static {name}: py::thread::Global<{ty}> = py::thread::Global::empty();\n"))
                 .collect::<String>()
                 + "\n";
         }
-        let lines: String = slots
+        let lines: String = types
             .into_iter()
-            .map(|(name, ty)| format!("static {name}: py::Global<{}> = const {{ py::Global::empty() }};\n", self.rust(&ty)))
+            .map(|(name, ty)| format!("static {name}: py::Global<{ty}> = const {{ py::Global::empty() }};\n"))
             .collect();
         format!("thread_local! {{\n{lines}}}\n\n")
     }
@@ -266,6 +284,7 @@ impl Gen {
         let head = self.parameters(id);
         let ret = self.rust(&self.fact(&(Slot::Return, id, String::new())));
         let name = ident(&self.m.funcs[id].name);
+        let body = self.remembering(id, &ret, body)?;
         Ok(format!("fn {name}({}) -> py::Res<{ret}> {{\n{body}}}\n\n", head.join(", ")))
     }
 

@@ -317,6 +317,7 @@ impl Gen {
             _ if full == "sqlite3.Connection" => super::sqlite::CONNECTION,
             _ if full == "sqlite3.Cursor" => super::sqlite::CURSOR,
             _ if full == "sqlite3.Row" => Ty::Any,
+            _ if super::web::class_type(&full).is_some() => super::web::class_type(&full).unwrap_or(Ty::Any),
             _ if full == "threading.Thread" => Ty::Native("thread"),
             _ if matches!(full.as_str(), "threading.Lock" | "threading.RLock" | "threading.Semaphore" | "threading.BoundedSemaphore") => Ty::Native("lock"),
             _ if full == "threading.Event" => Ty::Native("event"),

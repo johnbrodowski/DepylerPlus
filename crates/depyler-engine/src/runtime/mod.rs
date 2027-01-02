@@ -21,7 +21,10 @@ pub mod server;
 pub mod sqlite;
 pub mod system;
 pub mod thread;
+pub mod tls;
 pub mod tools;
+pub mod urls;
+pub mod web;
 
 /// Whether this names one of Python's built-in exceptions
 pub fn is_exception(name: &str) -> bool {

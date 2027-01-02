@@ -117,7 +117,8 @@ impl Gen {
                 self.header = lazy;
                 return self.iter_of(E::atom(some, *inner), offset);
             }
-            Ty::Native("file" | "binary file" | "sqlite cursor") => {
+            Ty::Native("web headers") => (format!("{}.keys().iter()", e.head()), Ty::Str),
+            Ty::Native("file" | "binary file" | "sqlite cursor" | "web response") => {
                 self.header = lazy;
                 self.walks |= lazy;
                 let lines = self.lines_of(&e);
@@ -148,7 +149,7 @@ impl Gen {
     pub(super) fn unpack_from(&mut self, value: E, offset: u32) -> R<(String, Ty)> {
         match self.t.see(&value.ty) {
             Ty::Any => return Ok((self.up(&format!("{}.unpacked()", value.head())), Ty::Any)),
-            Ty::Iter(_) | Ty::Class(_) | Ty::Native("file" | "binary file" | "sqlite cursor") => self.header = true,
+            Ty::Iter(_) | Ty::Class(_) | Ty::Native("file" | "binary file" | "sqlite cursor" | "web response") => self.header = true,
             _ => {}
         }
         self.iter_of(value, offset)
@@ -158,6 +159,9 @@ impl Gen {
     fn lines_of(&self, file: &E) -> E {
         if self.full(&file.ty) == super::sqlite::CURSOR {
             return E::atom(format!("{}.rows()", file.head()), Ty::Iter(Box::new(Ty::Any)));
+        }
+        if self.full(&file.ty) == super::web::RESPONSE {
+            return E::atom(format!("{}.lines()", file.head()), Ty::Iter(Box::new(Ty::Bytes)));
         }
         let (method, line) = if self.full(&file.ty) == Ty::Native("file") { ("lines", Ty::Str) } else { ("lines_bytes", Ty::Bytes) };
         E::atom(format!("{}.{method}()", file.head()), Ty::Iter(Box::new(line)))
@@ -442,7 +446,7 @@ impl Gen {
             }
             _ => {
                 let mut made = self.arg(g.need(0)?, &Ty::Unknown)?;
-                if matches!(self.full(&made.ty), Ty::Native("file" | "binary file" | "sqlite cursor")) {
+                if matches!(self.full(&made.ty), Ty::Native("file" | "binary file" | "sqlite cursor" | "web response")) {
                     made = self.lines_of(&made);
                     made.code = made.code.replace(".lines_bytes()", ".more_bytes()");
                 }
@@ -605,7 +609,13 @@ impl Gen {
     }
 
     fn sum(&mut self, g: Given) -> R<E> {
-        let (items, ty) = self.iter_arg(g.need(0)?)?;
+        let (mut items, mut ty) = self.iter_arg(g.need(0)?)?;
+        if let Ty::Class(c) = self.full(&ty) {
+            if self.also_plain(c) {
+                items = format!("{items}.map(|x| x.value())");
+                ty = self.fact(&(Slot::Attr, c, "value".to_string()));
+            }
+        }
         let start = g.get(1, "start").map(|a| self.arg(a, &ty)).transpose()?;
         let made = match self.full(&ty) {
             Ty::Unknown => return Ok(E::unknown()),
@@ -648,6 +658,7 @@ impl Gen {
         let Some(a) = g.at.first() else { return Ok(E::atom("0", Ty::Int)) };
         let e = self.arg(a, &Ty::Unknown)?;
         let e = self.unopt(e);
+        let e = self.as_plain(e);
         if g.get(1, "base").is_some() {
             let kind = self.full(&e.ty);
             if kind == Ty::Any {
@@ -677,6 +688,7 @@ impl Gen {
         let Some(a) = g.at.first() else { return Ok(E::atom("0.0", Ty::Float)) };
         let e = self.arg(a, &Ty::Unknown)?;
         let e = self.unopt(e);
+        let e = self.as_plain(e);
         Ok(match self.full(&e.ty) {
             Ty::Unknown => E::unknown(),
             Ty::Int | Ty::Bool | Ty::Float => self.coerce(e, &Ty::Float)?,
@@ -745,6 +757,9 @@ impl Gen {
                         // a plain dict, also from a defaultdict
                         let copy = E::atom(format!("py::Dict::collect({}.items())", from.head()), self.t.plain(&from.ty));
                         self.coerce(copy, &ty)?.code
+                    }
+                    Ty::Native("web headers") => {
+                        self.coerce(E::atom(format!("{}.as_dict()", made.head()), dict(Ty::Str, Ty::Str)), &ty)?.code
                     }
                     Ty::Unknown => return Ok(E::unknown()),
                     _ => {
@@ -859,7 +874,7 @@ impl Gen {
                         },
                     },
                     Ty::Type(c) => E::atom(format!("({}::all().len() as i64)", self.rust(&Ty::Class(c))), Ty::Int),
-                    Ty::Native(kind) if kind.starts_with("sqlite") => return self.no(g.offset, format!("len() of {kind}")),
+                    Ty::Native(kind) if kind.starts_with("sqlite") || matches!(kind, "web request" | "web response" | "web opener") => return self.no(g.offset, format!("len() of {kind}")),
                     _ => E::atom(format!("{}.length()", e.head()), Ty::Int),
                 }
             }
@@ -896,6 +911,7 @@ impl Gen {
             },
             "abs" => {
                 let e = first(self)?;
+                let e = self.as_plain(e);
                 match self.full(&e.ty) {
                     Ty::Any => E::atom(self.up(&format!("({}).abs()", typed(&e))), Ty::Any),
                     Ty::Bool => E::atom(format!("({} as i64)", typed(&e)), Ty::Int),
@@ -905,6 +921,7 @@ impl Gen {
             }
             "round" => {
                 let e = first(self)?;
+                let e = self.as_plain(e);
                 match (self.full(&e.ty), g.get(1, "ndigits")) {
                     (Ty::Unknown, _) => e,
                     // an int stays one, which only the running program can tell
@@ -1075,8 +1092,26 @@ impl Gen {
                         return self.no(g.offset, "OSError made from *arguments");
                     }
                 }
-                let made = g.at.iter().map(|a| self.arg_as(a, &Ty::Any)).collect::<R<Vec<E>>>()?;
-                let values: Vec<String> = made.iter().map(E::own).collect();
+                let words: &[&str] = match class {
+                    "urllib.error.URLError" => &["reason", "filename"],
+                    "http.client.IncompleteRead" => &["partial", "expected"],
+                    "http.client.BadStatusLine" => &["line"],
+                    "http.client.LineTooLong" => &["line_type"],
+                    _ => &[],
+                };
+                let at: Vec<&Arg> = match words {
+                    [] => g.at.iter().collect(),
+                    words => {
+                        let slots = self.slots(&g, class, words, words.len())?;
+                        self.required(slots[0], g.offset)?;
+                        slots.into_iter().flatten().collect()
+                    }
+                };
+                let made = at.into_iter().map(|a| self.arg_as(a, &Ty::Any)).collect::<R<Vec<E>>>()?;
+                let mut values: Vec<String> = made.iter().map(E::own).collect();
+                if let ("http.client.LineTooLong", [what]) = (class, values.as_slice()) {
+                    values = vec![format!("py::Value::Str(py::Str::from(format!(\"got more than 65536 bytes when reading {{}}\", py::Py::py_str(&{what}))))")];
+                }
                 let mut code = format!("py::Exc::with_args({class:?}, vec![{}])", values.join(", "));
                 if crate::runtime::exception_is(class, "ImportError") && !g.named.is_empty() {
                     let mut about = Vec::new();

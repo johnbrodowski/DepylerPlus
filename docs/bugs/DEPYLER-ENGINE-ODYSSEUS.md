@@ -243,6 +243,25 @@ One script still stops at `sqlite3`: `hv2_sqlite_contention.py` bases a class of
 `sqlite3.Connection`. Most of the others that used it stop next at
 `urllib.request.Request`, and the rest at `cryptography`, `httpx` or one of the app's own modules.
 
+## After web requests, 2027-01-02
+
+With [`urllib`](DEPYLER-ENGINE-WEB.md), 30 of 116 convert and compile, up from 22. The new ones, none of which
+has been run yet:
+
+| Script | Lines |
+|--------|------:|
+| `integrations/claude/skills/odysseus/scripts/odysseus_api.py` | 218 |
+| `integrations/codex/scripts/odysseus_api.py` | 218 |
+| `build_odysseus_realistic_web_synthesis_rows.py` | 361 |
+| `build_odysseus_search_teacher_edited_rows.py` | 267 |
+| `build_odysseus_v54_live_gap_teacher_sft.py` | 557 |
+| `build_odysseus_v55_web_synthesis_teacher_sft.py` | 519 |
+| `build_odysseus_v56_broad_web_teacher_sft.py` | 551 |
+| `run_odysseus_search_teacher_pipeline.py` | 665 |
+
+The largest stops now are `__import__` in a file the script imports (20 scripts) and a module value that
+changes after it was imported by name (11).
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built

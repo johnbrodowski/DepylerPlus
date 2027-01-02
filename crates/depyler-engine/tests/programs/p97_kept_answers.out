@@ -1,0 +1,44 @@
+23416728348467685
+working on a 1
+working on b 2
+working on c 1
+working on b 2
+working on a 1
+['a', 'changed'] ['b', 'b'] True ['c'] ['b', 'b'] ['a']
+once
+asked 1
+asked 1.0
+asked '1'
+asked (1, 2)
+asked None
+unhashable type: 'list'
+again 1
+again 1
+1 1
+trying 1
+1
+1
+trying 2
+too big
+trying 2
+too big
+making parts
+making parts
+[0, 1, 2, 9] [0, 1] True 2
+scaling 3 2
+scaling 2 2
+6 6 4
+sharing 1
+{'n': 1, 'm': 2}
+inner 1 2
+inner 2 1
+6 6 6
+True True False True False True False True
+1 1 True 1 True
+Kind.FILE <Kind.FILE: 'file'> Kind.FILE    Kind.FILE| file FILE File 4 FILE True f files True
+{"kind": "file", "level": 5, "all": ["file", "folder"]} {"folder": 1}
+True True [<Kind.FILE: 'file'>, <Kind.FOLDER: 'folder'>] a file something else
+True True 2 True True 5 True True 1 one
+1 <Level.LOW: 1> 001 1 1 5 Kind.FOLDER
+True True False 0 2 2 file!
+both

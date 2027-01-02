@@ -57,6 +57,9 @@ impl Writer<'_> {
         Ok(())
     }
     fn value(&self, value: &Value, depth: usize, out: &mut String) -> Res<()> {
+        if let Some(plain) = value.plain().or_else(|| value.named_tuple()) {
+            return self.value(&plain, depth, out);
+        }
         match value {
             Value::None => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -75,7 +78,8 @@ impl Writer<'_> {
                     items = sorted_by(items.into_iter(), |(k, _)| Ok(k), false)?.to_vec();
                 }
                 self.block(['{', '}'], depth, items.len(), out, |i, out| {
-                    let key = match &items[i].0 {
+                    let plain = items[i].0.plain();
+                    let key = match plain.as_ref().unwrap_or(&items[i].0) {
                         Value::Str(text) => text.to_string(),
                         Value::Bool(_) | Value::None | Value::Int(_) | Value::Float(_) => {
                             let mut text = String::new();

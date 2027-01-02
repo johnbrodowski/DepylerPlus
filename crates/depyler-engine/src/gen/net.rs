@@ -35,6 +35,19 @@ pub(super) fn exception_name(path: &str) -> Option<&'static str> {
         "sqlite3.InternalError" => "sqlite3.InternalError",
         "sqlite3.ProgrammingError" => "sqlite3.ProgrammingError",
         "sqlite3.NotSupportedError" => "sqlite3.NotSupportedError",
+        "urllib.error.URLError" | "urllib.request.URLError" => "urllib.error.URLError",
+        "urllib.error.HTTPError" | "urllib.request.HTTPError" => "urllib.error.HTTPError",
+        "urllib.error.ContentTooShortError" => "urllib.error.ContentTooShortError",
+        "http.client.HTTPException" => "http.client.HTTPException",
+        "http.client.InvalidURL" => "http.client.InvalidURL",
+        "http.client.UnknownProtocol" => "http.client.UnknownProtocol",
+        "http.client.IncompleteRead" => "http.client.IncompleteRead",
+        "http.client.LineTooLong" => "http.client.LineTooLong",
+        "http.client.BadStatusLine" => "http.client.BadStatusLine",
+        "http.client.RemoteDisconnected" => "http.client.RemoteDisconnected",
+        "ssl.SSLError" => "ssl.SSLError",
+        "ssl.SSLEOFError" => "ssl.SSLEOFError",
+        "ssl.SSLCertVerificationError" => "ssl.SSLCertVerificationError",
         _ => return None,
     })
 }
@@ -45,6 +58,9 @@ pub(super) fn shown_name(path: &str) -> Option<&'static str> {
         return Some("socket");
     }
     if let Some(class) = ["Row", "Connection", "Cursor"].into_iter().find(|c| path.strip_prefix("sqlite3.") == Some(c)) {
+        return Some(class);
+    }
+    if let Some((_, class, _)) = super::web::CLASSES.iter().find(|(full, ..)| *full == path) {
         return Some(class);
     }
     exception_name(path).map(|name| name.rsplit('.').next().unwrap_or(name))
