@@ -3074,6 +3074,8 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("socket.gaierror", "OSError"),
     ("queue.Empty", "Exception"),
     ("queue.Full", "Exception"),
+    ("shutil.Error", "OSError"),
+    ("shutil.SameFileError", "shutil.Error"),
     ("subprocess.SubprocessError", "Exception"),
     ("subprocess.CalledProcessError", "subprocess.SubprocessError"),
     ("subprocess.TimeoutExpired", "subprocess.SubprocessError"),

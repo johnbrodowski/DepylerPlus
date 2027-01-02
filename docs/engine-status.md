@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **116 of 116** engine tests pass. Most convert a Python program, compile it, and
+- **117 of 117** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -29,9 +29,9 @@ Scripts 1, 3 and 6 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenU
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
-program is refused. Of its 116 scripts that run on their own, 16 convert and
+program is refused. Of its 116 scripts that run on their own, 20 convert and
 compile. Four of them match Python on made-up files, in 81 command lines, and
-the other twelve have not been run. See
+the other sixteen have not been run. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What does not work
@@ -110,7 +110,7 @@ socket held only by a loop variable can close early.
   it, as in `with torch.no_grad():` and `model(x)`.
 - **Values:** a dict holding functions and `None` together stops when it runs,
   and `e.__class__` does too.
-- **Library:** `sqlite3`, `urllib`, `gzip`, `subprocess.Popen`, `sys.executable`, `hmac`, `pickle.loads`,
+- **Library:** `sqlite3`, `urllib`, `gzip`, `subprocess.Popen`, `os.execv` on Windows, `hmac`, `pickle.loads`,
   `copy.deepcopy`, `io.StringIO`, `Decimal`, `statistics`, `zlib.crc32`,
   `contextlib.contextmanager`, `int.from_bytes`, `io.BytesIO`, `dataclasses.asdict`,
   `os.walk`, a `hashlib`

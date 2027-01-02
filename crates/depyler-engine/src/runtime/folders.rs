@@ -61,6 +61,101 @@ fn normal(name: &str) -> String {
     if cfg!(windows) { name.replace('/', "\\").to_lowercase() } else { name.to_string() }
 }
 
+/// The times and permissions of `from`, for `to`
+fn copy_stat(from: &StdPath, to: &StdPath) -> std::io::Result<()> {
+    let about = std::fs::metadata(from)?;
+    let times = std::fs::FileTimes::new().set_accessed(about.accessed()?).set_modified(about.modified()?);
+    let mut how = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        // FILE_WRITE_ATTRIBUTES, and the flag that lets a folder be opened
+        use std::os::windows::fs::OpenOptionsExt;
+        how.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    how.read(true);
+    how.open(to)?.set_times(times)?;
+    std::fs::set_permissions(to, about.permissions())
+}
+
+/// `shutil.copyfile`, `copy` and `copy2`; gives back where the file now is
+pub fn copy(kind: &str, from: Value, to: Value) -> Res<Value> {
+    let (source, mut target, mut to) = (files::fs_name(&from)?, files::fs_name(&to)?, to);
+    if kind != "copyfile" && StdPath::new(&*target).is_dir() {
+        target = files::os_join(&[target, files::os_basename(&source)]);
+        to = target.to_value();
+    }
+    let (a, b) = (StdPath::new(&*source), StdPath::new(&*target));
+    if cfg!(windows) && kind == "copy2" {
+        // Python leaves this to Windows too, and only then does it itself
+        match std::fs::copy(a, b) {
+            Ok(_) => return Ok(to),
+            Err(e) if e.raw_os_error() == Some(5) => {}
+            Err(e) => {
+                let mut error = files::system_error(&e, "", None);
+                let named: Vec<Value> = error.0.args.iter().take(2).cloned().chain([Value::None, Value::Int(e.raw_os_error().unwrap_or(0).into()), Value::None]).collect();
+                error = Exc::with_args("OSError", named);
+                return Err(error);
+            }
+        }
+    }
+    let same = b.exists() && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
+    if same && a.exists() {
+        return Err(Exc::new("shutil.SameFileError", &format!("{} and {} are the same file", from.repr(), to.repr())));
+    }
+    let open = |how: &mut std::fs::OpenOptions, name: &Str| {
+        let refused = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let found = if cfg!(windows) && StdPath::new(&**name).is_dir() { Err(refused()) } else { how.open(&**name) };
+        found.map_err(|e| files::os_error(&e, name))
+    };
+    let mut source_file = open(std::fs::OpenOptions::new().read(true), &source)?;
+    let mut target_file = open(std::fs::OpenOptions::new().write(true).create(true).truncate(true), &target)?;
+    std::io::copy(&mut source_file, &mut target_file).map_err(|e| files::os_error(&e, &source))?;
+    drop(target_file);
+    let after = match kind {
+        "copy" => std::fs::metadata(a).and_then(|m| std::fs::set_permissions(b, m.permissions())),
+        "copy2" => copy_stat(a, b),
+        _ => Ok(()),
+    };
+    after.map_err(|e| files::system_error(&e, &target, None))?;
+    Ok(to)
+}
+
+/// `shutil.copytree`, leaving out names that fit one of the patterns. What
+/// cannot be copied is told of at the end, all together
+pub fn copytree(from: &Str, to: &Str, ignore: &[Str], exist_ok: bool) -> Res<()> {
+    let names = files::os_listdir(from)?;
+    let left: Vec<Str> = ignore.iter().flat_map(|pattern| filter(names.iter(), pattern).iter()).collect();
+    files::os_makedirs(to, exist_ok)?;
+    let mut errors: Vec<Value> = Vec::new();
+    let told = |a: &Str, b: &Str, why: &Exc| (a.clone(), b.clone(), Str::from(why.py_str())).to_value();
+    for name in names.iter().filter(|name| !left.contains(name)) {
+        let (a, b) = (files::os_join(&[from.clone(), name.clone()]), files::os_join(&[to.clone(), name]));
+        let done = if StdPath::new(&*a).is_dir() {
+            copytree(&a, &b, ignore, exist_ok)
+        } else {
+            copy("copy2", a.to_value(), b.to_value()).map(|_| ())
+        };
+        match done {
+            Ok(()) => {}
+            Err(e) if e.is("shutil.Error") && matches!(e.0.args.first(), Some(Value::List(_))) => {
+                if let Some(Value::List(more)) = e.0.args.first() {
+                    errors.extend(more.iter());
+                }
+            }
+            Err(e) if e.is("OSError") => errors.push(told(&a, &b, &e)),
+            Err(e) => return Err(e),
+        }
+    }
+    if let Err(e) = copy_stat(StdPath::new(&**from), StdPath::new(&**to)) {
+        // times may not be for us to set on Windows
+        if !cfg!(windows) {
+            errors.push(told(from, to, &files::system_error(&e, from, None)));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(Exc::with_args("shutil.Error", vec![Value::List(List::new(errors))])) }
+}
+
 /// `shutil.rmtree`
 pub fn rmtree(name: &Str, ignore_errors: bool) -> Res<()> {
     let path = StdPath::new(&**name);

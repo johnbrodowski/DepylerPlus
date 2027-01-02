@@ -18,6 +18,7 @@ pub mod net;
 pub mod process;
 pub mod regex;
 pub mod server;
+pub mod system;
 pub mod thread;
 pub mod tools;
 
