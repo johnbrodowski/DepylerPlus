@@ -95,7 +95,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **121 / 121 passed (100%)** | Run on 2027-01-02. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **122 / 122 passed (100%)** | Run on 2027-01-02. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -192,7 +192,7 @@ The full list, with what was tried, is in [where the engine stands](docs/engine-
 
 - **Silent differences:** a few things give a different answer without saying so, such as `round(12345, -2)`, float powers that overflow, and `functools.lru_cache`, which is ignored.
 - **Whole numbers are 64-bit.** A bigger one stops the program with an error.
-- **Refused with a message:** `match`, `async`, `getattr` with a name worked out while running, decorators that pass on `*args, **kwargs`, `subprocess.Popen`, `sqlite3`, `gzip`, `hmac`, `Decimal`, and text files that are not UTF-8.
+- **Refused with a message:** `match`, `async`, `getattr` with most names worked out while running, decorators that pass on `*args, **kwargs`, `subprocess.Popen`, `sqlite3`, `gzip`, `hmac`, `Decimal`, and text files that are not UTF-8.
 - **Next:** three more scripts, and a chat program built on the `irc` library, which does not convert yet.
 
 ## Features
@@ -411,9 +411,9 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **121 / 121 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **122 / 122 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,557** |
+| **Total Unit + Engine Tests** | **23,558** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:

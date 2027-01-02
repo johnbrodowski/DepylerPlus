@@ -39,4 +39,10 @@ Windows, where Python sends `\r\n`. Fixed before this was finished (`p78_other_p
 - A class or function in a late module that needs a value its code makes first.
 - `Path.glob` on a path whose type is only known while running, as one from `argparse` is,
   converts and then stops when it gets there.
-- A module used as a value, as in `getattr(constants, name)` with a changing name.
+- A module used as a value, as in `tables = [module_a, module_b]`. Since 2027-01-02
+  `getattr(module, name)` works where `name` is the variable of a loop or comprehension over texts
+  written out, or over a tuple of them at the top of the file, and nothing else gives it a value.
+  The converted program asks which name it is and reads that one. With any other changing name it
+  is refused, and so is a default that is not a plain constant where it might be needed
+  (`link.rs`: `possible`, `settle_ask`). Tests: `modules_asked_for_one_name_after_another`, and
+  `any_name...` in `what_cannot_be_kept_across_modules_is_refused`.

@@ -206,6 +206,22 @@ The first runs showed four faults in the converter, now fixed
 ([the note](DEPYLER-ENGINE-COMPUTER.md)). Still 20 of the 116 convert, and the stops of the other
 96 are as above.
 
+## Past `getattr(constants, name)`, 2027-01-02
+
+That line converts now ([the note](DEPYLER-ENGINE-LOADING.md)), and the 31 scripts get past it.
+None of them converts, so it is still 20 of 116. 20 stop next at
+`__import__("src.agent_tools", ...)` in `src/tool_execution.py`, and 11 at
+`from src.ai_interaction import _memory_manager`, a name that changes later, in
+`src/agent_runtime/owned_resources.py`.
+
+More fixes of this kind will not finish them. By their imports, at least 30 of the 31 load
+outside libraries somewhere: `core/__init__.py` alone brings in `fastapi`, `httpx`, `sqlalchemy`,
+`bcrypt`, `pyotp` and `starlette`. In a copy with these stops written differently by hand, the
+next ones were a list of modules used as values and `__file__` of `src/containment.py`.
+
+Among the scripts that need only Python's own library, the largest stop is `sqlite3`, with 8
+scripts. 6 of those also use `urllib`.
+
 ## Other compilers on the same 116 files
 
 Compiled only, on 2027-01-01, on Ubuntu without network access. A small control program built
