@@ -1,0 +1,29 @@
+a False False a ['a'] True
+True True False
+a/b/c.tar.gz False False a/b/c.tar.gz ['a', 'b', 'c.tar.gz'] True
+True True False
+a/none False False a/none ['a', 'none'] False
+True True False
+. False False . [] True
+True False False
+~ False False ~ ['~'] False
+True False False
+~/x False False ~/x ['~', 'x'] False
+True False False
+/ False False / ['/'] True
+True False False
+a/../a False False a/../a ['a', '..', 'a'] True
+True True False
+b/c.tar.gz c.tar.gz
+outside ValueError 'a/b/c.tar.gz' is not in the subpath of 'b'
+nothing given TypeError
+4 b'\x00\xff\r\n' 4
+text as bytes TypeError
+rmdir OSError True
+None False
+too many TypeError
+FileNotFoundError 2
+FileNotFoundError 2
+FileNotFoundError 2
+FileNotFoundError 2
+True True True False

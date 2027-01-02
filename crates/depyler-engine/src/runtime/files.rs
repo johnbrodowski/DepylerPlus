@@ -835,7 +835,8 @@ impl Path {
         Ok(Path(self.0.parent().map_or_else(PathBuf::new, PathBuf::from).join(name)))
     }
     pub fn exists(&self) -> bool {
-        self.0.exists()
+        // the second is for a device, as `nul` on Windows
+        self.0.exists() || std::fs::exists(&self.0).unwrap_or(false)
     }
     pub fn is_absolute(&self) -> bool {
         self.0.is_absolute()
@@ -982,6 +983,7 @@ impl Object for Path {
             "suffix" => self.suffix().to_value(),
             "parent" => self.parent().to_value(),
             "parents" => self.parents().to_value(),
+            "parts" => self.parts().to_value(),
             _ => return Err(path_lacks(self.class_name(), name)),
         })
     }
@@ -998,7 +1000,8 @@ impl Object for Path {
         }
         // the parameters of each method, in the order `pathlib` takes them
         let order: &[&str] = match name {
-            "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes" => &[],
+            "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes" | "is_symlink" | "is_absolute"
+            | "as_posix" | "expanduser" | "rmdir" => &[],
             "write_bytes" => &["data"],
             "read_text" => &["encoding", "errors"],
             "write_text" => &["data", "encoding", "errors", "newline"],
@@ -1007,7 +1010,8 @@ impl Object for Path {
             "open" => &["mode", "buffering", "encoding", "errors", "newline"],
             "with_suffix" => &["suffix"],
             "with_name" => &["name"],
-            "__truediv__" | "__rtruediv__" => &["other"],
+            "symlink_to" => &["target", "target_is_directory"],
+            "__truediv__" | "__rtruediv__" | "relative_to" | "is_relative_to" => &["other"],
             _ => return Err(path_lacks(self.class_name(), name)),
         };
         takes_at_most(name, &args, order.len())?;
@@ -1051,6 +1055,21 @@ impl Object for Path {
             "read_bytes" => self.read_bytes()?.to_value(),
             "is_file" => self.is_file().to_value(),
             "is_dir" => self.is_dir().to_value(),
+            "is_symlink" => self.is_symlink().to_value(),
+            "is_absolute" => self.is_absolute().to_value(),
+            "as_posix" => self.as_posix().to_value(),
+            "expanduser" => self.expanduser()?.to_value(),
+            "relative_to" => self.relative_to(&path(&*fs_name(&need("other")?)?))?.to_value(),
+            "is_relative_to" => self.is_relative_to(&path(&*fs_name(&need("other")?)?)).to_value(),
+            "write_bytes" => self.write_bytes(&Bytes::from_value(&need("data")?)?)?.to_value(),
+            "rmdir" => {
+                self.rmdir()?;
+                Value::None
+            }
+            "symlink_to" => {
+                self.symlink_to(&fs_name(&need("target")?)?, flag("target_is_directory"))?;
+                Value::None
+            }
             "resolve" => self.resolve().to_value(),
             "iterdir" => self.iterdir()?.into_value(),
             "read_text" => opened("r")?.read(None)?.to_value(),
@@ -1082,9 +1101,8 @@ impl Object for Path {
 /// What to say of a name that paths here do not have
 fn path_lacks(class: &str, name: &str) -> Exc {
     // these are in Python, so saying there is no such attribute would mislead
-    const PYTHONS: &str = " glob rglob rename replace match samefile with_stem relative_to is_relative_to \
-        read_bytes write_bytes stat lstat touch suffixes parts parents as_posix as_uri absolute is_absolute \
-        expanduser chmod rmdir is_symlink walk home cwd owner group symlink_to readlink anchor drive root ";
+    const PYTHONS: &str = " glob rglob rename replace match samefile with_stem \
+        lstat touch suffixes as_uri absolute chmod walk home cwd owner group readlink anchor drive root ";
     if PYTHONS.contains(&format!(" {name} ")) {
         cannot(&format!("Path.{name} on a path whose type is only known at run time"));
     }

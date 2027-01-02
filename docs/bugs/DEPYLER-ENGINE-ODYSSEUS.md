@@ -154,9 +154,20 @@ other 100:
 ## After the simplest stops, 2027-01-01
 
 What was added is in [the note](DEPYLER-ENGINE-COMPUTER.md). 20 of the 116 convert now, and all 20
-compile. The four new ones have not been run: `verify_frontend_runtime.py`,
-`run_odysseus_cases_chunked.py`, `ajax_router_server.py` and `agent_migration_manifest.py`. The
-third ends in `os.execve`, which the converted program refuses on Windows.
+compile. The four new ones were run on Windows with made-up files, and match Python in the
+output, exit code and every file written (the time of day and random folder names left out):
+
+| Script | Command lines | How |
+|--------|--------------:|-----|
+| `agent_migration_manifest.py` | 235 | 200 of them on random input |
+| `run_odysseus_cases_chunked.py` | 48 | a made-up script in place of the one it starts |
+| `ajax_router_server.py` | 24 | made-up `git`, `uv`, `hf` and server, nothing downloaded |
+| `verify_frontend_runtime.py` | 17 | a made-up app and web test library |
+
+The first runs showed two faults, now fixed: the manifest stopped on any archive folder, and the
+error for a program in a folder that is not there had the wrong number
+([the note](DEPYLER-ENGINE-COMPUTER.md)). On Linux, `ajax_router_server.py` ends in `os.execve`,
+which was not tried.
 
 Of the other 96, 31 still stop at `getattr(constants, name)`, 11 at `sqlite3`, 4 at `httpx.Client`
 and 4 at the changing name in `backend/agent/evidence.py`. The rest stop at 1 or 2 scripts each,
