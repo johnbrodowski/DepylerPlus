@@ -89,7 +89,7 @@ programs! {
     p25_plain_library p26_bytes_untyped p27_stdlib_wider p28_network p29_sockets
     p30_socket_review p31_os_errors p32_shared_unknown p33_alias_review p34_threads p35_socketserver p36_thread_edges p37_callables p38_mixed_callables p39_library_shapes p40_abstract_and_hash
     p41_several_parents p42_context_managers p43_module_decorators p44_inner_classes p45_class_methods p46_attributes_never_set p47_shared_attributes p48_class_kept_untyped p49_overridden_statics
-    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib
+    p50_unused_special_methods p51_one_name_many_kinds p52_classes_as_values p53_harmless_extras p54_report_script_shapes p55_report_tables p56_stored_methods p57_binary_tables p58_command_lines p59_argument_values p60_file_positions p61_worked_out_formats p62_files_in_steps p63_data_pieces p64_one_step_at_a_time p65_operators_found_late p66_counting p67_defined_again p68_json_separators p69_missing_libraries p70_what_never_runs p71_hashlib p72_path_parents p73_json_default p74_review_hashlib p75_half_an_import p76_half_an_import_unused p77_environ p78_other_programs p79_dates_and_zones p80_seeded_random p81_folders p82_small_gaps
 }
 
 /// Python's whole numbers have no limit and these have 64 bits, so each of
@@ -273,7 +273,6 @@ fn says_which_arguments_modes_and_patterns_it_does_not_support() {
     let cases = [
         ("print(\"a\".lower(1))\n", "these arguments for str.lower"),
         ("x = [1]\nx.sort(None)\n", "these arguments for list.sort"),
-        ("x = {}\nx.update(a=1)\n", "these arguments for dict.update"),
         ("x = {1}\nx.update({2}, {3})\nprint(x)\n", "these arguments for set.update"),
         ("f = open(\"o\", encoding=\"latin-1\")\nprint(f.read())\n", "encoding"),
         ("f = open(\"o\", \"r+\")\nprint(f.read())\n", "open() mode \"r+\""),
@@ -369,6 +368,40 @@ fn imports_take_effect_in_order() {
     assert_eq!(run(&work("modules_rebind"), &made.code, &[]), read(&base.join("main.out")));
 }
 
+/// What an `except ImportError` defines for an import that works, or does not
+#[test]
+fn modules_with_something_to_fall_back_on() {
+    let base = tests().join("modules").join("backup");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_backup"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+/// Modules that run code and are first imported in functions, blocks, or an
+/// import that fails
+#[test]
+fn modules_loaded_when_python_loads_them() {
+    let base = tests().join("modules").join("loaded_late");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_loaded_late"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+/// Modules that put another in their place, or find a name when asked for it
+#[test]
+fn modules_that_moved() {
+    let base = tests().join("modules").join("moved");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_moved"), &made.code, &[]), read(&base.join("main.out")));
+}
+
+/// The same deeper down and in functions, `import *`, and a name that a later
+/// definition replaces
+#[test]
+fn modules_whose_names_get_other_values() {
+    let base = tests().join("modules").join("backup_deeper");
+    let made = depyler_engine::convert_file(&base.join("main.py"), None).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(run(&work("modules_backup_deeper"), &made.code, &[]), read(&base.join("main.out")));
+}
+
 /// A module that is not there, or that needs one that is not
 #[test]
 fn modules_that_fail_to_import() {
@@ -378,23 +411,74 @@ fn modules_that_fail_to_import() {
     assert_eq!(made.missing, ["no_such_json", "no_such_numbers", "no_such_torch", "pack._version", "tools.no_such_name"]);
 }
 
+/// What modules do when they are imported late, and what they see then
+#[test]
+fn modules_that_run_code_when_imported_late() {
+    let cases = [
+        ("late_effect", "def f():\n    import other\n    return other.x\nprint(f())\n", "x = 1\nprint(x)\n", "1\n1\n"),
+        ("prints_and_fails", "try:\n    from other import x\nexcept ImportError:\n    print('no')\n", "print('start')\nfrom not_here_at_all import y\nx = 1\n", "start\nno\n"),
+        ("reads_when_it_loads", "from third import NAMES\ndef count():\n    from other import SNAP\n    return len(SNAP)\nNAMES.append('a')\nprint(count())\n", "from third import NAMES\nSNAP = list(NAMES)\n# third.py\nNAMES = ['b']\n", "2\n"),
+        ("reads_a_setting", "import third\ndef now():\n    import other\n    return other.NOW\nthird.set_level(5)\nprint(now())\n", "import third\nNOW = third.LEVEL\n# third.py\nLEVEL = 1\ndef set_level(n):\n    global LEVEL\n    LEVEL = n\n", "5\n"),
+        ("loads_and_fails", "from third import NAMES\ntry:\n    import other\nexcept ImportError:\n    print('no')\nNAMES.append('a')\nimport fourth\nprint(fourth.SNAP)\n", "import fourth\nimport not_here_at_all\n# third.py\nNAMES = ['b']\n# fourth.py\nfrom third import NAMES\nSNAP = list(NAMES)\n", "no\n['b']\n"),
+    ];
+    for (name, main, other, prints) in cases {
+        let dir = work(&format!("late_{name}"));
+        std::fs::write(dir.join("main.py"), main).expect("main written");
+        for file in format!("# other.py\n{other}").split("# ").skip(1) {
+            let (file, text) = file.split_once('\n').expect("a name and what is in it");
+            std::fs::write(dir.join(file), text).expect("module written");
+        }
+        let made = depyler_engine::convert_file(&dir.join("main.py"), None).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(run(&dir, &made.code, &[]), prints, "{name}");
+    }
+}
+
 #[test]
 fn what_cannot_be_kept_across_modules_is_refused() {
     let cases = [
         ("as_value", "import other\nprint(other)\n", "x = 1\n", "used as a value"),
         ("set_attribute", "import other\nother.x = 2\nprint(other.x)\n", "x = 1\n", "setting"),
-        ("late_effect", "def f():\n    import other\n    return other.x\nprint(f())\n", "x = 1\nprint(x)\n", "inside a function"),
         ("eval", "import other\nprint(other.f())\n", "def f():\n    return eval('1')\n", "eval"),
         ("missing", "import other\nprint(other.nothing)\n", "x = 1\n", "has no name"),
         ("all_appended", "from other import *\nprint(f())\n", "__all__ = []\n__all__.append('f')\ndef f():\n    return 1\n", "__all__"),
         ("defined_and_imported", "def x():\n    return 2\nprint(x())\nfrom other import x\nprint(x)\n", "x = 1\n", "both imported and defined"),
+        ("used_before_defined", "from other import x\nprint(x())\ndef x():\n    return 2\nprint(x())\n", "def x():\n    return 1\n", "both imported and defined"),
+        ("fallback_for_anything", "def f():\n    return 1\ntry:\n    from other import x\n    f()\nexcept Exception:\n    def x():\n        return 2\nprint(x())\n", "def x():\n    return 1\n", "both imported and defined"),
+        // `other` is only half there when the program itself is asked for the name
+        ("fallback_in_a_circle", "import other\nprint(other.show())\n", "import third\ndef x():\n    return 1\ndef show():\n    return third.x()\n", "in third.py"),
+        ("fallback_for_raised", "try:\n    from other import x\nexcept ImportError:\n    x = 2\nprint(x)\n", "import sys\nif len(sys.argv) < 5:\n    raise ImportError('not today')\nx = 1\n", "ImportError"),
+        ("fallback_for_code", "try:\n    from other import x\nexcept Exception:\n    def x():\n        return 2\nprint(x())\n", "def x():\n    return 1\nx.y = [][0]\n", "both imported and defined"),
+        ("used_by_a_call", "def show():\n    return x()\nfrom other import x\nprint(show())\ndef x():\n    return 2\nprint(show())\n", "def x():\n    return 1\n", "both imported and defined"),
+        ("used_by_a_method", "class A:\n    def show(self):\n        return x()\nfrom other import x\nprint(A().show())\ndef x():\n    return 2\nprint(A().show())\n", "def x():\n    return 1\n", "both imported and defined"),
+        ("used_by_a_default", "from other import X\nclass X:\n    y = 2\n    def f(self, n=X.y):\n        return n\nprint(X().f())\n", "class X:\n    y = 1\n", "both imported and defined"),
+        ("starred_and_used", "from other import *\nprint(x())\ndef x():\n    return 2\nprint(x())\n", "def x():\n    return 1\n", "both imported and defined"),
+        // these run while `other` is only half there
+        ("asked_by_another", "import other\nprint(other.x())\n", "from fourth import x\nimport third\nprint(third.ask())\ndef x():\n    return 2\n# third.py\ndef ask():\n    from other import x\n    return x()\n# fourth.py\ndef x():\n    return 1\n", "both imported and defined"),
+        ("caught_in_a_circle", "import other\nimport third\nprint(third.READY)\n", "import third\ndef x():\n    return 1\n# third.py\ntry:\n    from other import x\n    READY = True\nexcept ImportError:\n    READY = False\n", "still loading"),
+        ("caught_in_a_call", "import other\nprint(other.x())\n", "import third\nprint(third.ask())\ndef x():\n    return 1\n# third.py\ndef ask():\n    try:\n        from other import x\n        return x()\n    except ImportError:\n        return 0\n", "still loading"),
+        ("starred_in_a_circle", "import other, third\nprint(other.x(), third.ask())\n", "from fourth import x\nimport third\ndef x():\n    return 2\n# third.py\nfrom other import *\ndef ask():\n    return x()\n# fourth.py\ndef x():\n    return 1\n", "still loading"),
+        ("used_through_a_list", "import other\nprint(other.EARLY)\n", "import third\nEARLY = third.STEPS[0]()\nVALUE = 5\n# third.py\ndef need() -> int:\n    try:\n        from other import VALUE\n        return VALUE\n    except ImportError:\n        return -1\nSTEPS = [need]\n", "still loading"),
+        ("caught_by_the_caller", "import other\nprint(other.EARLY)\n", "from third import need\ntry:\n    EARLY = need()\nexcept ImportError:\n    EARLY = -1\nVALUE = 5\n# third.py\ndef need() -> int:\n    from other import VALUE\n    return VALUE\n", "still loading"),
+        ("class_in_a_function", "import other\nprint(other.make(3))\n", "import third\nclass X:\n    def __init__(self, n):\n        self.n = n\ndef make(n):\n    return third.show(n)\n# third.py\ndef show(n):\n    try:\n        from other import X\n    except ImportError:\n        class X:\n            def __init__(self, n):\n                self.n = -n\n    return X(n).n\n", "both imported and defined"),
+        ("handed_on_before", "from third import call, table\ndef show():\n    return x()\ntable['show'] = show\nfrom other import x\nprint(call('show'))\ndef x():\n    return 2\nprint(x())\n", "def x():\n    return 1\n# third.py\ntable = {}\ndef call(name):\n    return table[name]()\n", "both imported and defined"),
+        ("starred_or_not", "LEVEL = 'info'\nfrom other import *\nprint(LEVEL)\n", "import sys\nif len(sys.argv) > 5:\n    LEVEL = 'debug'\n", "may not have LEVEL"),
+        ("starred_before_it_is_made", "ready = 1\nfrom other import *\nprint(ready)\ninit()\n", "def init():\n    global ready\n    ready = 5\n", "may not have ready"),
+        ("starred_with_its_module", "core = 'mine'\nfrom pack import *\nprint(core, run(1))\n", "x = 1\n# pack/__init__.py\nfrom .core import *\n# pack/core.py\ndef run(n):\n    return n\n", "has a module core too"),
+        // a class cannot wait for what the module does first
+        ("class_that_needs_code", "def f():\n    import other\n    return other.A().n\nprint(f())\n", "def base():\n    return 3\nN = base()\nclass A:\n    n = N\n", "a definition that needs what"),
         // runs at import, so it cannot be left out
         ("effect", "import other\nprint(1)\n", "import subprocess\nran = subprocess.Popen(['x'])\n", "other.py"),
     ];
     for (name, main, other, says) in cases {
         let dir = work(&format!("refused_{name}"));
         std::fs::write(dir.join("main.py"), main).expect("main written");
-        std::fs::write(dir.join("other.py"), other).expect("module written");
+        std::fs::write(dir.join("third.py"), "try:\n    from other import x\nexcept ImportError:\n    def x():\n        return 2\n").expect("module written");
+        for file in format!("# other.py\n{other}").split("# ").skip(1) {
+            let (file, text) = file.split_once('\n').expect("a name and what is in it");
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("folder made");
+            std::fs::write(file, text).expect("module written");
+        }
         let problem = depyler_engine::convert_file(&dir.join("main.py"), None).err().unwrap_or_else(|| panic!("{name} converted"));
         assert!(problem.what.contains(says), "{name}: {problem}");
     }
@@ -437,6 +521,10 @@ fn what_a_stand_in_does_not_offer_is_refused() {
 fn what_would_answer_differently_from_python_is_refused() {
     for (program, says) in [
         ("from typing import Protocol\ndef mk():\n    print('ran')\nclass P(Protocol):\n    def f(self, a=mk()) -> None: ...\nprint(1)\n", "based on Protocol"),
+        ("pi = 1.0\nfrom math import pi\nprint(pi)\n", "pi is given a value here and then, by an import, another"),
+        ("def f(pi: float) -> float:\n    from math import pi\n    return pi\nprint(f(1.0))\n", "pi is given a value here and then, by an import, another"),
+        ("json = None\ndef f() -> str:\n    global json\n    import json\n    return json.dumps([1])\nprint(f())\n", "json is given a value here and then, by an import, another"),
+        ("def dumps(x: list) -> str:\n    return 'mine'\ntry:\n    from json import dumps, nothing\nexcept ImportError:\n    pass\nprint(dumps([1]))\n", "dumps is given a value here and then, by an import, another"),
     ] {
         let said = refusal(program);
         assert!(said.contains(says), "{program}: {said}");

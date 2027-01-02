@@ -46,7 +46,8 @@ What stops `app.py`:
   `urllib`, `datetime`, `asyncio` and `hashlib`.
 - **How the files are joined.** `__file__` in an imported module, a module that replaces
   itself through `sys.modules`, a module used as a value, a module that runs code when a
-  function imports it, and a fallback definition in `try: import ... except`.
+  function imports it, and a fallback definition in `try: import ... except` (the last one
+  works since, see below).
 
 ## Closest scripts, as first counted
 
@@ -121,6 +122,34 @@ so 9 of the 116 do. The first stop of the other 107:
   _redact_url_for_log` is in a `try`, and `except ModuleNotFoundError` defines a function of that name.
 - 7 at `os.environ.get`, 4 each at `subprocess.run`, `sqlite3.Connection` and `__file__` in an
   imported module, 3 at `time.strftime`. The rest stop at 1 or 2 scripts each.
+
+## After the fallback definitions, 2027-01-01
+
+The place where those 44 stopped converts now; see [the note](DEPYLER-ENGINE-FALLBACK.md).
+They all stop again further on, so it is still 9 of the 116. The first stop of the other 107:
+
+- 43 where one of the app's own files is imported inside a `try`, runs some code, and then
+  reaches a library that is not there. `src/embeddings.py` is one: it sets two environment
+  variables before `import numpy`. Python keeps what was done up to that point. The converter
+  cannot do that yet, and used to leave it out without saying so. Now it refuses.
+- 7 at `os.environ.get`, 4 each at `subprocess.run`, `sqlite3.Connection` and `__file__` in an
+  imported module, 3 at `time.strftime`. The rest stop at 1 or 2 scripts each.
+
+With those lines taken out of a copy of `src/embeddings.py`, `app.py` stops next at `__file__`
+in `src/runtime_paths.py`.
+
+## After several stops at once, 2027-01-01
+
+What was added is in [the note](DEPYLER-ENGINE-LOADING.md). 16 of the 116 convert now, and all 16
+compile. The seven new ones have not been run, so they are not compared with Python. The four
+scripts that were run before still match on the same 81 command lines. The first stop of the
+other 100:
+
+- 31 at `getattr(constants, name)` in `src/agent_runtime/resources.py`, where the name changes
+  while running. These pull in most of the app, so a database and web libraries come next.
+- 11 at `sqlite3`, 4 at `httpx.Client`, 4 at a name in `backend/agent/evidence.py` that changes
+  after it was imported, 3 at `sys.executable`. The rest stop at 1 or 2 scripts each, many at
+  outside libraries.
 
 ## Other compilers on the same 116 files
 

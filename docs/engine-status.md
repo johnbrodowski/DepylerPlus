@@ -7,7 +7,7 @@ there will be more that nobody has run into yet.
 
 ## What works
 
-- **99 of 99** engine tests pass. Most convert a Python program, compile it, and
+- **112 of 112** engine tests pass. Most convert a Python program, compile it, and
   compare what it prints with Python 3.12. The rest check that something
   unsupported is refused with a clear message.
 - `examples/mini_sql.py` and `examples/mini_excel.py` print exactly what Python
@@ -28,9 +28,9 @@ Scripts 1 and 3 are from [OpenUnifiedNPU](https://github.com/quanliew28/OpenUnif
 the others from [baremetal.llm](https://github.com/quanliew28/baremetal.llm).
 
 A large web app, odysseus, was also tried to see how far it gets. Its main
-program is refused. Of its 116 scripts that run on their own, 9 convert and
+program is refused. Of its 116 scripts that run on their own, 16 convert and
 compile. Four of them match Python on made-up files, in 81 command lines, and
-the other five have not been run. See
+the other twelve have not been run. See
 [the notes](bugs/DEPYLER-ENGINE-ODYSSEUS.md).
 
 ## What does not work
@@ -50,6 +50,7 @@ These matter most, because nothing warns you.
 | `raise ValueError(*parts)` | The parts arrive as one value |
 | Printing a `range` whose type is only known while running | Prints as a tuple |
 | An import that fails where nothing in the program catches `ImportError` | Counts as having worked, where Python stops |
+| A plain value at the top of a file, read before its line has run, where the program catches the `NameError` | Gives the value |
 | A whole number beside a float in one list, dict or `Counter`, as in `[1, 0.5]` | Becomes a float, and prints as `1.0` |
 | `itertools.chain(*lists)` | Ignores the `*` |
 | A generator given to `extend` that looks at the list it extends | Sees the list as it was at the start |
@@ -82,9 +83,9 @@ socket held only by a loop variable can close early.
 
 - A plain number above 32 bits used where nothing gives its type, as in
   `print(5000000000)`.
-- A tuple of more than twelve values.
 - `sum()` of tuples with `()` to start from.
-- A class defined twice, or a function whose name is later given another value.
+- A class defined twice, a class and a function of one name, or a function whose name is
+  later given another value.
 - A function inside a function whose default names a module variable.
 
 ### Refused with a message
@@ -96,18 +97,22 @@ socket held only by a loop variable can close early.
   `bytearray`.
 - **Missing libraries:** using one without a `try` that catches `ImportError`, and
   a class based on one outside that `try`.
+- **Imports:** a name the program has already given a value and then imports from a library,
+  as in `pi = 3` and later `from math import pi`; a class or function that needs a value made by the
+  code of a file first imported inside a function or block; `try: import fast` / `except ImportError: fast = None` for a file of the
+  program's own; `del` of a name.
 - **Values whose type is only known while running**, which includes all that a missing
   library would have made: using one in `with`, calling it, and setting an attribute on
   it, as in `with torch.no_grad():` and `model(x)`.
 - **Values:** a dict holding functions and `None` together stops when it runs,
   and `e.__class__` does too.
-- **Library:** `os.environ.get`, `gzip`, `subprocess`, `hmac`, `pickle.loads`,
-  `copy.deepcopy`, `io.StringIO`, `datetime.now`, `timedelta`, `Decimal`, `statistics`, `random.seed`, `zlib.crc32`,
+- **Library:** `sqlite3`, `urllib`, `gzip`, `subprocess.Popen`, `sys.executable`, `hmac`, `pickle.loads`,
+  `copy.deepcopy`, `io.StringIO`, `Decimal`, `statistics`, `zlib.crc32`,
   `contextlib.contextmanager`, `int.from_bytes`, `io.BytesIO`, `dataclasses.asdict`,
-  `os.walk`, `Path.glob`, `Path.relative_to` and `Path.as_posix`, a `hashlib`
+  `os.walk`, a `hashlib`
   function kept in a name, list or dict, `sha3` and `blake2` hashes, `argparse` subcommands, and text files that are
   not UTF-8.
-- **Calls:** `d.update(b=2)`, `defaultdict(int, d)`, `Counter(**names)`, `allow_nan=`, `cls=` and
+- **Calls:** `defaultdict(int, d)`, `Counter(**names)`, `allow_nan=`, `cls=` and
   `skipkeys=` in `json.dumps`, `**options` for a library function, `del row["k"]` on a
   value of unknown type, `get = d.get` then
   `get(key, other)`, and a `functools.partial` called both with and without an
@@ -127,7 +132,7 @@ Written down when they were found, and not tried again on 2026-12-27.
   on `Path.read_text`; `x += y` on a value of unknown type when a class has its
   own `__iadd__`; one name used in a class as two kinds of thing, such as a method
   and a value; a `Thread` subclass without `__init__` given `name=` or `daemon=`.
-- **Stops while running:** `sort(key=...)`, `is_integer`, `glob` and similar on a
+- **Stops while running:** `sort(key=...)`, `is_integer`, `Path.glob` and similar on a
   command-line argument value; two
   threads running the same generator; a `__repr__` that loops while another thread
   changes the container being printed.
@@ -145,7 +150,7 @@ Written down when they were found, and not tried again on 2026-12-27.
 
    | Script | Lines | Stops at |
    |---|---:|---|
-   | `sched-validate.py` | 1,615 | `os.environ.get` |
+   | `sched-validate.py` | 1,615 | Nothing: it converts, but its Rust has one compile error |
    | `trace_summary.py` | 339 | `gzip.open` |
    | `gen-cjk-font.py` | 161 | A text file that is not UTF-8 |
 

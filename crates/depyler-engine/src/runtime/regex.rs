@@ -533,6 +533,9 @@ pub fn unsupported(pattern: &str, bytes: bool) -> Option<String> {
 }
 
 impl Pattern {
+    pub fn pattern(&self) -> Str {
+        self.0.text.clone()
+    }
     fn try_at(&self, text: &Rc<Vec<char>>, at: usize, full: bool) -> Option<Match> {
         let run = Run { text, flags: self.0.flags };
         let mut state = State { spans: vec![None; self.0.names.len()], last: None };
@@ -789,6 +792,9 @@ impl Match {
         let named = self.0.names.iter().enumerate().filter_map(|(i, n)| Some((Str::from(n.as_deref()?), self.part(i))));
         Dict::collect(named)
     }
+    pub fn lastindex(&self) -> Option<i64> {
+        self.0.state.last.map(|i| i as i64)
+    }
     pub fn lastgroup(&self) -> Option<Str> {
         self.0.names[self.0.state.last?].as_deref().map(Str::from)
     }
@@ -930,4 +936,16 @@ impl Object for BytesPattern {
             _ => cannot(&format!("Pattern.{name} of a bytes pattern on a value of unknown type")),
         })
     }
+}
+
+/// `re.escape`
+pub fn escape(text: &Str) -> Str {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    Str::from(out)
 }

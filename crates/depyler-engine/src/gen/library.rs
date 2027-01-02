@@ -4,6 +4,7 @@ use super::builtins::Given;
 use super::call::{Arg, ArgValue};
 use super::expr::{typed, typed_ref};
 use super::*;
+use crate::model::is_none;
 use rustpython_parser::ast::Constant;
 
 fn tuple(items: Vec<Ty>) -> Ty {
@@ -142,10 +143,14 @@ impl Gen {
                 "macos" => "darwin",
                 other => other,
             }),
+            "datetime.timezone.utc" | "datetime.UTC" => Some(Ok(atom("py::dates::Zone::utc()", Ty::Native("timezone")))),
+            "datetime.datetime.min" => Some(Ok(atom("py::dates::DateTime::lowest()", Ty::Native("datetime")))),
+            "datetime.datetime.max" => Some(Ok(atom("py::dates::DateTime::highest()", Ty::Native("datetime")))),
             "os.sep" => text(std::path::MAIN_SEPARATOR_STR),
             "os.SEEK_SET" => int("0"),
             "os.SEEK_CUR" => int("1"),
             "os.SEEK_END" => int("2"),
+            "os.devnull" => text(if cfg!(windows) { "nul" } else { "/dev/null" }),
             "os.linesep" => text(if cfg!(windows) { "\r\n" } else { "\n" }),
             "sys.argv" => Some(Ok(atom("py::argv()", list(Ty::Str)))),
             "sys.stdout" => Some(Ok(atom("py::files::stdout()", FILE))),
@@ -218,6 +223,9 @@ impl Gen {
         if let Some(rest) = path.strip_prefix("bytes.") {
             return self.bytes_class_call(rest, args, whole, want);
         }
+        if let ("os.environ.items" | "os.environ.keys" | "os.environ.values" | "os.environ.copy", Some(all)) = (path, self.environ_copy("os.environ")) {
+            return self.library_method(all.clone(), all.ty, &path[11..], args, whole, want);
+        }
         if matches!(path, "map" | "filter") {
             let names = crate::model::names_in(whole);
             return self.lazy_call(path, Given::new(args, offset), &names);
@@ -246,8 +254,11 @@ impl Gen {
             "math" => self.math(name, &g)?,
             "operator" => self.operator_call(name, &g)?,
             "time" => self.time(name, &g)?,
-            "random" => self.random(name, &g, whole)?,
+            "random" => self.random("py::chance::shared()", name, &g, whole)?,
+            "shutil" | "fnmatch" => self.folders(path, &g)?,
+            "tempfile" if name != "gettempdir" => self.folders(path, &g)?,
             "os" | "os.path" | "tempfile" => self.os(path, &g)?,
+            "os.environ" => self.environ(name, &g)?,
             "unittest" if name == "main" => Some(self.unittest_main()?),
             "sys" | "sys.stdout" | "sys.stderr" => self.system(path, &g)?,
             "json" => self.json(name, &g)?,
@@ -257,6 +268,7 @@ impl Gen {
             "base64" | "hashlib" | "struct" | "bisect" | "textwrap" | "functools" | "warnings" | "logging" => {
                 self.stdlib(module, name, &g, whole, want)?
             }
+            "subprocess" => self.process(name, &g)?,
             "socket" | "select" => self.network(path, &g)?,
             "threading" | "threading.Thread" | "queue" | "socketserver" => self.threading(path, &g)?,
             _ => self.other_module(path, &g, whole)?,
@@ -360,6 +372,14 @@ impl Gen {
                 let n = self.int_at(g, 0)?;
                 atom(self.up(&format!("py::chr({n})")), Ty::Str)
             }
+            // what `link.rs` writes for the `__file__` of an imported module
+            "__file__" => match g.at.first().and_then(Arg::written) {
+                Some(Expr::Constant(c)) if matches!(c.value, rustpython_parser::ast::Constant::Str(_)) => {
+                    let name = self.str_at(g, 0)?;
+                    atom(format!("py::files::module_file({name})"), Ty::Str)
+                }
+                _ => return Ok(None),
+            },
             "hash" => {
                 let e = self.arg(g.need(0)?, &Ty::Unknown)?;
                 match self.t.see(&e.ty) {
@@ -482,46 +502,163 @@ impl Gen {
                 let x = self.float_at(g, 0)?;
                 atom(format!("py::extra::sleep({x})"), Ty::None)
             }
+            "gmtime" | "localtime" => {
+                self.check_taken(g, &format!("time.{name}"), 1, 1, &[])?;
+                let when = match g.at.first() {
+                    Some(a) => self.arg_as(a, &Ty::Float)?.own(),
+                    None => "py::extra::time()".to_string(),
+                };
+                atom(self.up(&format!("py::dates::TimeTuple::{name}({when})")), Ty::Native("struct_time"))
+            }
+            "strftime" => {
+                self.check_taken(g, "time.strftime", 2, 2, &[])?;
+                let format = self.str_at(g, 0)?;
+                let when = match g.at.get(1) {
+                    Some(a) => self.arg_as(a, &Ty::Native("struct_time"))?.own(),
+                    None => self.up("py::dates::TimeTuple::localtime(py::extra::time())"),
+                };
+                atom(self.up(&format!("{when}.strftime({format})")), Ty::Str)
+            }
             _ => return Ok(None),
         }))
     }
 
-    fn random(&mut self, name: &str, g: &Given, whole: X) -> R<Option<E>> {
+    /// The functions of `random`, and the methods of a `random.Random`
+    fn random(&mut self, rng: &str, name: &str, g: &Given, whole: X) -> R<Option<E>> {
+        let what = format!("random.{name}");
         Ok(Some(match name {
-            "random" => atom("py::extra::random()", Ty::Float),
-            "uniform" => {
-                let (a, b) = (self.float_at(g, 0)?, self.float_at(g, 1)?);
-                atom(format!("({a} + ({b} - {a}) * py::extra::random())"), Ty::Float)
+            "random" => atom(format!("{rng}.random()"), Ty::Float),
+            "Random" | "seed" => {
+                let slots = self.slots(g, &what, if name == "seed" { &["a"] } else { &["x"] }, 1)?;
+                let made = match slots[0] {
+                    None => "py::chance::Random::unseeded()".to_string(),
+                    Some(a) => {
+                        let seed = self.arg(a, &Ty::Unknown)?;
+                        let seed = self.unopt(seed);
+                        match self.full(&seed.ty) {
+                            Ty::Unknown => return Ok(Some(E::unknown())),
+                            Ty::None => "py::chance::Random::unseeded()".to_string(),
+                            Ty::Any => self.up(&format!("py::chance::Random::from_value({})", seed.by_ref())),
+                            Ty::Int | Ty::Bool => format!("py::chance::Random::seeded({})", self.coerce(seed, &Ty::Int)?.own()),
+                            Ty::Str => {
+                                let digest = self.up("py::hashes::Hash::new(\"sha512\", &py::Bytes::from(v.as_bytes().to_vec()))");
+                                format!("{{ let v = {}; py::chance::Random::from_data(v.as_bytes(), &{digest}.digest()) }}", seed.own())
+                            }
+                            other => return self.no(g.offset, format!("a {} as the seed", self.show(&other))),
+                        }
+                    }
+                };
+                if name == "seed" { atom(format!("{rng}.restart({made})"), Ty::None) } else { atom(made, Ty::Native("random")) }
+            }
+            "uniform" | "gauss" => {
+                let names: [&str; 2] = if name == "uniform" { ["a", "b"] } else { ["mu", "sigma"] };
+                let slots = self.slots(g, &what, &names, 2)?;
+                let mut parts = Vec::new();
+                for (a, other) in slots.iter().zip(["0.0", "1.0"]) {
+                    parts.push(match a {
+                        Some(a) => self.arg_as(a, &Ty::Float)?.own(),
+                        None if name == "gauss" => other.to_string(),
+                        None => return Ok(None),
+                    });
+                }
+                atom(format!("{rng}.{name}({})", parts.join(", ")), Ty::Float)
             }
             "randint" => {
                 let (a, b) = (self.int_at(g, 0)?, self.int_at(g, 1)?);
-                atom(self.up(&format!("py::extra::randrange({a}, {b} + 1)")), Ty::Int)
+                atom(self.up(&format!("{rng}.randrange({a}, {b} + 1)")), Ty::Int)
+            }
+            "getrandbits" => {
+                let n = self.int_at(g, 0)?;
+                atom(self.up(&format!("{rng}.getrandbits({n})")), Ty::Int)
             }
             "randrange" => {
-                let a = self.int_at(g, 0)?;
-                let (low, high) = match g.at.get(1) {
-                    Some(_) => (a, self.int_at(g, 1)?),
-                    None => ("0".to_string(), a),
-                };
-                atom(self.up(&format!("py::extra::randrange({low}, {high})")), Ty::Int)
+                let parts = (0..g.at.len()).map(|i| self.int_at(g, i)).collect::<R<Vec<String>>>()?;
+                let method = ["upto", "randrange", "stepped"][(parts.len().max(1) - 1).min(2)];
+                atom(self.up(&format!("{rng}.{method}({})", parts.join(", "))), Ty::Int)
             }
             "choice" => {
                 let (items, ty) = self.iter_arg(g.need(0)?)?;
-                atom(self.up(&format!("py::extra::choice({items})")), ty)
+                atom(self.up(&format!("{rng}.choice({items})")), ty)
+            }
+            "choices" => {
+                let slots = self.slots(g, &what, &["population", "weights", "k"], 2)?;
+                let (items, ty) = self.iter_arg(self.required(slots[0], g.offset)?)?;
+                let weights = match slots[1] {
+                    None => "None".to_string(),
+                    Some(a) => {
+                        let (each, kind) = self.iter_arg(a)?;
+                        match self.full(&kind) {
+                            Ty::Int => format!("Some(({each}).map(|w| w as f64).collect())"),
+                            Ty::Float => format!("Some(({each}).collect())"),
+                            Ty::Unknown => "None".to_string(),
+                            _ => return self.no(g.offset, "these weights for random.choices()"),
+                        }
+                    }
+                };
+                let k = match slots[2] {
+                    Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                    None => "1".to_string(),
+                };
+                let part = self.t.site(whole as *const Expr as usize, 0);
+                let part = self.t.merge(&part, &ty);
+                atom(self.up(&format!("{rng}.choices({items}, {weights}, {k})")), list(part))
             }
             "shuffle" => {
                 let e = self.arg(g.need(0)?, &Ty::Unknown)?;
                 if !matches!(self.t.see(&e.ty), Ty::List(_) | Ty::Unknown) {
                     return self.no(g.offset, "shuffling this value");
                 }
-                atom(format!("py::extra::shuffle({})", e.by_ref()), Ty::None)
+                atom(format!("{rng}.shuffle({})", e.by_ref()), Ty::None)
             }
             "sample" => {
                 let (items, ty) = self.iter_arg(g.need(0)?)?;
                 let k = self.int_at(g, 1)?;
                 let part = self.t.site(whole as *const Expr as usize, 0);
                 let part = self.t.merge(&part, &ty);
-                atom(self.up(&format!("py::extra::sample({items}, {k})")), list(part))
+                atom(self.up(&format!("{rng}.sample({items}, {k})")), list(part))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// `shutil`, `fnmatch`, and what `tempfile` does with folders
+    fn folders(&mut self, path: &str, g: &Given) -> R<Option<E>> {
+        Ok(Some(match path {
+            "shutil.which" => {
+                self.slots(g, path, &["cmd"], 1)?;
+                let name = self.str_at(g, 0)?;
+                atom(format!("py::folders::which({name})"), opt(Ty::Str))
+            }
+            "shutil.rmtree" => {
+                let slots = self.slots(g, path, &["path", "ignore_errors"], 2)?;
+                let name = self.file_name(self.required(slots[0], g.offset)?)?;
+                let ignore = match slots[1] {
+                    Some(a) => self.arg_as(a, &Ty::Bool)?.own(),
+                    None => "false".to_string(),
+                };
+                atom(self.up(&format!("py::folders::rmtree({name}, {ignore})")), Ty::None)
+            }
+            "tempfile.TemporaryDirectory" | "tempfile.mkdtemp" => {
+                let slots = self.slots(g, path, &["suffix", "prefix", "dir"], 3)?;
+                let mut parts = Vec::new();
+                for (i, a) in slots.iter().enumerate() {
+                    parts.push(match a {
+                        None => "None".to_string(),
+                        Some(a) if i == 2 && !a.written().is_some_and(is_none) => format!("Some(({}).clone())", self.file_name(a)?),
+                        Some(a) => self.arg_as(a, &opt(Ty::Str))?.own(),
+                    });
+                }
+                let parts = parts.join(", ");
+                if path == "tempfile.mkdtemp" {
+                    atom(self.up(&format!("py::folders::mkdtemp({parts})")), Ty::Str)
+                } else {
+                    atom(self.up(&format!("py::folders::TempFolder::new({parts})")), Ty::Native("temporary folder"))
+                }
+            }
+            "fnmatch.fnmatch" | "fnmatch.fnmatchcase" => {
+                self.slots(g, path, &["name", "pat"], 2)?;
+                let (name, pattern) = (self.str_at(g, 0)?, self.str_at(g, 1)?);
+                atom(format!("py::folders::{}({name}, {pattern})", &path[8..]), Ty::Bool)
             }
             _ => return Ok(None),
         }))
@@ -601,7 +738,12 @@ impl Gen {
             }
             "os.getcwd" => atom("py::files::os_getcwd()", Ty::Str),
             "tempfile.gettempdir" => atom("py::files::tempfile_gettempdir()", Ty::Str),
-            "os.getenv" | "os.environ.get" => {
+            "os.path.expanduser" => {
+                let name = one(self)?;
+                atom(format!("py::files::os_expanduser({name})"), Ty::Str)
+            }
+            "os.getenv" => {
+                self.check_taken(g, path, 2, 2, &[])?;
                 let name = self.str_at(g, 0)?;
                 let got = format!("py::files::os_getenv({name})");
                 match g.at.get(1) {
@@ -616,6 +758,169 @@ impl Gen {
         }))
     }
 
+    /// `os.environ` as a dictionary of what it holds now
+    pub(super) fn environ_copy(&self, path: &str) -> Option<E> {
+        (path == "os.environ").then(|| atom("py::files::environ()", dict(Ty::Str, Ty::Str)))
+    }
+
+    /// The same for an expression that only reads from it
+    pub(super) fn environ_read(&self, e: X) -> Option<E> {
+        self.path(e).and_then(|p| self.environ_copy(&p))
+    }
+
+    fn environ(&mut self, name: &str, g: &Given) -> R<Option<E>> {
+        let what = format!("os.environ.{name}");
+        let key = |gen: &mut Gen, a: Option<&Arg>| -> R<String> {
+            let a = gen.required(a, g.offset)?;
+            gen.text_arg(a)
+        };
+        Ok(Some(match name {
+            "get" | "pop" => {
+                let slots = self.slots(g, &what, &["key", "default"], 2)?;
+                let k = key(self, slots[0])?;
+                let got = if name == "get" { format!("py::files::os_getenv({k})") } else { format!("py::files::environ_take({k})") };
+                match slots[1] {
+                    None if name == "pop" => atom(self.up(&format!("py::files::environ_pop({k})")), Ty::Str),
+                    None => atom(got, opt(Ty::Str)),
+                    Some(d) => {
+                        let other = self.arg(d, &Ty::Str)?;
+                        self.or_else(got, &Ty::Str, other)?
+                    }
+                }
+            }
+            "setdefault" => {
+                let slots = self.slots(g, &what, &["key", "value"], 2)?;
+                let (k, v) = (key(self, slots[0])?, key(self, slots[1])?);
+                atom(self.up(&format!("py::files::environ_default({k}, {v})")), Ty::Str)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// `subprocess.run` and the older calls that do the same
+    fn process(&mut self, name: &str, g: &Given) -> R<Option<E>> {
+        if !matches!(name, "run" | "check_output" | "check_call" | "call") {
+            return Ok(None);
+        }
+        let what = format!("subprocess.{name}");
+        let taken = ["args", "cwd", "env", "input", "timeout", "check", "capture_output", "text", "universal_newlines", "encoding", "errors", "stdout", "stderr", "shell"];
+        let slots = self.slots(g, &what, &taken, 1)?;
+        let slot = |name: &str| taken.iter().position(|n| *n == name).and_then(|i| slots[i]);
+        let refuse = |gen: &Gen, name: &str| gen.no(g.offset, format!("this {name} for {what}()"));
+        let fixed = |a: Option<&Arg>| match a.and_then(Arg::written) {
+            None => Some(None),
+            Some(Expr::Constant(c)) => match &c.value {
+                Constant::Bool(b) => Some(Some(*b)),
+                Constant::None => Some(None),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut flags = Vec::new();
+        for name in ["capture_output", "text", "universal_newlines", "shell"] {
+            match fixed(slot(name)) {
+                Some(on) => flags.push(on.unwrap_or(false)),
+                None => return refuse(self, name),
+            }
+        }
+        if flags[3] {
+            return refuse(self, "shell");
+        }
+        let mut words = Vec::new();
+        for name in ["encoding", "errors"] {
+            words.push(match slot(name).map(Arg::written) {
+                None => None,
+                Some(Some(Expr::Constant(c))) => match &c.value {
+                    Constant::Str(text) => Some(text.to_lowercase()),
+                    Constant::None => None,
+                    _ => return refuse(self, name),
+                },
+                _ => return refuse(self, name),
+            });
+        }
+        if words[0].as_deref().is_some_and(|e| !matches!(e, "utf-8" | "utf8")) {
+            return refuse(self, "encoding");
+        }
+        let text = flags[1] || flags[2] || words.iter().any(Option::is_some);
+        let mut ways = Vec::new();
+        for name in ["stdout", "stderr"] {
+            let way = match slot(name).map(|a| a.written().map(|e| (self.path(e), is_none(e)))) {
+                None | Some(Some((_, true))) => "Same",
+                Some(Some((Some(path), _))) => match path.as_str() {
+                    "subprocess.PIPE" => "Pipe",
+                    "subprocess.DEVNULL" => "Nowhere",
+                    "subprocess.STDOUT" if name == "stderr" => "Output",
+                    _ => return refuse(self, name),
+                },
+                _ => return refuse(self, name),
+            };
+            ways.push(if flags[0] { "Pipe" } else { way });
+        }
+        let fetched = name == "check_output";
+        if flags[0] && (slot("stdout").is_some() || slot("stderr").is_some()) || name != "run" && (flags[0] || slot("check").is_some()) || fetched && slot("stdout").is_some() {
+            return self.no(g.offset, format!("these arguments for {what}()"));
+        }
+        if fetched {
+            ways[0] = "Pipe";
+        }
+        let first = self.required(slot("args"), g.offset)?;
+        // a text is a whole command line, which Windows takes apart itself
+        let program = self.arg(first, &list(Ty::Any))?;
+        let args = match self.t.see(&program.ty) {
+            Ty::List(_) | Ty::Tuple(_) | Ty::VTuple(_) => {
+                let (items, ty) = self.iter_of(program, g.offset)?;
+                let items = self.convert_items(items, &ty, &Ty::Any)?;
+                format!("py::List::collect({items})")
+            }
+            Ty::Unknown => "py::List::new(vec![])".to_string(),
+            _ => return refuse(self, "program"),
+        };
+        let given = |a: Option<&'_ Arg>| a.filter(|a| !a.written().is_some_and(is_none)).cloned();
+        let folder = match given(slot("cwd")) {
+            Some(a) => {
+                let made = self.arg(&a, &Ty::Unknown)?;
+                match self.t.see(&made.ty) {
+                    Ty::Opt(_) | Ty::None => {
+                        let any = self.coerce(made, &Ty::Any)?;
+                        self.up(&format!("match {} {{ py::Value::None => Ok(None), other => py::files::fs_name(&other).map(Some) }}", any.own()))
+                    }
+                    _ => format!("Some(({}).clone())", self.file_name(&Arg::done(made))?),
+                }
+            }
+            None => "None".to_string(),
+        };
+        let env = match given(slot("env")) {
+            Some(a) => self.arg_as(&a, &opt(dict(Ty::Str, Ty::Str)))?.own(),
+            None => "None".to_string(),
+        };
+        let input = match given(slot("input")) {
+            Some(a) if text => format!("Some(py::process::sent({}))", self.text_arg(&a)?),
+            Some(a) => format!("Some(({}).to_vec())", self.bytes_like(&a)?.by_ref()),
+            None => "None".to_string(),
+        };
+        let timeout = match given(slot("timeout")) {
+            Some(a) => self.arg_as(&a, &opt(Ty::Float))?.own(),
+            None => "None".to_string(),
+        };
+        let check = match slot("check") {
+            Some(a) => self.truth_arg(a)?,
+            None => matches!(name, "check_output" | "check_call").to_string(),
+        };
+        let errors = words[1].clone().unwrap_or_else(|| "strict".to_string());
+        let how = if text { format!("Some({errors:?})") } else { "None".to_string() };
+        let options = format!(
+            "py::process::Options {{ folder: {folder}, env: {env}, input: {input}, output: py::process::To::{}, errors: py::process::To::{}, timeout: {timeout}, check: {check}, text: {how} }}",
+            ways[0], ways[1]
+        );
+        let ran = self.up(&format!("py::process::run({args}, {options})"));
+        Ok(Some(match name {
+            "run" => atom(ran, Ty::Native(if text { "finished program" } else { "finished program in bytes" })),
+            "check_output" if text => atom(format!("{ran}.stdout_text().unwrap_or(py::s(\"\"))"), Ty::Str),
+            "check_output" => atom(format!("{ran}.stdout_bytes().unwrap_or(py::Bytes::from(vec![]))"), Ty::Bytes),
+            _ => atom(format!("{ran}.code"), Ty::Int),
+        }))
+    }
+
     fn system(&mut self, path: &str, g: &Given) -> R<Option<E>> {
         Ok(Some(match path {
             "sys.stdout.write" | "sys.stderr.write" => {
@@ -624,6 +929,9 @@ impl Gen {
                 atom(format!("{{ py::{how}({text}); ({text}).length() }}"), Ty::Int)
             }
             "sys.stdout.flush" | "sys.stderr.flush" => atom("py::flush()", Ty::None),
+            "sys.stdout.isatty" | "sys.stderr.isatty" => {
+                atom(format!("std::io::IsTerminal::is_terminal(&std::io::{}())", &path[4..10]), Ty::Bool)
+            }
             "sys.setrecursionlimit" => {
                 self.any_at(g, 0)?;
                 atom("()", Ty::None)
@@ -740,6 +1048,15 @@ impl Gen {
             "sub" => (4, "count"),
             _ => (2, "flags"),
         };
+        if name == "escape" {
+            self.check_taken(g, "re.escape", 1, 1, &[])?;
+            let a = self.read_at(g, 0)?;
+            if self.t.see(&a.ty) == Ty::Bytes {
+                return Ok(None);
+            }
+            let text = self.coerce(a, &Ty::Str)?;
+            return Ok(Some(atom(format!("py::regex::escape({})", text.by_ref()), Ty::Str)));
+        }
         if matches!(name, "compile" | "split" | "sub" | "search" | "match" | "fullmatch" | "findall" | "finditer") {
             self.check_call(g, &format!("re.{name}"), flags_at + 1, &["flags", extra])?;
         }
@@ -996,9 +1313,30 @@ impl Gen {
                 let limit = self.maybe_int(g.get(1, "maxlen"))?;
                 atom(format!("py::Deque::new({items}, {limit})"), Ty::Deque(Box::new(part)))
             }
+            "platform.system" if g.at.is_empty() && g.named.is_empty() => {
+                E::text(if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "Darwin" } else { "Linux" })
+            }
             "shlex.split" => {
                 let text = self.str_at(g, 0)?;
                 atom(self.up(&format!("py::extra::shlex_split({text})")), list(Ty::Str))
+            }
+            "dict.fromkeys" => {
+                let slots = self.slots(g, path, &["iterable", "value"], 2)?;
+                let (items, kind) = self.iter_arg(self.required(slots[0], g.offset)?)?;
+                let key = self.t.site(site, 0);
+                let key = self.t.merge(&key, &kind);
+                let given = match slots[1] {
+                    Some(a) => self.arg(a, &Ty::Unknown)?,
+                    None => atom("()", Ty::None),
+                };
+                let value = self.t.site(site, 1);
+                let value = self.t.merge(&value, &given.ty);
+                let given = self.coerce(given, &value)?;
+                atom(format!("{{ let v = {}; py::Dict::collect(({items}).map(|k| (k, v.clone()))) }}", given.own()), dict(key, value))
+            }
+            "pathlib.PurePosixPath" if g.at.len() == 1 && g.named.is_empty() => {
+                let text = self.str_at(g, 0)?;
+                atom(format!("py::folders::PosixPath::new({text})"), Ty::Native("posix path"))
             }
             "pathlib.Path" | "pathlib.PurePath" => {
                 let Some((first, rest)) = g.at.split_first() else { return Ok(Some(atom("py::files::path(\".\")", PATH))) };
@@ -1031,20 +1369,9 @@ impl Gen {
             }
             "datetime.datetime.strptime" => {
                 let (text, format) = (self.str_at(g, 0)?, self.str_at(g, 1)?);
-                atom(self.up(&format!("py::extra::DateTime::strptime({text}, {format})")), Ty::Native("datetime"))
+                atom(self.up(&format!("py::dates::DateTime::strptime({text}, {format})")), Ty::Native("datetime"))
             }
-            "datetime.datetime" | "datetime.date" => {
-                let mut parts = Vec::new();
-                for i in 0..g.at.len() {
-                    parts.push(self.int_at(g, i)?);
-                }
-                let (name, size) = if path == "datetime.date" { ("new_date", 3) } else { ("new", 6) };
-                if parts.len() < 3 || parts.len() > size {
-                    return Ok(None);
-                }
-                parts.resize(size, "0".to_string());
-                atom(self.up(&format!("py::extra::DateTime::{name}({})", parts.join(", "))), Ty::Native("datetime"))
-            }
+            _ if path.starts_with("datetime.") => return self.dates(&path[9..], g),
             "copy.copy" => {
                 let e = self.arg(g.need(0)?, &Ty::Unknown)?;
                 match self.t.see(&e.ty) {
@@ -1055,6 +1382,121 @@ impl Gen {
             }
             _ => return Ok(None),
         }))
+    }
+
+    /// A time zone, or `None`
+    fn zone_arg(&mut self, a: Option<&Arg>) -> R<String> {
+        match a {
+            None => Ok("None".to_string()),
+            Some(a) => Ok(self.arg_as(a, &opt(Ty::Native("timezone")))?.own()),
+        }
+    }
+
+    /// The classes of `datetime` and what is called on them
+    fn dates(&mut self, name: &str, g: &Given) -> R<Option<E>> {
+        const DATE: Ty = Ty::Native("datetime");
+        let what = format!("datetime.{name}");
+        let made = |gen: &mut Gen, code: String| atom(gen.up(&format!("py::dates::DateTime::{code}")), DATE);
+        Ok(Some(match name {
+            "datetime" | "date" => {
+                let names = ["year", "month", "day", "hour", "minute", "second", "microsecond", "tzinfo"];
+                let most = if name == "date" { 3 } else { 8 };
+                let slots = self.slots(g, &what, &names[..most], most)?;
+                let mut parts = Vec::new();
+                for (i, a) in slots.iter().enumerate().take(7) {
+                    parts.push(match a {
+                        Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                        None if i < 3 => return self.no(g.offset, format!("these arguments for {what}()")),
+                        None => "0".to_string(),
+                    });
+                }
+                if most == 3 {
+                    return Ok(Some(made(self, format!("new_date({})", parts.join(", ")))));
+                }
+                let zone = self.zone_arg(slots[7])?;
+                made(self, format!("new({}, [{}], {zone})", parts[..3].join(", "), parts[3..].join(", ")))
+            }
+            "datetime.now" => {
+                let slots = self.slots(g, &what, &["tz"], 1)?;
+                let zone = self.zone_arg(slots[0])?;
+                made(self, format!("now({zone})"))
+            }
+            "datetime.utcnow" | "datetime.today" | "date.today" => {
+                self.slots(g, &what, &[], 0)?;
+                made(self, match name { "datetime.utcnow" => "utcnow()", "date.today" => "today()", _ => "now(None)" }.to_string())
+            }
+            "datetime.fromtimestamp" => {
+                let slots = self.slots(g, &what, &["timestamp", "tz"], 2)?;
+                let when = self.required(slots[0], g.offset)?;
+                let when = self.arg_as(when, &Ty::Float)?.own();
+                let zone = self.zone_arg(slots[1])?;
+                made(self, format!("fromtimestamp({when}, {zone})"))
+            }
+            "datetime.fromisoformat" | "date.fromisoformat" => {
+                self.slots(g, &what, &["date_string"], 1)?;
+                let text = self.str_at(g, 0)?;
+                made(self, format!("fromisoformat({text}, {})", name.starts_with("date.")))
+            }
+            "date.fromordinal" => {
+                self.slots(g, &what, &["ordinal"], 1)?;
+                let n = self.int_at(g, 0)?;
+                made(self, format!("fromordinal({n})"))
+            }
+            "timezone" => {
+                let slots = self.slots(g, &what, &["offset", "name"], 2)?;
+                let offset = self.required(slots[0], g.offset)?;
+                let offset = self.arg_as(offset, &Ty::Native("timedelta"))?;
+                let label = match slots[1] {
+                    Some(a) => format!("Some({})", self.arg_as(a, &Ty::Str)?.own()),
+                    None => "None".to_string(),
+                };
+                atom(self.up(&format!("py::dates::Zone::new({}, {label})", offset.by_ref())), Ty::Native("timezone"))
+            }
+            "timedelta" => {
+                let units = [
+                    ("days", 86_400_000_000i64), ("seconds", 1_000_000), ("microseconds", 1), ("milliseconds", 1000),
+                    ("minutes", 60_000_000), ("hours", 3_600_000_000), ("weeks", 604_800_000_000),
+                ];
+                let slots = self.slots(g, &what, &units.map(|u| u.0), 7)?;
+                let (mut whole, mut part) = (Vec::new(), Vec::new());
+                for (a, (_, unit)) in slots.iter().zip(units) {
+                    let Some(a) = a else { continue };
+                    let value = self.arg(a, &Ty::Unknown)?;
+                    let value = self.unopt(value);
+                    match self.full(&value.ty) {
+                        Ty::Int | Ty::Bool => whole.push(format!("({}, {unit})", self.coerce(value, &Ty::Int)?.own())),
+                        Ty::Float => part.push(format!("({}, {unit})", value.own())),
+                        Ty::Unknown => {}
+                        other => return self.no(g.offset, format!("timedelta() of {}", self.show(&other))),
+                    }
+                }
+                atom(self.up(&format!("py::dates::Delta::of(&[{}], &[{}])", whole.join(", "), part.join(", "))), Ty::Native("timedelta"))
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    /// What `+`, `-`, `*` and the like make of dates and the time between them
+    pub(super) fn date_op(&mut self, op: &str, l: &E, r: &E) -> R<Option<E>> {
+        const DATE: Ty = Ty::Native("datetime");
+        const SPAN: Ty = Ty::Native("timedelta");
+        let (lt, rt) = (self.full(&l.ty), self.full(&r.ty));
+        let (x, y) = (l.head(), r.by_ref());
+        let (code, ty) = match (&lt, op, &rt) {
+            (Ty::Native("datetime"), "+", Ty::Native("timedelta")) => (format!("{x}.plus({y})"), DATE),
+            (Ty::Native("timedelta"), "+", Ty::Native("datetime")) => (format!("{}.plus({})", r.head(), l.by_ref()), DATE),
+            (Ty::Native("datetime"), "-", Ty::Native("timedelta")) => (format!("{x}.minus({y})"), DATE),
+            (Ty::Native("datetime"), "-", Ty::Native("datetime")) => (format!("{x}.since({y})"), SPAN),
+            (Ty::Native("timedelta"), "+", Ty::Native("timedelta")) => (format!("{x}.plus({y})"), SPAN),
+            (Ty::Native("timedelta"), "-", Ty::Native("timedelta")) => (format!("{x}.minus({y})"), SPAN),
+            (Ty::Native("timedelta"), "*", Ty::Int) => (format!("{x}.times({})", r.own()), SPAN),
+            (Ty::Int, "*", Ty::Native("timedelta")) => (format!("{}.times({})", r.head(), l.own()), SPAN),
+            (Ty::Native("timedelta"), "/", Ty::Int) => (format!("{x}.over({})", r.own()), SPAN),
+            (Ty::Native("timedelta"), "/", Ty::Native("timedelta")) => (format!("{x}.ratio({y})"), Ty::Float),
+            (Ty::Native("timedelta"), "//", Ty::Native("timedelta")) => (format!("{x}.fits({y})"), Ty::Int),
+            _ => return Ok(None),
+        };
+        Ok(Some(atom(self.up(&code), ty)))
     }
 
     // ------------------------------------------- methods of built-ins ----
@@ -1075,9 +1517,16 @@ impl Gen {
             (Ty::Native("file" | "binary file"), "closed") => atom(format!("{head}.closed()"), Ty::Bool),
             (Ty::Native("stat"), "st_size") => atom(format!("{head}.size()"), Ty::Int),
             (Ty::Native("stat"), "st_mtime") => atom(format!("{head}.modified()"), Ty::Float),
+            (Ty::Native("posix path"), "name" | "stem" | "suffix") => atom(format!("{head}.{name}()"), Ty::Str),
+            (Ty::Native("posix path"), "parent") => atom(format!("{head}.parent()"), Ty::Native("posix path")),
+            (Ty::Native("posix path" | "path"), "parts") => atom(format!("{head}.parts()"), Ty::VTuple(Box::new(Ty::Str))),
+            (Ty::Native("temporary folder"), "name") => atom(format!("{head}.name()"), Ty::Str),
+            (Ty::Native("regex"), "pattern") => atom(format!("{head}.pattern()"), Ty::Str),
             (Ty::Native("path"), "parents") => atom(format!("{head}.parents()"), Ty::Native("path parents")),
             (Ty::Native("path"), "parent") => atom(format!("{head}.parent()"), PATH),
-            (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second") => atom(format!("{head}.{name}"), Ty::Int),
+            (Ty::Native("datetime"), "year" | "month" | "day" | "hour" | "minute" | "second" | "microsecond") => atom(format!("{head}.{name}"), Ty::Int),
+            (Ty::Native("datetime"), "tzinfo") => atom(format!("{head}.zone()"), opt(Ty::Native("timezone"))),
+            (Ty::Native("timedelta"), "days" | "seconds" | "microseconds") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("namespace"), _) => atom(self.up(&format!("{head}.get({name:?})")), Ty::Any),
             (Ty::Native("socket"), "family" | "proto") => atom(format!("{head}.{name}()"), Ty::Int),
             (Ty::Native("socket"), "type") => atom(format!("{head}.kind()"), Ty::Int),
@@ -1087,6 +1536,14 @@ impl Gen {
             (Ty::Native("logger"), "name") => atom(format!("{head}.name()"), Ty::Str),
             (Ty::Native("logger"), "level") => atom(format!("{head}.level()"), Ty::Int),
             (Ty::Native("match"), "lastgroup") => atom(format!("{head}.lastgroup()"), opt(Ty::Str)),
+            (Ty::Native("finished program" | "finished program in bytes"), "returncode") => atom(format!("{head}.code"), Ty::Int),
+            (Ty::Native("finished program" | "finished program in bytes"), "args") => atom(format!("{head}.args()"), Ty::Any),
+            (Ty::Native("finished program"), "stdout" | "stderr") => atom(format!("{head}.{name}_text()"), opt(Ty::Str)),
+            (Ty::Native("finished program in bytes"), "stdout" | "stderr") => atom(format!("{head}.{name}_bytes()"), opt(Ty::Bytes)),
+            (Ty::Native("match"), "lastindex") => atom(format!("{head}.lastindex()"), opt(Ty::Int)),
+            (Ty::Native("struct_time"), "tm_year" | "tm_mon" | "tm_mday" | "tm_hour" | "tm_min" | "tm_sec" | "tm_wday" | "tm_yday" | "tm_isdst") => {
+                atom(format!("{head}.{}", &name[3..]), Ty::Int)
+            }
             _ => return None,
         })
     }
@@ -1101,7 +1558,10 @@ impl Gen {
         }
         if let Some((kind, most, names)) = signature(&ty, name) {
             // the names stand for the last of the positional arguments
-            self.check_taken(&g, &format!("{kind}.{name}"), most, most.saturating_sub(names.len()), names)?;
+            // `d.update(a=1)` takes any name
+            if !(matches!(ty, Ty::Dict(..)) && name == "update" && g.at.len() < 2) {
+                self.check_taken(&g, &format!("{kind}.{name}"), most, most.saturating_sub(names.len()), names)?;
+            }
         }
         if g.named.iter().any(|a| a.spread) {
             return self.no(g.offset, format!("** in {name}()"));
@@ -1120,9 +1580,27 @@ impl Gen {
             Ty::Native("binary file") => self.binary_file_method(&obj, name, &g)?,
             Ty::Native("hash") => self.hash_method(&obj, name, &g)?,
             Ty::Native("path") => self.path_method(&obj, name, &g)?,
+            Ty::Native("random") => {
+                let rng = obj.head();
+                if name == "Random" { None } else { self.random(&rng, name, &g, whole)? }
+            }
+            Ty::Native("posix path") if g.at.is_empty() && g.named.is_empty() => match name {
+                "is_absolute" => Some(atom(format!("{}.is_absolute()", obj.head()), Ty::Bool)),
+                "as_posix" => Some(atom(format!("{}.as_posix()", obj.head()), Ty::Str)),
+                _ => None,
+            },
+            Ty::Native("temporary folder") if name == "cleanup" && g.at.is_empty() && g.named.is_empty() => {
+                Some(atom(self.up(&format!("{}.cleanup()", obj.head())), Ty::None))
+            }
             Ty::Native("match") => self.match_method(&obj, name, &g)?,
             Ty::Native("regex") => self.regex_method(&obj, name, &g)?,
             Ty::Native("csvwriter") => self.csv_method(&obj, name, &g)?,
+            Ty::Native("finished program" | "finished program in bytes") if name == "check_returncode" && g.at.is_empty() && g.named.is_empty() => {
+                Some(atom(self.up(&format!("{}.check_returncode()", obj.head())), Ty::None))
+            }
+            Ty::Native("timedelta") if name == "total_seconds" && g.at.is_empty() && g.named.is_empty() => {
+                Some(atom(format!("{}.total_seconds()", obj.head()), Ty::Float))
+            }
             Ty::Native("datetime") => self.date_method(&obj, name, &g)?,
             Ty::Native("argparser") => self.argparser_method(&obj, name, &g)?,
             Ty::Native("logger") => self.logger_method(&obj, name, &g)?,
@@ -1408,17 +1886,33 @@ impl Gen {
             }
             "update" => {
                 let mut steps = Vec::new();
+                let mut first = String::new();
                 if let Some(a) = g.at.first() {
                     let hint = obj.ty.clone();
                     let mut other = self.arg(a, &hint)?;
                     if self.t.may_count(&other.ty) && !self.t.may_count(&hint) {
                         other = atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
                     }
+                    let named = !g.named.is_empty();
                     steps.push(match self.t.see(&other.ty) {
+                        // everything given is worked out before the first change
+                        Ty::Dict(..) | Ty::Any if named => {
+                            let (held, other) = (self.temp("v"), self.coerce(other, &hint)?);
+                            first = format!("let {held} = {};", other.own());
+                            format!("{d}.update({held}.items());")
+                        }
+                        _ if named => return Ok(None),
                         Ty::Dict(..) | Ty::Any => format!("{d}.update({}.items());", self.coerce(other, &hint)?.head()),
                         _ => format!("{d}.update_pairs({});", self.iter_arg_as(a, &tuple(vec![k.clone(), v.clone()]))?),
                     });
                 }
+                for a in &g.named {
+                    let (held, made) = (self.temp("v"), self.item(a, v)?);
+                    first.push_str(&format!("let {held} = {};", made.own()));
+                    let key = self.coerce(E::text(a.name.as_deref().unwrap_or("")), k)?;
+                    steps.push(format!("{d}.put({}, {held});", key.own()));
+                }
+                steps.insert(0, first);
                 atom(format!("{{ {} }}", steps.join(" ")), Ty::None)
             }
             "clear" => atom(format!("{d}.clear()"), Ty::None),
@@ -1673,6 +2167,18 @@ impl Gen {
                 let raised = format!("{p}.error({})", message.own());
                 E::atom(self.throw(&raised), Ty::Never)
             }
+            "exit" => {
+                let slots = self.slots(g, name, &["status", "message"], 2)?;
+                let status = match slots[0] {
+                    Some(a) => self.arg_as(a, &Ty::Int)?.own(),
+                    None => "0".to_string(),
+                };
+                let message = match slots[1] {
+                    Some(a) => self.arg_as(a, &opt(Ty::Str))?.own(),
+                    None => "None".to_string(),
+                };
+                E::atom(self.throw(&format!("{p}.exit({status}, {message})")), Ty::Never)
+            }
             "print_help" | "print_usage" => {
                 let slots = self.slots(g, name, &["file"], 1)?;
                 let text = match name {
@@ -1710,6 +2216,18 @@ impl Gen {
         Ok(Some(match name {
             "exists" | "is_file" | "is_dir" => atom(format!("{p}.{name}()"), Ty::Bool),
             "resolve" => atom(format!("{p}.resolve()"), PATH),
+            "is_symlink" => atom(format!("{p}.is_symlink()"), Ty::Bool),
+            "as_posix" => atom(format!("{p}.as_posix()"), Ty::Str),
+            "rmdir" => atom(self.up(&format!("{p}.rmdir()")), Ty::None),
+            "relative_to" | "is_relative_to" if g.at.len() == 1 && g.named.is_empty() => {
+                let other = self.file_name(g.need(0)?)?;
+                let code = format!("{p}.{name}(&py::files::path(&**({other})))");
+                if name == "relative_to" { atom(self.up(&code), PATH) } else { atom(code, Ty::Bool) }
+            }
+            "glob" | "rglob" if g.at.len() == 1 && g.named.is_empty() => {
+                let pattern = self.str_at(g, 0)?;
+                atom(self.up(&format!("py::folders::glob(&{p}, {pattern}, {})", name == "rglob")), list(PATH))
+            }
             "read_text" => {
                 self.utf8_only(g, 0)?;
                 atom(self.up(&format!("{p}.read_text()")), Ty::Str)
@@ -1733,6 +2251,8 @@ impl Gen {
                 atom(self.up(&format!("{p}.unlink({ok})")), Ty::None)
             }
             "stat" => atom(self.up(&format!("{p}.stat()")), Ty::Native("stat")),
+            "is_absolute" => atom(format!("{p}.is_absolute()"), Ty::Bool),
+            "expanduser" => atom(self.up(&format!("{p}.expanduser()")), PATH),
             "iterdir" => atom(self.up(&format!("{p}.iterdir()")), list(PATH)),
             "joinpath" => {
                 let mut code = p.clone();
@@ -1854,11 +2374,51 @@ impl Gen {
         let d = obj.head();
         Ok(Some(match name {
             "date" => atom(format!("{d}.date()"), Ty::Native("datetime")),
-            "toordinal" | "weekday" => atom(format!("{d}.{name}()"), Ty::Int),
-            "isoformat" => atom(format!("{d}.isoformat()"), Ty::Str),
+            "toordinal" | "weekday" | "isoweekday" => atom(format!("{d}.{name}()"), Ty::Int),
+            "isoformat" if g.at.is_empty() && g.named.is_empty() => atom(format!("{d}.isoformat()"), Ty::Str),
+            "isoformat" => {
+                let slots = self.slots(g, "datetime.isoformat", &["sep", "timespec"], 2)?;
+                let between = match slots[0].map(Arg::written) {
+                    None => 'T',
+                    Some(Some(Expr::Constant(c))) => match &c.value {
+                        Constant::Str(text) if text.chars().count() == 1 => text.chars().next().unwrap_or('T'),
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                };
+                let spec = match slots[1] {
+                    Some(a) => self.text_arg(a)?,
+                    None => "\"auto\"".to_string(),
+                };
+                atom(self.up(&format!("{d}.iso({between:?}, {spec})")), Ty::Str)
+            }
             "strftime" => {
                 let format = self.str_at(g, 0)?;
-                atom(format!("{d}.strftime({format})"), Ty::Str)
+                atom(self.up(&format!("{d}.strftime({format})")), Ty::Str)
+            }
+            "timestamp" => atom(self.up(&format!("{d}.timestamp()")), Ty::Float),
+            "utcoffset" => atom(format!("{d}.utcoffset()"), opt(Ty::Native("timedelta"))),
+            "tzname" => atom(format!("{d}.tzname()"), opt(Ty::Str)),
+            "astimezone" => {
+                let slots = self.slots(g, "datetime.astimezone", &["tz"], 1)?;
+                let zone = self.zone_arg(slots[0])?;
+                atom(self.up(&format!("{d}.astimezone({zone})")), Ty::Native("datetime"))
+            }
+            "replace" => {
+                let names = ["year", "month", "day", "hour", "minute", "second", "microsecond", "tzinfo"];
+                let slots = self.slots(g, "datetime.replace", &names, 8)?;
+                let mut parts = Vec::new();
+                for a in &slots[..7] {
+                    parts.push(match a {
+                        Some(a) => format!("Some({})", self.arg_as(a, &Ty::Int)?.own()),
+                        None => "None".to_string(),
+                    });
+                }
+                let zone = match slots[7] {
+                    Some(a) => format!("Some({})", self.zone_arg(Some(a))?),
+                    None => "None".to_string(),
+                };
+                atom(self.up(&format!("{d}.replace([{}], {zone})", parts.join(", "))), Ty::Native("datetime"))
             }
             _ => return Ok(None),
         }))
@@ -1898,7 +2458,7 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("file" | "binary file"), "readline" | "readlines" | "close" | "flush" | "tell" | "fileno") => ("file", 0, &[]),
         (Ty::Native("file" | "binary file"), "seek") => ("file", 2, &[]),
         (Ty::Native("file" | "binary file"), "read" | "write" | "writelines") => ("file", 1, &[]),
-        (Ty::Native("path"), "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes") => ("Path", 0, &[]),
+        (Ty::Native("path"), "is_symlink" | "as_posix" | "rmdir" | "is_absolute" | "expanduser" | "exists" | "is_file" | "is_dir" | "resolve" | "iterdir" | "stat" | "read_bytes") => ("Path", 0, &[]),
         (Ty::Native("hash"), "digest" | "hexdigest" | "copy") => ("HASH", 0, &[]),
         (Ty::Native("hash"), "update") => ("HASH", 1, &[]),
         (Ty::Native("path"), "write_bytes") => ("Path", 1, &[]),
@@ -1914,7 +2474,7 @@ fn signature(ty: &Ty, name: &str) -> Option<(&'static str, usize, &'static [&'st
         (Ty::Native("regex"), "split") => ("Pattern", 2, &["maxsplit"]),
         (Ty::Native("regex"), "sub") => ("Pattern", 3, &["count"]),
         (Ty::Native("csvwriter"), "writerow" | "writerows") => ("writer", 1, &[]),
-        (Ty::Native("datetime"), "date" | "toordinal" | "weekday" | "isoformat") => ("datetime", 0, &[]),
+        (Ty::Native("datetime"), "date" | "toordinal" | "weekday" | "isoweekday" | "timestamp" | "utcoffset" | "tzname") => ("datetime", 0, &[]),
         (Ty::Native("datetime"), "strftime") => ("datetime", 1, &[]),
         _ => return None,
     };

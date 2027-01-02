@@ -2977,7 +2977,7 @@ struct ExcObj {
     /// What `raise ... from` named
     cause: Option<Exc>,
     /// `filename` and `filename2` of an `OSError`, `name` and `path` of an
-    /// `ImportError`
+    /// `ImportError`, `stdout` and `stderr` of a `subprocess.SubprocessError`
     file: Option<(Value, Value)>,
     /// The Windows error number of an `OSError` about a file
     windows: Option<i64>,
@@ -3021,6 +3021,9 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("socket.gaierror", "OSError"),
     ("queue.Empty", "Exception"),
     ("queue.Full", "Exception"),
+    ("subprocess.SubprocessError", "Exception"),
+    ("subprocess.CalledProcessError", "subprocess.SubprocessError"),
+    ("subprocess.TimeoutExpired", "subprocess.SubprocessError"),
     ("RuntimeError", "Exception"),
     ("NotImplementedError", "RuntimeError"),
     ("RecursionError", "RuntimeError"),
@@ -3051,6 +3054,9 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 impl Exc {
     pub fn new(class: &'static str, text: &str) -> Exc {
         Exc::with_args(class, vec![Value::Str(Str::from(text))])
+    }
+    pub fn with_parts(class: &'static str, args: Vec<Value>, parts: (Value, Value)) -> Exc {
+        Exc(Rc::new(ExcObj { class, args, user: None, cause: None, file: Some(parts), windows: None }))
     }
     /// As CPython makes it: `OSError(number, words)` is the subclass the
     /// number stands for, and a file name is kept apart from `args`
@@ -3189,6 +3195,11 @@ pub fn exc_text(class: &str, args: &[Value]) -> String {
     match args {
         [] => String::new(),
         [one] if class == "KeyError" => one.repr(),
+        [Value::Int(code), cmd] if class == "subprocess.CalledProcessError" => match code {
+            ..=-1 => format!("Command '{}' died with unknown signal {}.", cmd.py_str(), -code),
+            _ => format!("Command '{}' returned non-zero exit status {code}.", cmd.py_str()),
+        },
+        [cmd, limit] if class == "subprocess.TimeoutExpired" => format!("Command '{}' timed out after {} seconds", cmd.py_str(), limit.py_str()),
         [one] => one.py_str(),
         many if builtin_exc_is(class, "OSError") && os_error_text(many).is_some() => os_error_text(many).unwrap_or_default(),
         many => {
@@ -3238,7 +3249,7 @@ impl Object for Exc {
                     _ => exc_text(self.0.class, &self.0.args),
                 };
                 // one made with a number and words names its file after them
-                if let (Some((name, second)), 2) = (&self.0.file, self.0.args.len()) {
+                if let (Some((name, second)), 2, false) = (&self.0.file, self.0.args.len(), self.0.class.starts_with("subprocess.")) {
                     text.push_str(&format!(": {}", name.repr()));
                     if !matches!(second, Value::None) {
                         text.push_str(&format!(" -> {}", second.repr()));
@@ -3275,6 +3286,18 @@ impl Object for Exc {
                     "doc" => cannot("the doc of a JSONDecodeError"),
                     _ => Value::Int(numbers.nth(match name { "lineno" => 0, "colno" => 1, _ => 2 }).unwrap_or(0)),
                 })
+            }
+            (None, "returncode" | "cmd" | "timeout" | "output" | "stdout" | "stderr") if self.is("subprocess.SubprocessError") && self.0.args.len() == 2 => {
+                let ended = self.is("subprocess.CalledProcessError");
+                let parts = self.0.file.as_ref();
+                match name {
+                    "returncode" if ended => Ok(self.0.args[0].clone()),
+                    "timeout" if !ended => Ok(self.0.args[1].clone()),
+                    "cmd" => Ok(self.0.args[usize::from(ended)].clone()),
+                    "stderr" => Ok(parts.map_or(Value::None, |p| p.1.clone())),
+                    "stdout" | "output" => Ok(parts.map_or(Value::None, |p| p.0.clone())),
+                    _ => Err(no_attribute(self.0.class, name)),
+                }
             }
             (None, "msg" | "name" | "path") if self.is("ImportError") => Ok(self.of_import(name)),
             (None, "filename" | "filename2") if self.is("OSError") => {

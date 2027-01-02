@@ -1,0 +1,23 @@
+start
+defined 0
+  loading late
+  loading heavy note 1
+no heavy: No module named 'no_such_library_here'
+2 2
+  loading heavy note 1
+no heavy: No module named 'no_such_library_here'
+3 3
+  loading conf
+(40, ['a', 'b', 'level 40', 'x', 'y'], "5 names, 'first\\n  second\\nlast'")
+80
+(40, ['a', 'b', 'level 40', 'x', 'y', 'more'], "6 names, 'first\\n  second\\nlast'")
+note 1 ['note 1', 'p', 'q'] 40
+  loading kit
+  loading parts
+  loading engine
+ModuleNotFoundError 7
+  loading engine
+ModuleNotFoundError 8
+  loading broken
+broken, but 9
+['a', 'b', 'level 40', 'x', 'y', 'more'] place.py True

@@ -20,6 +20,9 @@ pub(super) fn exception_name(path: &str) -> Option<&'static str> {
         "socket.gaierror" => "socket.gaierror",
         "queue.Empty" => "queue.Empty",
         "queue.Full" => "queue.Full",
+        "subprocess.SubprocessError" => "subprocess.SubprocessError",
+        "subprocess.CalledProcessError" => "subprocess.CalledProcessError",
+        "subprocess.TimeoutExpired" => "subprocess.TimeoutExpired",
         _ => return None,
     })
 }

@@ -120,8 +120,14 @@ pub fn missing_from<'a>(module: &str, names: impl Iterator<Item = &'a str>, libr
     })
 }
 
+/// Which of the names in `from module import ...` is the first that is not
+/// there, and why
+pub fn failing_name(module: &str, names: &[ast::Alias], libraries: Option<&Path>) -> Option<(usize, Failure)> {
+    (0..names.len()).find_map(|i| Some((i, missing_from(module, std::iter::once(names[i].name.as_str()), libraries)?)))
+}
+
 /// Whether the handler is there for an import that fails
-fn catches(handler: &ast::ExceptHandler) -> bool {
+pub fn catches(handler: &ast::ExceptHandler) -> bool {
     let ast::ExceptHandler::ExceptHandler(h) = handler;
     h.type_.as_deref().is_none_or(|e| match e {
         Expr::Tuple(t) => t.elts.iter().any(is_import_error),
@@ -333,6 +339,32 @@ impl Fold<TextRange> for Look {
     }
 }
 
+/// The statements of the handlers of `try: import x` that give a name of those
+/// imports another value, each with whether it never runs, when all of the
+/// imports work. `calm` says that running what is imported raises nothing, and
+/// `starred` are the names that `import *` gives
+pub fn fallbacks<'a>(x: &'a ast::StmtTry, calm: bool, starred: &[String]) -> Vec<(bool, &'a Stmt)> {
+    let (imports, others): (Vec<&Stmt>, Vec<&Stmt>) = x.body.iter().partition(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)));
+    let names: HashSet<String> = imports.into_iter().flat_map(|s| Look::at(std::slice::from_ref(s)).binds.into_keys()).chain(starred.iter().cloned()).collect();
+    // whether the rest of the `try` raises nothing, or at least no `ImportError`
+    let plain = |s: &Stmt, any_value: bool| match s {
+        Stmt::Pass(_) => true,
+        Stmt::Assign(a) => (any_value || matches!(*a.value, Expr::Constant(_))) && a.targets.iter().all(|t| matches!(t, Expr::Name(_))),
+        Stmt::Expr(e) => any_value || matches!(*e.value, Expr::Constant(_)),
+        _ => false,
+    };
+    let silent = calm && others.iter().all(|s| plain(s, false));
+    let no_import_error = others.iter().all(|s| plain(s, true) && !Look::at(std::slice::from_ref(*s)).calls);
+    let mut out = Vec::new();
+    for ast::ExceptHandler::ExceptHandler(h) in &x.handlers {
+        let one = |e: &Expr| dotted(e).is_some_and(|n| matches!(n.as_str(), "ImportError" | "ModuleNotFoundError"));
+        let only = h.type_.as_deref().is_some_and(|e| matches!(e, Expr::Tuple(t) if t.elts.iter().all(one)) || one(e));
+        let again = h.body.iter().filter(|s| Look::at(std::slice::from_ref(*s)).binds.keys().any(|n| names.contains(n)));
+        out.extend(again.map(|s| (silent || only && no_import_error, s)));
+    }
+    out
+}
+
 /// What the rest of a function or of the module says, needed to see what the
 /// code that never runs would still have meant
 struct Scope {
@@ -358,6 +390,10 @@ pub struct Missing<'a> {
     from_calls: bool,
     /// Looking ahead, without functions
     ahead: bool,
+    /// What the handlers around this give a value when an import fails
+    regiven: HashSet<String>,
+    /// What the module gives a value other than by an import
+    own: HashSet<String>,
     pub names: HashSet<String>,
     /// What cannot be converted, and where
     pub clash: Option<(u32, String)>,
@@ -367,15 +403,17 @@ const NEVER: &str = "never_given";
 
 impl<'a> Missing<'a> {
     pub fn new(libraries: Option<&'a Path>, failures: &'a [Failure], drop_all: bool) -> Missing<'a> {
-        Missing { libraries, failures, drop_all, found: Vec::new(), given: HashMap::new(), from_calls: false, ahead: false, names: HashSet::new(), clash: None }
+        Missing { libraries, failures, drop_all, found: Vec::new(), given: HashMap::new(), from_calls: false, ahead: false, regiven: HashSet::new(), own: HashSet::new(), names: HashSet::new(), clash: None }
     }
 
     pub fn program(&mut self, body: &mut Vec<Stmt>) {
         self.from_calls = expects_from_calls(body);
-        self.scope(body, true);
+        self.scope(body, None);
     }
 
-    fn scope(&mut self, body: &mut Vec<Stmt>, module: bool) {
+    /// The module, or a function with these parameters
+    fn scope(&mut self, body: &mut Vec<Stmt>, args: Option<&ast::Arguments>) {
+        let module = args.is_none();
         let mut trial = body.clone();
         let was = std::mem::replace(&mut self.ahead, true);
         let empty = Scope { module, left: Look::default() };
@@ -385,15 +423,54 @@ impl<'a> Missing<'a> {
         let scope = Scope { module, left: Look::at(&trial) };
         if module {
             self.given = scope.left.binds.clone();
+            let mut own = HashSet::new();
+            self.taken(&mut trial, &mut own, true);
+            self.own = own;
         }
         self.block(body, caught, &scope);
+        let mut own: HashSet<String> = args.into_iter().flat_map(every_arg).map(|a| a.arg.to_string()).collect();
+        own.extend(scope.left.declared.iter().flat_map(declares).filter(|n| !module && self.own.contains(*n)).map(str::to_string));
+        self.taken(body, &mut own, false);
+    }
+
+    /// Notes what these statements give a value other than by an import. A
+    /// library's name that comes after such a value would not be seen
+    fn taken(&mut self, body: &mut Vec<Stmt>, own: &mut HashSet<String>, module: bool) {
+        for s in body {
+            let binds = Look::at(std::slice::from_ref(s)).binds;
+            let mut imported = HashSet::new();
+            match s {
+                Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    let mut names: Vec<&String> = binds.keys().filter(|n| own.contains(*n) && !module).collect();
+                    names.sort();
+                    if let Some(name) = names.first().filter(|_| self.clash.is_none()) {
+                        self.clash = Some((s.range().start().into(), format!("{name} is given a value here and then, by an import, another")));
+                    }
+                    continue;
+                }
+                Stmt::If(x) if matches!(&*x.test, Expr::Constant(c) if c.value == ast::Constant::Bool(false)) => {
+                    self.taken(&mut x.orelse, own, module);
+                    continue;
+                }
+                Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {}
+                _ => each_block(s, false, &mut |b, _| {
+                    imported_in(b, &mut imported);
+                    self.taken(b, own, module);
+                }),
+            }
+            own.extend(binds.into_keys().filter(|n| !imported.contains(n)));
+        }
     }
 
     fn block(&mut self, body: &mut Vec<Stmt>, caught: bool, scope: &Scope) {
         for i in 0..body.len() {
             if let Some((before, failed, failure)) = Some(&body[i]).filter(|_| caught).and_then(|s| self.failing(s)) {
                 let tail = body.split_off(i + 1);
-                body.pop();
+                let whole = body.pop();
+                let hides = |s: &Stmt| Look::at(std::slice::from_ref(s)).binds.keys().any(|n| scope.left.binds.contains_key(n));
+                // what nothing may need is left out too, if it hides nothing
+                let left_out = self.drop_all && before.as_ref().is_some_and(|s| matches!(s, Stmt::ImportFrom(_)) && (self.ahead || !hides(s)));
+                let (before, failed) = if left_out { (None, whole.unwrap_or(failed)) } else { (before, failed) };
                 body.extend(before);
                 self.leave(body, &failed, &failure, tail, scope);
                 return;
@@ -403,12 +480,16 @@ impl<'a> Missing<'a> {
     }
 
     fn inside(&mut self, s: &mut Stmt, caught: bool, scope: &Scope) {
+        let around = self.regiven.clone();
         if let Stmt::Try(x) = s {
             self.settle(x);
+            for ast::ExceptHandler::ExceptHandler(h) in x.handlers.iter().filter(|h| catches(h)) {
+                self.regiven.extend(Look::at(&h.body).binds.into_keys());
+            }
         }
         match s {
-            Stmt::FunctionDef(x) if !self.ahead => self.scope(&mut x.body, false),
-            Stmt::AsyncFunctionDef(x) if !self.ahead => self.scope(&mut x.body, false),
+            Stmt::FunctionDef(x) if !self.ahead => self.scope(&mut x.body, Some(&x.args)),
+            Stmt::AsyncFunctionDef(x) if !self.ahead => self.scope(&mut x.body, Some(&x.args)),
             Stmt::ClassDef(x) => self.block(&mut x.body, caught, scope),
             // only for annotations, which then say nothing
             Stmt::If(x) if dotted(&x.test).is_some_and(|n| matches!(n.as_str(), "TYPE_CHECKING" | "typing.TYPE_CHECKING")) => {
@@ -423,32 +504,24 @@ impl<'a> Missing<'a> {
             }
             _ => each_block(s, caught, &mut |b, c| self.block(b, c, scope)),
         }
+        self.regiven = around;
     }
 
     /// `except ImportError: json = None` after an import that works never runs,
     /// so the name is the library's and nothing else
     fn settle(&mut self, x: &mut ast::StmtTry) {
-        let (imports, others): (Vec<&Stmt>, Vec<&Stmt>) = x.body.iter().partition(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)));
+        let imports: Vec<&Stmt> = x.body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_))).collect();
         if imports.is_empty() || imports.iter().any(|s| self.failing(s).is_some()) {
             return;
         }
-        let names: HashSet<String> = imports.iter().flat_map(|s| Look::at(std::slice::from_ref(*s)).binds.into_keys()).collect();
-        let quiet = others.iter().all(|s| match s {
-            Stmt::Pass(_) => true,
-            Stmt::Assign(a) => matches!(*a.value, Expr::Constant(_)) && a.targets.iter().all(|t| matches!(t, Expr::Name(_))),
-            Stmt::Expr(e) => matches!(*e.value, Expr::Constant(_)),
-            _ => false,
-        });
+        let found: Vec<(bool, TextRange)> = fallbacks(x, true, &[]).into_iter().map(|(never, s)| (never, s.range())).collect();
+        if let Some((_, range)) = found.iter().find(|(never, _)| !never) {
+            // something else in the `try` may get here
+            self.clash = Some((range.start().into(), "a library's name given another value where the import worked".to_string()));
+            return;
+        }
         for ast::ExceptHandler::ExceptHandler(h) in &mut x.handlers {
-            let again = |s: &Stmt| Look::at(std::slice::from_ref(s)).binds.keys().any(|n| names.contains(n));
-            if !quiet {
-                // something else in the `try` may get here
-                if let Some(s) = h.body.iter().find(|s| again(s)) {
-                    self.clash = Some((s.range().start().into(), "a library's name given another value where the import worked".to_string()));
-                }
-                continue;
-            }
-            h.body.retain(|s| !again(s));
+            h.body.retain(|s| !found.iter().any(|(_, range)| *range == s.range()));
             if h.body.is_empty() {
                 h.body.push(Stmt::Pass(ast::StmtPass { range: h.range }));
             }
@@ -525,8 +598,14 @@ impl<'a> Missing<'a> {
             Stmt::ImportFrom(x) if x.level.as_ref().is_some_and(|l| l.to_u32() > 0) => Some((None, s.clone(), Failure::no_parent())),
             Stmt::ImportFrom(x) => {
                 let module = x.module.as_ref()?.as_str();
-                let known = module.strip_prefix(FAILED).and_then(|n| self.failures.get(n.parse::<usize>().ok()?)).cloned();
-                Some((None, s.clone(), known.or_else(|| missing_from(module, x.names.iter().map(|a| a.name.as_str()), self.libraries))?))
+                if let Some(known) = module.strip_prefix(FAILED).and_then(|n| self.failures.get(n.parse::<usize>().ok()?)) {
+                    return Some((None, s.clone(), known.clone()));
+                }
+                let (at, what) = failing_name(module, &x.names, self.libraries)?;
+                // those before it are there, unless a handler sees to them
+                let (first, rest): (Vec<_>, Vec<_>) = x.names.iter().cloned().enumerate().partition(|(i, a)| *i < at && !self.regiven.contains(a.asname.as_ref().unwrap_or(&a.name).as_str()));
+                let some = |names: Vec<(usize, ast::Alias)>| Stmt::ImportFrom(ast::StmtImportFrom { range: x.range, module: x.module.clone(), names: names.into_iter().map(|n| n.1).collect(), level: x.level });
+                Some(((!first.is_empty()).then(|| some(first)), some(rest), what))
             }
             _ => None,
         }
@@ -540,6 +619,22 @@ fn undone(s: &Stmt, look: &Look, scope: &Scope) -> bool {
         Stmt::Import(_) | Stmt::ImportFrom(_) => !scope.module || look.binds.keys().any(|n| scope.left.binds.contains_key(n)),
         Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => true,
         _ => false,
+    }
+}
+
+fn every_arg(args: &ast::Arguments) -> impl Iterator<Item = &ast::Arg> {
+    let plain = args.posonlyargs.iter().chain(&args.args).chain(&args.kwonlyargs).map(|a| &a.def);
+    plain.chain(args.vararg.as_deref()).chain(args.kwarg.as_deref())
+}
+
+/// The names that the `import` statements in this block and those inside it give
+fn imported_in(body: &mut Vec<Stmt>, out: &mut HashSet<String>) {
+    for s in body {
+        if matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)) {
+            out.extend(Look::at(std::slice::from_ref(s)).binds.into_keys());
+        } else {
+            each_block(s, false, &mut |b, _| imported_in(b, out));
+        }
     }
 }
 

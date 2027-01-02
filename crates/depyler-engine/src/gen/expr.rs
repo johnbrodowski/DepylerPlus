@@ -223,6 +223,10 @@ impl Gen {
                     None => Ok(made),
                 }
             }
+            Expr::Subscript(s) if self.environ_read(&s.value).is_some() => {
+                let key = self.as_type(&s.slice, &Ty::Str)?;
+                Ok(E::atom(self.up(&format!("py::files::environ_at({})", key.by_ref())), Ty::Str))
+            }
             Expr::Subscript(s) => {
                 let made = self.subscript(s)?;
                 match self.narrow_path(e) {
@@ -400,10 +404,14 @@ impl Gen {
                 let ty = self.t.join(&l.ty, &r.ty);
                 Ok(E::atom(format!("{}.merged(&{})", l.head(), r.head()), self.t.fresh(&ty)))
             }
+            (Ty::Native("posix path"), Ty::Str) if op == "/" => Ok(E::atom(format!("{}.join({})", l.head(), r.by_ref()), lt)),
             (Ty::Native("path"), Ty::Str | Ty::Native("path")) if op == "/" => {
                 Ok(E::atom(format!("{}.join({})", l.head(), r.by_ref()), lt))
             }
-            _ => self.no(offset, format!("{} {op} {}", self.show(&lt), self.show(&rt))),
+            _ => match self.date_op(op, &l, &r)? {
+                Some(made) => Ok(made),
+                None => self.no(offset, format!("{} {op} {}", self.show(&lt), self.show(&rt))),
+            },
         }
     }
 
@@ -495,6 +503,7 @@ impl Gen {
                 self.dyn_calls.insert(asked.to_string());
                 E::atom(self.up(&format!("{}.{method}()", e.head())), Ty::Any)
             }
+            (UnaryOp::USub, Ty::Native("timedelta")) => E::atom(self.up(&format!("{}.negated()", e.head())), ty),
             (UnaryOp::USub, Ty::Ext(_)) => E::low(format!("-{}", e.own()), ty),
             (UnaryOp::UAdd, Ty::Int | Ty::Float) => e,
             (UnaryOp::UAdd, Ty::Bool) => E::low(format!("({} as i64)", e.head()), Ty::Int),
@@ -899,7 +908,10 @@ impl Gen {
         if let Some(elts) = shown.filter(|x| !x.iter().any(|e| matches!(e, Expr::Starred(_)))) {
             return self.one_of(l, elts);
         }
-        let r = self.value(right)?;
+        let r = match self.environ_read(right) {
+            Some(all) => all,
+            None => self.value(right)?,
+        };
         let r = self.unopt(r);
         let r = self.as_sequence(r);
         let seen = self.t.see(&r.ty);
@@ -1527,7 +1539,8 @@ impl Gen {
             };
             return Ok(E::atom(format!("py::Tup::new(Vec::<{}>::new())", self.rust(&part)), Ty::VTuple(Box::new(part))));
         }
-        if elts.iter().any(|e| matches!(e, Expr::Starred(_))) || matches!(seen, Ty::VTuple(_)) {
+        // the support code writes out tuples of up to 12 parts
+        if elts.len() > 12 || elts.iter().any(|e| matches!(e, Expr::Starred(_))) || matches!(seen, Ty::VTuple(_)) {
             let part = match &seen {
                 Ty::VTuple(t) => (**t).clone(),
                 _ => self.t.site(elts.as_ptr() as usize, 7),
@@ -1561,7 +1574,10 @@ impl Gen {
                     code.push(if spread { format!("d.put({k}, {v});") } else { format!("({k}, {v})") });
                 }
                 None => {
-                    let mut other = self.expr(v, &ty)?;
+                    let mut other = match self.environ_read(v) {
+                        Some(all) => all,
+                        None => self.expr(v, &ty)?,
+                    };
                     if self.t.may_count(&other.ty) {
                         other = E::atom(format!("py::Dict::collect({}.items())", other.head()), self.t.plain(&other.ty));
                     }

@@ -54,7 +54,7 @@ impl Gen {
         }
         // taken in full here and now, a generator expression is just a list
         self.drain = !lazy && matches!(e, Expr::GeneratorExp(_));
-        let made = self.value(e);
+        let made = self.environ_read(e).map_or_else(|| self.value(e), Ok);
         self.drain = false;
         let made = made?;
         self.header = lazy;
@@ -707,7 +707,10 @@ impl Gen {
                     Some(Expr::Dict(_)) => ty.clone(),
                     _ => Ty::Unknown,
                 };
-                let made = self.arg(a, &hint)?;
+                let made = match a.written().and_then(|e| self.environ_read(e)) {
+                    Some(all) => all,
+                    None => self.arg(a, &hint)?,
+                };
                 match self.t.see(&made.ty) {
                     Ty::Any => {
                         let read = self.up(&format!("py::dict_from(&{})", made.own()));
@@ -773,6 +776,12 @@ impl Gen {
     }
 
     /// The field a `getattr`-style call names
+    /// The library's module and the name `getattr(os, "name")` asks it for
+    fn module_attribute(&self, g: &Given) -> Option<(String, String)> {
+        let module = self.path(g.at.first()?.written()?).filter(|p| matches!(p.as_str(), "sys" | "os" | "time" | "string" | "datetime"))?;
+        Some((module, g.at.get(1)?.written().and_then(text)?.to_string()))
+    }
+
     fn named_field(&mut self, g: &Given) -> R<(E, usize, String)> {
         let obj = self.arg(g.need(0)?, &Ty::Unknown)?;
         let name = g.need(1)?.written().and_then(text).unwrap_or("").to_string();
@@ -856,6 +865,7 @@ impl Gen {
                 match self.full(&e.ty) {
                     Ty::Any => E::atom(self.up(&format!("({}).abs()", typed(&e))), Ty::Any),
                     Ty::Bool => E::atom(format!("({} as i64)", typed(&e)), Ty::Int),
+                    Ty::Native("timedelta") => E::atom(self.up(&format!("({}).size()", typed(&e))), e.ty),
                     _ => E::atom(format!("({}).abs()", typed(&e)), e.ty),
                 }
             }
@@ -926,6 +936,16 @@ impl Gen {
                     E::atom("true", Ty::Bool)
                 } else {
                     E::atom(format!("{}.is_set()", self.field_cell(&obj, owner, &name)), Ty::Bool)
+                }
+            }
+            "getattr" if self.module_attribute(&g).is_some() => {
+                let (module, name) = self.module_attribute(&g).unwrap_or_default();
+                // only a program packed into one file by a tool has these two
+                let absent = matches!((module.as_str(), name.as_str()), ("sys", "frozen" | "_MEIPASS"));
+                match (self.library_value(&format!("{module}.{name}")).filter(|_| !absent), g.at.get(2)) {
+                    (Some(made), _) => made?,
+                    (None, Some(d)) if absent => self.arg(d, want)?,
+                    _ => return self.no(g.offset, format!("getattr() for {module}.{name}")),
                 }
             }
             "getattr" => {

@@ -62,7 +62,10 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("match", "py::regex::Match"),
     ("regex", "py::regex::Pattern"),
     ("bytes regex", "py::regex::BytesPattern"),
-    ("datetime", "py::extra::DateTime"),
+    ("datetime", "py::dates::DateTime"),
+    ("timedelta", "py::dates::Delta"),
+    ("timezone", "py::dates::Zone"),
+    ("struct_time", "py::dates::TimeTuple"),
     ("argparser", "py::argparse::ArgParser"),
     ("namespace", "py::argparse::Namespace"),
     ("csvwriter", "py::extra::CsvWriter"),
@@ -75,6 +78,11 @@ pub const NATIVES: &[(&str, &str)] = &[
     ("server", "py::server::Server"),
     ("stream", "py::server::Stream"),
     ("hash", "py::hashes::Hash"),
+    ("random", "py::chance::Random"),
+    ("posix path", "py::folders::PosixPath"),
+    ("temporary folder", "py::folders::TempFolder"),
+    ("finished program", "py::process::Completed"),
+    ("finished program in bytes", "py::process::Completed"),
 ];
 
 impl Ty {

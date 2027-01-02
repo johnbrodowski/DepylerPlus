@@ -7,13 +7,17 @@
 //! statement the converter cannot write stops the conversion instead of being
 //! lost.
 
-use crate::imports::{missing, missing_from, Failure, FAILED};
+use crate::imports::{catches, failing_name, fallbacks, missing, missing_from, Failure, FAILED};
 use crate::model::{comprehension, params, parts, targets, Body, Expr, Stmt, X};
 use crate::{line_of, Problem};
 use rustpython_parser::ast::{self, Constant, Ranged};
 use rustpython_parser::Parse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+mod lazy;
+mod loading;
+use loading::Replaced;
 
 /// Marks a renamed name; the digits after it are the module
 pub const MARK: &str = "__dp";
@@ -143,6 +147,10 @@ struct Import {
     aliases: Vec<Alias>,
     stars: Vec<usize>,
     star_external: bool,
+    /// For one that fails: what Python loads of the program before it does
+    tried: Vec<usize>,
+    /// Names it gives a variable of the function it is in
+    locals: HashSet<String>,
 }
 
 struct Module {
@@ -169,6 +177,8 @@ struct Module {
     caught: HashSet<usize>,
     /// All its names are known
     loaded: bool,
+    /// The module it puts in its own place: `sys.modules[__name__] = other`
+    instead: Option<usize>,
 }
 
 /// One thing a statement says that may have to be written differently
@@ -180,8 +190,12 @@ enum Use {
     /// The name in `def name` or `class name`
     Def { from: usize, name: String },
     /// An `import` inside a block or a function
-    Import { start: usize, end: usize, in_function: bool },
+    Import { start: usize, end: usize },
     Global { start: usize, end: usize, names: Vec<String> },
+    /// `getattr(module, "name", default)`, until `settle_look` sees which it is
+    Look { start: usize, end: usize, chain: Vec<(String, usize)>, local: Option<Raw>, name: String, default: Option<(usize, usize)> },
+    /// Such a call where the module has no such name: what stands before the default
+    Default { start: usize, end: usize },
     /// An annotation written as a string
     Quoted { start: usize, end: usize, text: String },
 }
@@ -270,6 +284,25 @@ fn defines(s: &'static Stmt, name: &str) -> bool {
     }
 }
 
+fn defines_class(s: &'static Stmt, name: &str) -> bool {
+    matches!(s, Stmt::ClassDef(c) if c.name.as_str() == name) || blocks(s).into_iter().flatten().any(|s| defines_class(s, name))
+}
+
+/// Whether the statement, when it is done, has given the name a value
+fn always(s: &'static Stmt, name: &str) -> bool {
+    let any = |body: Body| body.iter().any(|s| always(s, name));
+    match s {
+        Stmt::If(x) => any(&x.body) && any(&x.orelse),
+        Stmt::With(x) => any(&x.body),
+        Stmt::For(_) | Stmt::AsyncFor(_) | Stmt::While(_) | Stmt::Try(_) | Stmt::Match(_) | Stmt::AsyncWith(_) => false,
+        _ => {
+            let mut names = Vec::new();
+            bound(s, &mut names);
+            names.iter().any(|n| n == name)
+        }
+    }
+}
+
 /// The names `:=` gives a value
 fn walrus(e: X, out: &mut Vec<String>) {
     if let Expr::NamedExpr(x) = e {
@@ -302,6 +335,63 @@ fn imports_in(body: Body, out: &mut Vec<&'static Stmt>) {
     }
 }
 
+/// Every function, wherever it is
+fn functions_in(body: Body, out: &mut Vec<(&'static ast::Arguments, Body)>) {
+    for s in body {
+        match s {
+            Stmt::FunctionDef(f) => {
+                out.push((&f.args, &f.body));
+                functions_in(&f.body, out);
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                out.push((&f.args, &f.body));
+                functions_in(&f.body, out);
+            }
+            Stmt::ClassDef(c) => functions_in(&c.body, out),
+            _ => blocks(s).into_iter().for_each(|b| functions_in(b, out)),
+        }
+    }
+}
+
+/// Every `try` statement, wherever it is
+fn tries_in(body: Body, out: &mut Vec<&'static ast::StmtTry>) {
+    for s in body {
+        match s {
+            Stmt::FunctionDef(f) => tries_in(&f.body, out),
+            Stmt::AsyncFunctionDef(f) => tries_in(&f.body, out),
+            Stmt::ClassDef(c) => tries_in(&c.body, out),
+            _ => {
+                if let Stmt::Try(x) = s {
+                    out.push(x);
+                }
+                blocks(s).into_iter().for_each(|b| tries_in(b, out));
+            }
+        }
+    }
+}
+
+/// Where a module may raise an `ImportError` of its own making
+fn raises_import_error(source: &str, body: Body) -> Option<usize> {
+    let named = |e: &Expr| source.get(start_of(e)..end_of(e)).is_none_or(|t| t.contains("ImportError") || t.contains("ModuleNotFoundError"));
+    body.iter().find_map(|s| match s {
+        Stmt::Raise(x) => x.exc.as_deref().filter(|e| named(e)).map(|_| start_of(s)),
+        Stmt::FunctionDef(f) => raises_import_error(source, &f.body),
+        Stmt::AsyncFunctionDef(f) => raises_import_error(source, &f.body),
+        Stmt::ClassDef(c) => c.bases.iter().any(named).then(|| start_of(s)).or_else(|| raises_import_error(source, &c.body)),
+        Stmt::Try(x) => {
+            let mut imports = Vec::new();
+            local_imports(&x.body, &mut imports);
+            let again = |h: &'static ast::ExceptHandler| {
+                let ast::ExceptHandler::ExceptHandler(h) = h;
+                h.body.iter().any(|s| matches!(s, Stmt::Raise(r) if r.exc.as_deref().is_none_or(|e| matches!(e, Expr::Name(_)))))
+            };
+            let again = !imports.is_empty() && x.handlers.iter().any(again);
+            again.then(|| start_of(s)).or_else(|| blocks(s).into_iter().find_map(|b| raises_import_error(source, b)))
+        }
+        _ => blocks(s).into_iter().find_map(|b| raises_import_error(source, b)),
+    })
+}
+
 fn literal_names(e: &Expr) -> Option<Vec<String>> {
     let items = match e {
         Expr::List(x) => &x.elts,
@@ -326,6 +416,106 @@ struct Linker {
     lacks_own: bool,
     modules: Vec<Module>,
     ids: HashMap<String, usize>,
+    /// The `try` statements whose fallback was left out: the module, where
+    /// the body starts and ends
+    settled: Vec<(usize, usize, usize)>,
+    replaced: Vec<Replaced>,
+    /// Variables of functions that an import gives a value: nothing else in
+    /// the joined program may be called that
+    variables: HashSet<String>,
+    /// The imports that run code of the program's before they fail
+    noisy: HashSet<(usize, usize)>,
+}
+
+/// The name a module puts in its own place with its last line,
+/// `sys.modules[__name__] = name`, and where
+fn gives_way(body: Body) -> Option<(String, usize)> {
+    let last = body.last()?;
+    let Stmt::Assign(a) = last else { return None };
+    let [Expr::Subscript(x)] = a.targets.as_slice() else { return None };
+    let Expr::Attribute(modules) = &*x.value else { return None };
+    let system = crate::model::name_of(&modules.value)?;
+    let sys = |s: &Stmt| matches!(s, Stmt::Import(x) if x.names.iter().any(|n| n.name.as_str() == "sys" && n.asname.as_ref().unwrap_or(&n.name).as_str() == system));
+    let mine = modules.attr.as_str() == "modules" && crate::model::name_of(&x.slice) == Some("__name__") && body.iter().any(sys);
+    Some((crate::model::name_of(&a.value)?.to_string(), start_of(last))).filter(|_| mine)
+}
+
+/// The import by which the module's `__getattr__` finds `name`, where it is
+/// `if name == "x": from m import x; return x`
+fn made_on_asking(body: Body, name: &str) -> Option<&'static Stmt> {
+    let f = body.iter().find_map(|s| match s {
+        Stmt::FunctionDef(f) if f.name.as_str() == "__getattr__" => Some(f),
+        _ => None,
+    })?;
+    let asked = f.args.args.first()?.def.arg.as_str();
+    for s in &f.body {
+        let Stmt::If(x) = s else {
+            // a description does nothing
+            if matches!(s, Stmt::Expr(e) if matches!(&*e.value, Expr::Constant(_))) {
+                continue;
+            }
+            return None;
+        };
+        let Expr::Compare(test) = &*x.test else { return None };
+        let [Expr::Constant(c)] = test.comparators.as_slice() else { return None };
+        let ast::Constant::Str(wanted) = &c.value else { return None };
+        if crate::model::name_of(&test.left) != Some(asked) || !matches!(test.ops.as_slice(), [ast::CmpOp::Eq]) || !x.orelse.is_empty() {
+            return None;
+        }
+        if wanted == name {
+            let [import @ Stmt::ImportFrom(_), Stmt::Return(back)] = x.body.as_slice() else { return None };
+            return back.value.as_deref().and_then(crate::model::name_of).filter(|n| *n == name).map(|_| import);
+        }
+    }
+    None
+}
+
+/// `x = importlib.import_module("m")` written as the import it is, with every
+/// line where it was
+fn as_imports(source: &str, body: Body) -> Option<String> {
+    let mut direct = None;
+    let mut whole = None;
+    for s in body {
+        match s {
+            Stmt::Import(x) => whole = x.names.iter().find(|a| a.name.as_str() == "importlib").map(|a| a.asname.as_ref().unwrap_or(&a.name).to_string()).or(whole),
+            Stmt::ImportFrom(x) if x.module.as_ref().is_some_and(|m| m.as_str() == "importlib") => {
+                direct = x.names.iter().find(|a| a.name.as_str() == "import_module").map(|a| a.asname.as_ref().unwrap_or(&a.name).to_string()).or(direct);
+            }
+            _ => {}
+        }
+    }
+    let asks = |e: &Expr| match e {
+        Expr::Name(n) => direct.as_deref() == Some(n.id.as_str()),
+        Expr::Attribute(a) => a.attr.as_str() == "import_module" && crate::model::name_of(&a.value).is_some_and(|n| whole.as_deref() == Some(n)),
+        _ => false,
+    };
+    let mut out = source.to_string();
+    let mut work: Vec<Body> = vec![body];
+    while let Some(block) = work.pop() {
+        for s in block {
+            work.extend(blocks(s));
+            match s {
+                Stmt::FunctionDef(f) => work.push(&f.body),
+                Stmt::AsyncFunctionDef(f) => work.push(&f.body),
+                _ => {}
+            }
+            let Stmt::Assign(a) = s else { continue };
+            let ([Expr::Name(to)], Expr::Call(call)) = (a.targets.as_slice(), &*a.value) else { continue };
+            let ([Expr::Constant(c)], true) = (call.args.as_slice(), call.keywords.is_empty() && asks(&call.func)) else { continue };
+            let ast::Constant::Str(name) = &c.value else { continue };
+            if name.is_empty() || !name.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+                continue;
+            }
+            let (from, to_end) = (start_of(s), end_of(s));
+            let text = format!("import {name} as {}", to.id);
+            let old = &source[from..to_end];
+            if text.len() > old.len() || old.contains('\n') {
+                continue;
+            }
+            out.replace_range(from..to_end, &format!("{text}{}", " ".repeat(old.len() - text.len())));
+        }
+    }
+    (out != source).then_some(out)
 }
 
 /// The module being loaded failed: say which file
@@ -406,15 +596,33 @@ impl Linker {
     }
 
     fn load_text(&mut self, name: &str, label: String, source: &str, package: bool) -> Result<usize, Problem> {
-        let source: &'static str = Box::leak(source.trim_start_matches('\u{feff}').to_string().into_boxed_str());
-        let tree = ast::Suite::parse(source, "<module>").map_err(|e| at_file(&label, line_of(source, e.offset.into()), e.error.to_string()))?;
-        let body: Body = Box::leak(tree.into_boxed_slice());
+        let parsed = |source: String| -> Result<(&'static str, Body), Problem> {
+            let source: &'static str = Box::leak(source.into_boxed_str());
+            let tree = ast::Suite::parse(source, "<module>").map_err(|e| at_file(&label, line_of(source, e.offset.into()), e.error.to_string()))?;
+            Ok((source, Box::leak(tree.into_boxed_slice())))
+        };
+        let (mut source, mut body) = parsed(source.trim_start_matches('\u{feff}').to_string())?;
+        if let Some(plain) = as_imports(source, body) {
+            (source, body) = parsed(plain)?;
+        }
         let id = self.modules.len();
         let mut changing = HashSet::new();
         declared_global(body, &mut changing);
         let names = changing.iter().map(|n| (n.clone(), Raw::Own)).collect();
-        self.modules.push(Module { name: name.to_string(), label, source, body, package, names, all: None, binds: HashMap::new(), changing, imports: HashMap::new(), copies: HashSet::new(), starred: HashSet::new(), all_unknown: false, caught: crate::imports::caught(body), loaded: false });
+        self.modules.push(Module { name: name.to_string(), label: label.clone(), source, body, package, names, all: None, binds: HashMap::new(), changing, imports: HashMap::new(), copies: HashSet::new(), starred: HashSet::new(), all_unknown: false, caught: crate::imports::caught(body), loaded: false, instead: None });
         self.ids.insert(name.to_string(), id);
+        if let Some(settled) = self.settle(id)? {
+            (source, body) = parsed(settled)?;
+            let module = &mut self.modules[id];
+            (module.source, module.body, module.caught) = (source, body, crate::imports::caught(body));
+        }
+        // the line itself has nothing left to do in the joined program
+        let other = gives_way(body).filter(|_| id != 0 && !package);
+        if let (Some(_), Some(last)) = (&other, body.last()) {
+            let (from, to) = (start_of(last), end_of(last));
+            (source, body) = parsed(format!("{}pass{}{}", &source[..from], " ".repeat(to - from - 4), &source[to..]))?;
+            (self.modules[id].source, self.modules[id].body) = (source, body);
+        }
         let mut sets: HashMap<String, usize> = HashMap::new();
         for (i, s) in body.iter().enumerate() {
             self.bind(id, i, s, &mut sets)?;
@@ -424,15 +632,8 @@ impl Linker {
                 self.modules[id].changing.insert(name);
             }
         }
-        // a function or class cannot also be a variable holding an import
-        let module = &self.modules[id];
-        for name in &module.copies {
-            let at = module.binds.get(name).into_iter().flatten().find(|i| defines(&module.body[**i], name));
-            if let Some(i) = at {
-                let line = line_of(module.source, start_of(&module.body[*i]) as u32);
-                return Err(at_file(&module.label, line, format!("{name} is both imported and defined here")));
-            }
-        }
+        self.replaced(id)?;
+        self.stars_there(id)?;
         // the imports inside functions and classes
         let mut inner = Vec::new();
         imports_in(body, &mut inner);
@@ -442,8 +643,255 @@ impl Linker {
                 self.modules[id].imports.insert(start_of(s), import);
             }
         }
+        self.not_defined(id)?;
+        if let Some((name, line)) = other {
+            let Some(Raw::Module(x)) = self.modules[id].names.get(&name) else {
+                return Err(at_file(&label, line_of(source, line as u32), format!("putting {name}, which is not one of the program's modules, in this module's place")));
+            };
+            self.modules[id].instead = Some(*x);
+        }
         self.modules[id].loaded = true;
         Ok(id)
+    }
+
+    /// A function or class cannot also be a variable holding an import
+    fn not_defined(&self, m: usize) -> Result<(), Problem> {
+        let module = &self.modules[m];
+        for name in &module.copies {
+            let at = module.binds.get(name).into_iter().flatten().find(|i| defines(&module.body[**i], name));
+            if let Some(i) = at {
+                return Err(self.problem(m, start_of(&module.body[*i]), format!("{name} is both imported and defined here")));
+            }
+        }
+        Ok(())
+    }
+
+    /// What `import *` gives beside another meaning of the same name has to be
+    /// there when it runs
+    fn stars_there(&self, m: usize) -> Result<(), Problem> {
+        let module = &self.modules[m];
+        for (at, import) in &module.imports {
+            for &x in &import.stars {
+                let from = &self.modules[x];
+                let given = self.exports(x);
+                let other = |name: &String| {
+                    let this = self.origin(&Raw::From(x, name.clone()));
+                    let differs = |i: &Import| i.aliases.iter().any(|a| a.bind == *name && self.origin(&a.target) != this) || i.stars.iter().any(|y| *y != x && self.exports(*y).contains(name) && self.origin(&Raw::From(*y, name.clone())) != this);
+                    !self.replaced.iter().any(|r| r.module == m && r.name == *name) && (module.binds.contains_key(name) || module.imports.values().any(differs))
+                };
+                if let Some(name) = given.iter().find(|n| other(n) && !self.surely(x, n, 0)) {
+                    return Err(self.problem(m, *at, format!("`import *` from {}, which may not have {name} then", from.name)));
+                }
+                // a package has the modules loaded from it too
+                let inside = format!("{}.", from.name);
+                let parts = self.ids.iter().filter_map(|(n, id)| Some((n.strip_prefix(&inside)?, *id))).filter(|(n, _)| !n.contains('.') && !n.starts_with('_'));
+                let before = |n: &str| {
+                    let bound = module.binds.get(n).into_iter().flatten().any(|i| start_of(&module.body[*i]) < *at);
+                    bound || module.changing.contains(n) || module.imports.iter().any(|(a, i)| a < at && i.aliases.iter().any(|a| a.bind == n))
+                };
+                let hidden = |n: &str, id: usize| from.all.is_none() && !from.names.contains_key(n) && before(n) && !matches!(module.names.get(n), Some(Raw::Module(y)) if *y == id);
+                if let Some((name, _)) = parts.into_iter().find(|(n, id)| hidden(n, *id)) {
+                    return Err(self.problem(m, *at, format!("`import *` from {}, which has a module {name} too", from.name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the name is there, whichever way the module went as it loaded
+    fn surely(&self, m: usize, name: &str, depth: usize) -> bool {
+        depth < 40 && self.modules[m].body.iter().any(|s| self.surely_gives(m, s, name, depth))
+    }
+
+    fn surely_gives(&self, m: usize, s: &'static Stmt, name: &str, depth: usize) -> bool {
+        let any = |body: Body| body.iter().any(|s| self.surely_gives(m, s, name, depth));
+        match s {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => self.modules[m].imports.get(&start_of(s)).is_some_and(|i| {
+                let there = |a: &Alias| a.bind == name && !matches!(&a.target, Raw::External(spec) if spec.starts_with(FAILED_NAME));
+                i.aliases.iter().any(there) || i.stars.iter().any(|x| self.exports(*x).iter().any(|n| n == name) && self.surely(*x, name, depth + 1))
+            }),
+            Stmt::If(x) => any(&x.body) && any(&x.orelse),
+            Stmt::With(x) => any(&x.body) || always(s, name),
+            Stmt::Try(x) => {
+                let handled = |h: &'static ast::ExceptHandler| {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    any(&h.body) || matches!(h.body.last(), Some(Stmt::Raise(_)))
+                };
+                any(&x.finalbody) || (any(&x.body) || any(&x.orelse)) && x.handlers.iter().all(handled)
+            }
+            _ => always(s, name),
+        }
+    }
+
+    /// See to the imports in functions, when all modules are known in full
+    fn inner_imports(&mut self) -> Result<(), Problem> {
+        for m in 0..self.modules.len() {
+            let mut functions = Vec::new();
+            functions_in(self.modules[m].body, &mut functions);
+            for (args, body) in functions {
+                self.function_imports(m, args, body)?;
+            }
+            self.not_defined(m)?;
+        }
+        Ok(())
+    }
+
+    /// What the imports in a function give a name that is not only theirs: a
+    /// name of the module, or a variable that gets other values too
+    fn function_imports(&mut self, m: usize, args: &'static ast::Arguments, body: Body) -> Result<(), Problem> {
+        let mut imports = Vec::new();
+        local_imports(body, &mut imports);
+        let mut global = HashSet::new();
+        declared_here(body, &mut global);
+        let mut names: Vec<String> = params(args).into_iter().map(|p| p.name).collect();
+        body.iter().for_each(|s| bound(s, &mut names));
+        let given: Vec<(usize, Alias)> = imports.iter().flat_map(|s| self.modules[m].imports.get(&start_of(*s)).into_iter().flat_map(|i| &i.aliases).map(|a| (start_of(*s), a.clone()))).collect();
+        for (at, a) in &given {
+            let other = || given.iter().any(|(_, b)| b.bind == a.bind && self.origin(&b.target) != self.origin(&a.target));
+            let whole = global.contains(&a.bind);
+            if a.bind.is_empty() || matches!(a.target, Raw::External(_)) || !whole && !names.contains(&a.bind) && !other() {
+                continue;
+            }
+            let module = &self.modules[m];
+            let line = line_of(module.source, *at as u32);
+            let value = matches!(&a.target, Raw::From(x, n) if matches!(self.member(*x, n, 0), Some(Found::Own(..))));
+            if !value {
+                return Err(at_file(&module.label, line, format!("{} means one thing and then, after an import, another", a.bind)));
+            }
+            // a class cannot be a variable of the function
+            if !whole && body.iter().any(|s| defines_class(s, &a.bind)) {
+                return Err(at_file(&module.label, line, format!("{} is both imported and defined here", a.bind)));
+            }
+            if whole {
+                self.modules[m].copies.insert(a.bind.clone());
+            } else {
+                self.variables.insert(a.bind.clone());
+                if let Some(import) = self.modules[m].imports.get_mut(at) {
+                    import.locals.insert(a.bind.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The source without the fallbacks for imports that work:
+    /// `except ImportError: def name(): ...` never runs, and the name is what
+    /// was imported. Everything else stays where it is. `None` if there are none
+    fn settle(&mut self, m: usize) -> Result<Option<String>, Problem> {
+        let body = self.modules[m].body;
+        let mut tries = Vec::new();
+        tries_in(body, &mut tries);
+        let stars = |t: &ast::StmtTry| t.body.iter().any(|s| matches!(s, Stmt::ImportFrom(x) if x.names.iter().any(|a| a.name.as_str() == "*")));
+        tries.retain(|t| stars(t) || !fallbacks(t, true, &[]).is_empty());
+        let Some(last) = tries.iter().map(|t| start_of(*t)).max() else { return Ok(None) };
+        // in the order Python loads them
+        for s in body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)) && start_of(*s) < last) {
+            self.import(m, s)?;
+        }
+        let mut source = self.modules[m].source.to_string();
+        for t in tries {
+            let mut calm = true;
+            let mut works = true;
+            let mut starred = Vec::new();
+            for s in t.body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_))) {
+                let listed = match s {
+                    Stmt::Import(x) => x.names.iter().any(|a| !self.own_module(a.name.as_str()).0 && missing(a.name.as_str(), self.libraries.as_deref()).is_some()),
+                    _ => false,
+                };
+                works = works && !listed && self.failing(m, s)?.is_none();
+                if !works {
+                    break;
+                }
+                let import = self.import(m, s)?;
+                // what one that is still loading has is not known yet
+                works &= import.stars.iter().all(|x| self.modules[*x].loaded);
+                starred.extend(import.stars.iter().flat_map(|x| self.exports(*x)));
+                for a in &import.aliases {
+                    works &= !matches!(&a.target, Raw::From(x, _) if !self.modules[*x].loaded);
+                    calm &= a.loads.iter().all(|x| self.quiet(*x, &mut HashSet::new()));
+                }
+            }
+            if works {
+                self.settled.extend(t.body.first().zip(t.body.last()).map(|(a, b)| (m, start_of(a), end_of(b))));
+            }
+            for (_, s) in fallbacks(t, calm, &starred).into_iter().filter(|(never, _)| *never && works) {
+                let decorator = match s {
+                    Stmt::FunctionDef(f) => f.decorator_list.first(),
+                    Stmt::AsyncFunctionDef(f) => f.decorator_list.first(),
+                    Stmt::ClassDef(c) => c.decorator_list.first(),
+                    _ => None,
+                };
+                let from = decorator.and_then(|d| source[..start_of(d)].rfind('@')).map_or(start_of(s), |at| at.min(start_of(s)));
+                let after = source[end_of(s)..].trim_start_matches([' ', '\t']).starts_with(';');
+                // what follows on its last line would start with a space
+                if after && source[from..end_of(s)].contains('\n') {
+                    continue;
+                }
+                // it may be inside another that is gone already
+                if source[from..end_of(s)] != self.modules[m].source[from..end_of(s)] {
+                    continue;
+                }
+                // the lines and places of all the rest stay the same
+                let kept = if end_of(s) - from < 4 { "0" } else { "pass" };
+                let gone: String = source[from..end_of(s)].bytes().skip(kept.len()).map(|b| if b == b'\n' { '\n' } else { ' ' }).collect();
+                source.replace_range(from..end_of(s), &format!("{kept}{gone}"));
+            }
+        }
+        Ok((source != self.modules[m].source).then_some(source))
+    }
+
+    /// A name that an `import` gives and a later statement replaces: the
+    /// module's name is what that statement makes it. That nothing which runs
+    /// before it uses what was imported is checked when all is loaded. A value
+    /// that is used on the way is a copy, like any the module changes
+    fn replaced(&mut self, m: usize) -> Result<(), Problem> {
+        let module = &self.modules[m];
+        let starred = module.starred.iter().filter(|n| module.binds.contains_key(*n) && !module.copies.contains(*n));
+        let mut names: Vec<(String, bool)> = module.copies.iter().map(|n| (n.clone(), false)).chain(starred.map(|n| (n.clone(), true))).collect();
+        names.sort();
+        let mut global = HashSet::new();
+        declared_global(module.body, &mut global);
+        for (name, star) in names {
+            let found = if global.contains(&name) { None } else { self.replaces(m, &name, star) };
+            if let Some((from, to)) = found {
+                self.replaced.push(Replaced { module: m, name: name.clone(), from, to });
+                if !star {
+                    self.modules[m].copies.remove(&name);
+                    self.modules[m].changing.remove(&name);
+                }
+            } else if star {
+                let module = &self.modules[m];
+                let stars = module.imports.values().flat_map(|i| &i.stars).filter(|x| self.exports(**x).contains(&name));
+                if !stars.into_iter().all(|x| matches!(self.member(*x, &name, 0), Some(Found::Own(..)))) {
+                    let line = module.binds[&name].first().map_or(1, |i| line_of(module.source, start_of(&module.body[*i]) as u32));
+                    return Err(at_file(&module.label, line, format!("{name} means one thing and then, after an import, another")));
+                }
+                self.modules[m].copies.insert(name.clone());
+                self.modules[m].changing.insert(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Which statement imports the name and which one surely replaces it
+    fn replaces(&self, m: usize, name: &str, star: bool) -> Option<(usize, usize)> {
+        let module = &self.modules[m];
+        let binds = module.binds.get(name)?;
+        let to = *binds.first()?;
+        let from: Vec<usize> = (0..module.body.len()).filter(|i| module.imports.get(&start_of(&module.body[*i])).is_some_and(|x| self.gives(x, name))).collect();
+        let everywhere = module.imports.values().filter(|i| self.gives(i, name)).count();
+        let s = &module.body[to];
+        let made = defines(s, name);
+        let first = *from.first()?;
+        let text = |from: usize, to: usize| module.source.get(from..to).unwrap_or(name).contains(name);
+        let unused = match s {
+            _ if made => true,
+            Stmt::Assign(a) => !text(end_of(&module.body[first]), start_of(s)) && !text(start_of(&*a.value), end_of(&*a.value)),
+            Stmt::AnnAssign(a) => !text(end_of(&module.body[first]), start_of(s)) && a.value.as_deref().is_some_and(|v| !text(start_of(v), end_of(v))),
+            _ => false,
+        };
+        let fits = star || made && binds.len() == 1;
+        (fits && unused && always(s, name) && everywhere == from.len() && from.iter().all(|i| *i < to)).then_some((first, to))
     }
 
     /// What one top-level statement gives the module's names
@@ -497,7 +945,9 @@ impl Linker {
             Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {}
             _ => {
                 for block in blocks(s) {
-                    for inner in block.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_))) {
+                    let mut imports = Vec::new();
+                    local_imports(block, &mut imports);
+                    for inner in imports {
                         self.bind(m, index, inner, sets)?;
                     }
                 }
@@ -509,7 +959,7 @@ impl Linker {
         names.dedup();
         for name in names {
             let imported = matches!(self.modules[m].names.get(&name), Some(Raw::From(..) | Raw::Module(_)));
-            // what `import *` gave is simply replaced
+            // `replaced` sees to what `import *` gave
             if imported && !self.modules[m].binds.contains_key(&name) && !self.modules[m].starred.contains(&name) {
                 if matches!(self.modules[m].names.get(&name), Some(Raw::Module(_))) {
                     let line = line_of(self.modules[m].source, start_of(s) as u32);
@@ -625,31 +1075,51 @@ impl Linker {
         if !seen.insert(x) {
             return None;
         }
-        let module = &self.modules[x];
-        for s in module.body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_))) {
-            let Some(import) = module.imports.get(&start_of(s)) else { continue };
-            let inner = import.aliases.iter().flat_map(|a| &a.loads).find_map(|x| self.fails(*x, seen));
-            let outer = || match s {
-                _ if import.aliases.iter().all(|a| a.written.is_none()) && !import.star_external => None,
-                Stmt::Import(i) => i.names.iter().filter(|a| !self.own_module(a.name.as_str()).0).find_map(|a| missing(a.name.as_str(), self.libraries.as_deref())),
-                Stmt::ImportFrom(i) => missing_from(i.module.as_ref()?.as_str(), i.names.iter().map(|a| a.name.as_str()), self.libraries.as_deref()),
-                _ => None,
-            };
-            if let Some(failure) = inner.or_else(outer) {
-                return Some(failure);
-            }
-        }
-        None
+        let imports = self.modules[x].body.iter().filter(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)));
+        imports.into_iter().find_map(|s| self.import_fails(x, s, seen))
     }
 
-    /// Why an import that the code around it is ready for fails, if it does
-    fn failing(&mut self, m: usize, s: &'static Stmt) -> Result<Option<Failure>, Problem> {
+    fn import_fails(&self, x: usize, s: &'static Stmt, seen: &mut HashSet<usize>) -> Option<Failure> {
+        let import = self.modules[x].imports.get(&start_of(s))?;
+        let inner = import.aliases.iter().flat_map(|a| &a.loads).find_map(|x| self.fails(*x, seen));
+        let outer = || match s {
+            _ if import.aliases.iter().all(|a| a.written.is_none()) && !import.star_external => None,
+            Stmt::Import(i) => i.names.iter().filter(|a| !self.own_module(a.name.as_str()).0).find_map(|a| missing(a.name.as_str(), self.libraries.as_deref())),
+            Stmt::ImportFrom(i) => missing_from(i.module.as_ref()?.as_str(), i.names.iter().map(|a| a.name.as_str()), self.libraries.as_deref()),
+            _ => None,
+        };
+        inner.or_else(outer)
+    }
+
+    /// The program's modules that an import which fails gets to
+    fn tried(&mut self, m: usize, s: &'static Stmt) -> Result<Vec<usize>, Problem> {
+        let names: Vec<String> = match s {
+            Stmt::Import(x) => x.names.iter().map(|a| a.name.to_string()).collect(),
+            Stmt::ImportFrom(x) if m != 0 || x.level.is_none_or(|l| l.to_u32() == 0) => vec![self.whole_name(m, x)],
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for mut name in names {
+            // as far as there are files for it
+            while let (_, Some(part)) = self.own_module(&name) {
+                name = part.rsplit_once('.').map_or(String::new(), |p| p.0.to_string());
+            }
+            if !name.is_empty() {
+                out.extend(self.chain(&name)?.unwrap_or_default());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Why an import that the code around it is ready for fails, if it does,
+    /// and how many of its names come before that
+    fn failing(&mut self, m: usize, s: &'static Stmt) -> Result<Option<(Failure, usize)>, Problem> {
         let libraries = self.libraries.clone();
         match s {
             // the converter takes such a list apart
             Stmt::Import(x) if x.names.len() > 1 && x.names.iter().all(|a| !self.own_module(a.name.as_str()).0) => Ok(None),
             Stmt::Import(x) => {
-                for a in &x.names {
+                for (i, a) in x.names.iter().enumerate() {
                     let name = a.name.as_str();
                     let failure = match self.own_module(name) {
                         (false, _) => missing(name, libraries.as_deref()),
@@ -659,8 +1129,8 @@ impl Linker {
                         }
                         (true, None) => self.chain(name)?.unwrap_or_default().into_iter().find_map(|x| self.fails(x, &mut HashSet::new())),
                     };
-                    if failure.is_some() {
-                        return Ok(failure);
+                    if let Some(failure) = failure {
+                        return Ok(Some((failure, i)));
                     }
                 }
                 Ok(None)
@@ -668,25 +1138,25 @@ impl Linker {
             Stmt::ImportFrom(x) => {
                 let relative = x.level.is_some_and(|l| l.to_u32() > 0);
                 if relative && m == 0 {
-                    return Ok(Some(Failure::no_parent()));
+                    return Ok(Some((Failure::no_parent(), 0)));
                 }
                 let full = self.whole_name(m, x);
                 match self.own_module(&full) {
                     _ if full.is_empty() => return Ok(None),
-                    (false, _) if relative => return Ok(Some(Failure::no_module(&full))),
-                    (false, _) => return Ok(missing_from(&full, x.names.iter().map(|a| a.name.as_str()), libraries.as_deref())),
+                    (false, _) if relative => return Ok(Some((Failure::no_module(&full), 0))),
+                    (false, _) => return Ok(failing_name(&full, &x.names, libraries.as_deref()).map(|(i, failure)| (failure, i))),
                     (true, Some(part)) => {
                         self.lacks_own = true;
-                        return Ok(Some(Failure::no_module(&part)));
+                        return Ok(Some((Failure::no_module(&part), 0)));
                     }
                     (true, None) => {}
                 }
                 let loads = self.chain(&full)?.unwrap_or_default();
                 if let Some(failure) = loads.iter().find_map(|x| self.fails(*x, &mut HashSet::new())) {
-                    return Ok(Some(failure));
+                    return Ok(Some((failure, 0)));
                 }
                 let Some(source) = loads.last().copied() else { return Ok(None) };
-                for name in x.names.iter().map(|a| a.name.as_str()).filter(|n| *n != "*" && !n.starts_with("__")) {
+                for (i, name) in x.names.iter().map(|a| a.name.as_str()).enumerate().filter(|(_, n)| *n != "*" && !n.starts_with("__")) {
                     let from = &self.modules[source];
                     let open = !from.loaded || from.names.contains_key("__getattr__") || from.imports.values().any(|i| i.star_external);
                     if open || from.names.contains_key(name) {
@@ -694,11 +1164,11 @@ impl Linker {
                     }
                     let sub = format!("{full}.{name}");
                     if self.standin(&sub).is_none() && self.file_of(&sub).is_none() {
-                        return Ok(Some(Failure::no_name(&full, name)));
+                        return Ok(Some((Failure::no_name(&full, name), i)));
                     }
                     let found = self.chain(&sub)?.unwrap_or_default().into_iter().find_map(|x| self.fails(x, &mut HashSet::new()));
-                    if found.is_some() {
-                        return Ok(found);
+                    if let Some(failure) = found {
+                        return Ok(Some((failure, i)));
                     }
                 }
                 Ok(None)
@@ -707,8 +1177,9 @@ impl Linker {
         }
     }
 
-    /// An import that fails, written so that the converter knows why
-    fn failed(&mut self, s: &'static Stmt, failure: Failure) -> Import {
+    /// An import that fails, written so that the converter knows why. `first`
+    /// are those of its names that Python still gives a value
+    fn failed(&mut self, s: &'static Stmt, failure: Failure, first: Vec<Alias>, tried: Vec<usize>) -> Import {
         let module = format!("{FAILED}{}", self.failures.len());
         self.failures.push(failure);
         let names: Vec<(String, String)> = match s {
@@ -720,19 +1191,59 @@ impl Linker {
             _ => Vec::new(),
         };
         let star_external = names.iter().any(|(name, _)| name == "*");
-        let aliases = names.into_iter().filter(|(name, _)| name != "*").map(|(name, bind)| {
-            Alias { bind, target: Raw::External(format!("name {module}.{name}")), loads: Vec::new(), written: Some(name) }
-        });
-        Import { aliases: aliases.collect(), from: Some(module), stars: Vec::new(), star_external }
+        let mut aliases = first;
+        for (name, bind) in names.into_iter().filter(|(name, _)| name != "*") {
+            if !aliases.iter().any(|a| a.bind == bind) {
+                aliases.push(Alias { bind, target: Raw::External(format!("name {module}.{name}")), loads: Vec::new(), written: Some(name) });
+            }
+        }
+        Import { aliases, from: Some(module), stars: Vec::new(), star_external, tried, locals: HashSet::new() }
     }
 
     fn import(&mut self, m: usize, s: &'static Stmt) -> Result<Import, Problem> {
         if self.modules[m].caught.contains(&start_of(s)) {
-            if let Some(failure) = self.failing(m, s)? {
-                return Ok(self.failed(s, failure));
+            if let Some((failure, at)) = self.failing(m, s)? {
+                let tried = self.tried(m, s)?;
+                let mut first = Vec::new();
+                if at > 0 {
+                    let mut before = s.clone();
+                    match &mut before {
+                        Stmt::Import(x) => x.names.truncate(at),
+                        Stmt::ImportFrom(x) => x.names.truncate(at),
+                        _ => {}
+                    }
+                    first = self.import_as_written(m, Box::leak(Box::new(before)))?.aliases;
+                    // the converter takes such a list apart
+                    if matches!(s, Stmt::ImportFrom(_)) && first.iter().all(|a| matches!(a.target, Raw::External(_))) {
+                        return self.import_as_written(m, s);
+                    }
+                    first.retain(|a| !self.regiven(m, s, &a.bind));
+                }
+                return Ok(self.failed(s, failure, first, tried));
             }
         }
-        let mut out = Import { from: None, aliases: Vec::new(), stars: Vec::new(), star_external: false };
+        self.import_as_written(m, s)
+    }
+
+    /// Whether the handlers that catch the failure of this import all see to
+    /// the name themselves
+    fn regiven(&self, m: usize, s: &'static Stmt, name: &str) -> bool {
+        let mut tries = Vec::new();
+        tries_in(self.modules[m].body, &mut tries);
+        let around = |t: &&&'static ast::StmtTry| {
+            let mut inner = Vec::new();
+            local_imports(&t.body, &mut inner);
+            inner.iter().any(|x| start_of(*x) == start_of(s))
+        };
+        let sees_to = |h: &'static ast::ExceptHandler| {
+            let ast::ExceptHandler::ExceptHandler(x) = h;
+            !catches(h) || x.body.iter().any(|s| always(s, name) || matches!(s, Stmt::Raise(_) | Stmt::Return(_)))
+        };
+        tries.iter().filter(around).any(|t| t.handlers.iter().all(sees_to))
+    }
+
+    fn import_as_written(&mut self, m: usize, s: &'static Stmt) -> Result<Import, Problem> {
+        let mut out = Import { from: None, aliases: Vec::new(), stars: Vec::new(), star_external: false, tried: Vec::new(), locals: HashSet::new() };
         let line = line_of(self.modules[m].source, start_of(s) as u32);
         match s {
             Stmt::Import(x) => {
@@ -743,7 +1254,7 @@ impl Linker {
                     let bind = asname.clone().unwrap_or_else(|| first.clone());
                     out.aliases.push(match self.chain(&full)? {
                         Some(loads) => {
-                            let target = Raw::Module(if asname.is_some() { *loads.last().unwrap_or(&0) } else { loads[0] });
+                            let target = Raw::Module(self.stand_in(if asname.is_some() { *loads.last().unwrap_or(&0) } else { loads[0] }));
                             Alias { bind, target, loads, written: None }
                         }
                         None => {
@@ -774,7 +1285,7 @@ impl Linker {
                     }
                     return Ok(out);
                 };
-                let source = loads.last().copied();
+                let source = loads.last().map(|x| self.stand_in(*x));
                 for a in &x.names {
                     let name = a.name.to_string();
                     if name == "*" {
@@ -784,16 +1295,24 @@ impl Linker {
                     }
                     let bind = a.asname.as_ref().map_or_else(|| name.clone(), |n| n.to_string());
                     let mut loads = loads.clone();
-                    let sub = if full.is_empty() { name.clone() } else { format!("{full}.{name}") };
+                    let within = source.map_or(full.as_str(), |s| self.modules[s].name.as_str());
+                    let sub = if full.is_empty() { name.clone() } else { format!("{within}.{name}") };
                     let has = source.is_some_and(|s| self.modules[s].names.contains_key(&name));
                     let target = match (has, self.standin(&sub).map(|_| ()).or_else(|| self.file_of(&sub).map(|_| ()))) {
                         (false, Some(())) => {
                             let chain = self.chain(&sub)?.unwrap_or_default();
                             let id = *chain.last().unwrap_or(&0);
                             loads = chain;
-                            Raw::Module(id)
+                            Raw::Module(self.stand_in(id))
                         }
                         _ => match source {
+                            Some(s) if !has && made_on_asking(self.modules[s].body, &name).is_some() => {
+                                let given = made_on_asking(self.modules[s].body, &name);
+                                let import = given.map(|i| self.import_as_written(s, i)).transpose()?;
+                                let found = import.and_then(|i| i.aliases.into_iter().find(|a| a.bind == name));
+                                loads.extend(found.iter().flat_map(|a| &a.loads));
+                                found.map_or(Raw::From(s, name.clone()), |a| a.target)
+                            }
                             Some(s) => Raw::From(s, name.clone()),
                             None => return Err(at_file(&self.modules[m].label, line, format!("the module {sub} is not among the program's files"))),
                         },
@@ -819,8 +1338,14 @@ impl Linker {
 
     /// `module.name`
     fn member(&self, m: usize, name: &str, depth: usize) -> Option<Found> {
+        let m = self.stand_in(m);
         let sub = format!("{}.{name}", self.modules[m].name);
-        self.resolve(m, name, depth).or_else(|| self.ids.get(&sub).map(|id| Found::Module(*id)))
+        self.resolve(m, name, depth).or_else(|| self.ids.get(&sub).map(|id| Found::Module(self.stand_in(*id))))
+    }
+
+    /// The module that is found in the place of this one
+    fn stand_in(&self, m: usize) -> usize {
+        self.modules[m].instead.unwrap_or(m)
     }
 
     /// What a use of a name reaches, and how many parts of the chain it takes
@@ -851,10 +1376,7 @@ impl Linker {
             return Err(format!("setting {} on a module from outside it", chain[used - 1].0));
         }
         // a copy taken by `from m import x` would not follow later changes
-        let copied = match (local, self.modules[m].names.get(first)) {
-            (Some(Raw::From(..)), _) | (None, Some(Raw::From(..))) => true,
-            _ => false,
-        };
+        let copied = matches!((local, self.modules[m].names.get(first)), (Some(Raw::From(..)), _) | (None, Some(Raw::From(..))));
         if let Found::Own(x, name) = &found {
             if copied && !through && self.modules[*x].changing.contains(name) {
                 return Err(format!("importing {name}, which changes later, by name"));
@@ -911,11 +1433,36 @@ impl Linker {
                     "typing.TypeVar" | "typing.NewType" | "logging.getLogger" | "collections.namedtuple" | "object" | "set" | "dict" | "list" | "tuple" | "frozenset" | "property" | "staticmethod" | "classmethod"
                 );
                 // a container built from a generator runs it
-                let simple = |a: X| matches!(a, Expr::Constant(_) | Expr::Name(_) | Expr::Tuple(_) | Expr::List(_)) && self.pure(m, a);
+                let taken = matches!(called.as_str(), "set" | "dict" | "list" | "tuple" | "frozenset");
+                let simple = |a: X| match a {
+                    Expr::Name(_) if taken => self.written_out(m, a).is_some(),
+                    _ => matches!(a, Expr::Constant(_) | Expr::Name(_) | Expr::Tuple(_) | Expr::List(_)) && self.pure(m, a),
+                };
                 harmless && c.args.iter().all(simple) && c.keywords.iter().all(|k| self.pure(m, &k.value))
             }
             _ => false,
         }
+    }
+
+    /// The module whose statement writes out the container or text that this
+    /// name always stands for, and whether that can change
+    fn written_out(&self, m: usize, e: &Expr) -> Option<(usize, bool)> {
+        let Some(Found::Own(x, name)) = self.resolve(m, crate::model::name_of(e)?, 0) else { return None };
+        let module = &self.modules[x];
+        let mut fixed = true;
+        for i in module.binds.get(&name).filter(|_| !module.changing.contains(&name))? {
+            let value = match &module.body[*i] {
+                Stmt::Assign(a) => &*a.value,
+                Stmt::AnnAssign(a) => a.value.as_deref()?,
+                _ => return None,
+            };
+            fixed &= matches!(value, Expr::Constant(_) | Expr::Tuple(_));
+            let made = matches!(value, Expr::Call(c) if matches!(self.full_name(x, &c.func)?.as_str(), "set" | "dict" | "list" | "tuple" | "frozenset" | "range" | "sorted"));
+            if !made && !matches!(value, Expr::Constant(_) | Expr::Tuple(_) | Expr::List(_) | Expr::Set(_) | Expr::Dict(_) | Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_)) {
+                return None;
+            }
+        }
+        Some((x, !fixed))
     }
 
     /// Whether `e` names a module or a class, or something outside the program
@@ -1090,6 +1637,11 @@ impl Scan<'_> {
             self.scopes.pop();
             return;
         }
+        if let Some(look) = self.look(e) {
+            let Expr::Call(call) = e else { return };
+            self.uses.push(look);
+            return call.args[1..].iter().for_each(|x| self.expr(x));
+        }
         match e {
             Expr::Name(n) => self.note(start_of(e), vec![(n.id.to_string(), end_of(e))], !matches!(n.ctx, ast::ExprContext::Load)),
             Expr::Attribute(a) => {
@@ -1127,6 +1679,29 @@ impl Scan<'_> {
         }
     }
 
+    /// `getattr(a.b, "name")` and the like, where `a` is not a variable of a function
+    fn look(&self, e: X) -> Option<Use> {
+        let Expr::Call(call) = e else { return None };
+        let (2 | 3, true) = (call.args.len(), call.keywords.is_empty()) else { return None };
+        if crate::model::name_of(&call.func) != Some("getattr") || !matches!(self.lookup("getattr"), Some(None)) || self.module.names.contains_key("getattr") {
+            return None;
+        }
+        let Expr::Constant(c) = &call.args[1] else { return None };
+        let ast::Constant::Str(name) = &c.value else { return None };
+        let mut chain = Vec::new();
+        let mut inner = &call.args[0];
+        while let Expr::Attribute(x) = inner {
+            chain.push((x.attr.to_string(), end_of(inner)));
+            inner = &x.value;
+        }
+        let first = crate::model::name_of(inner)?;
+        chain.push((first.to_string(), end_of(inner)));
+        chain.reverse();
+        let local = self.lookup(first)?;
+        let default = call.args.get(2).map(|d| (start_of(d), end_of(d)));
+        Some(Use::Look { start: start_of(e), end: end_of(e), chain, local, name: name.clone(), default })
+    }
+
     fn annotation(&mut self, e: X) {
         match e {
             Expr::Constant(c) => {
@@ -1158,9 +1733,10 @@ impl Scan<'_> {
         let mut imports = Vec::new();
         local_imports(body, &mut imports);
         for s in imports {
-            for a in self.module.imports.get(&start_of(s)).into_iter().flat_map(|i| &i.aliases) {
+            for (i, a) in self.module.imports.get(&start_of(s)).into_iter().flat_map(|i| i.aliases.iter().map(move |a| (i, a))) {
                 let target = match &a.target {
                     Raw::External(_) | Raw::Own => None,
+                    _ if i.locals.contains(&a.bind) => None,
                     other => Some(other.clone()),
                 };
                 out.insert(a.bind.clone(), target);
@@ -1219,8 +1795,7 @@ impl Scan<'_> {
                 self.scopes.pop();
             }
             Stmt::Import(_) | Stmt::ImportFrom(_) => {
-                let in_function = self.scopes.iter().any(|s| !s.0);
-                self.uses.push(Use::Import { start: start_of(s), end: end_of(s), in_function });
+                self.uses.push(Use::Import { start: start_of(s), end: end_of(s) });
             }
             Stmt::Global(g) => {
                 let names = g.names.iter().map(|n| n.to_string()).collect();
@@ -1307,17 +1882,81 @@ fn declared_here(body: Body, out: &mut HashSet<String>) {
 #[derive(Default)]
 struct Reach {
     imported: BTreeSet<usize>,
+    /// Modules that fail while they load
+    tried: BTreeSet<usize>,
     kept: BTreeSet<(usize, usize)>,
     uses: HashMap<(usize, usize), Vec<Use>>,
     builtins: HashSet<String>,
     work: Vec<(usize, usize)>,
+    /// The names `need` has been asked for
+    needed: HashSet<(usize, String)>,
 }
 
 impl Linker {
     fn scan(&self, m: usize, s: &'static Stmt) -> Vec<Use> {
         let mut scan = Scan { module: &self.modules[m], scopes: Vec::new(), uses: Vec::new() };
         scan.stmt(s);
-        scan.uses
+        self.settle_looks(m, scan.uses)
+    }
+
+    /// The module of the program a chain of names ends at
+    fn module_at(&self, m: usize, chain: &[(String, usize)], local: &Option<Raw>) -> Option<usize> {
+        let found = match local {
+            Some(Raw::Module(x)) => Some(Found::Module(*x)),
+            Some(Raw::From(x, n)) => self.member(*x, n, 0),
+            _ => self.resolve(m, &chain[0].0, 0),
+        };
+        let down = |found: Option<Found>, (name, _): &(String, usize)| match found {
+            Some(Found::Module(x)) => self.member(x, name, 0),
+            _ => None,
+        };
+        match chain[1..].iter().fold(found, down) {
+            Some(Found::Module(x)) => Some(self.stand_in(x)),
+            _ => None,
+        }
+    }
+
+    /// `getattr(module, "name", default)` is the module's name or the default,
+    /// by whether the module has it; on anything but a module it is a call
+    /// like any other
+    fn settle_looks(&self, m: usize, uses: Vec<Use>) -> Vec<Use> {
+        let mut out = Vec::new();
+        let mut gone = 0..0;
+        for u in uses {
+            let at = match &u {
+                Use::Name { start, .. } | Use::Look { start, .. } | Use::Quoted { start, .. } => *start,
+                _ => usize::MAX,
+            };
+            if gone.contains(&at) {
+                continue;
+            }
+            let Use::Look { start, end, chain, local, name, default } = u else {
+                out.push(u);
+                continue;
+            };
+            let Some(x) = self.module_at(m, &chain, &local) else {
+                out.push(Use::Name { start: chain[0].1 - chain[0].0.len(), chain, store: false, local, shown: false });
+                continue;
+            };
+            if self.member(x, &name, 0).is_some() && self.surely(x, &name, 0) {
+                gone = start + 1..end;
+                let chain = chain.into_iter().chain([(name, end)]).collect();
+                out.push(Use::Name { start, chain, store: false, local, shown: false });
+                continue;
+            }
+            let module = &self.modules[x];
+            let unsure = module.names.contains_key(&name) || module.names.contains_key("__getattr__") || name.starts_with("__")
+                || module.imports.values().any(|i| i.star_external) || self.sets_attribute(&name);
+            let closed = default.filter(|(_, to)| self.modules[m].source.get(*to..end).is_some_and(|rest| rest.trim() == ")"));
+            match closed {
+                Some((from, _)) if !unsure => {
+                    gone = start + 1..from;
+                    out.push(Use::Default { start, end: from });
+                }
+                _ => out.push(Use::Look { start, end, chain, local, name, default }),
+            }
+        }
+        out
     }
 
     fn import_module(&self, m: usize, reach: &mut Reach) {
@@ -1342,22 +1981,25 @@ impl Linker {
 
     /// What each copied name of an `import` statement is taken from
     fn copied(&self, m: usize, import: &Import) -> Vec<(String, usize, String)> {
-        import
-            .aliases
-            .iter()
-            .filter(|a| self.modules[m].copies.contains(&a.bind))
-            .filter_map(|a| match &a.target {
-                Raw::From(x, n) => match self.member(*x, n, 0)? {
-                    Found::Own(x, n) => Some((a.bind.clone(), x, n)),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect()
+        let copies = &self.modules[m].copies;
+        let listed = import.aliases.iter().filter(|a| copies.contains(&a.bind) || import.locals.contains(&a.bind));
+        let listed = listed.filter_map(|a| match &a.target {
+            Raw::From(x, n) => Some((a.bind.clone(), *x, n.clone())),
+            _ => None,
+        });
+        let starred = import.stars.iter().flat_map(|x| self.exports(*x).into_iter().filter(|n| copies.contains(n)).map(|n| (n.clone(), *x, n)));
+        let own = |(bind, x, n): (String, usize, String)| match self.member(x, &n, 0)? {
+            Found::Own(x, n) => Some((bind, x, n)),
+            _ => None,
+        };
+        listed.chain(starred).filter_map(own).collect()
     }
 
     /// The statements that give this name its value are needed
     fn need(&self, m: usize, name: &str, reach: &mut Reach) {
+        if !reach.needed.insert((m, name.to_string())) {
+            return;
+        }
         self.import_module(m, reach);
         let module = &self.modules[m];
         reach.work.extend(module.binds.get(name).into_iter().flatten().map(|i| (m, *i)));
@@ -1398,8 +2040,9 @@ impl Linker {
                                 let after = self.modules[m].source.get(chain[0].1..).unwrap_or("").trim_start();
                                 let bare = after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'));
                                 let dynamic = matches!(name, "eval" | "exec" | "globals" | "__import__") || bare && matches!(name, "vars" | "dir") && !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_));
-                                let about = matches!(name, "__file__" | "__doc__" | "__package__" | "__path__" | "__spec__" | "__builtins__");
-                                if m != 0 && (dynamic || about) {
+                                let about = matches!(name, "__doc__" | "__package__" | "__path__" | "__spec__" | "__builtins__");
+                                let nowhere = name == "__file__" && !self.root.join(&self.modules[m].label).is_file();
+                                if m != 0 && (dynamic || about || nowhere) {
                                     return Err(self.problem(m, *start, format!("{name} in an imported module")));
                                 }
                                 reach.builtins.insert(name.to_string());
@@ -1414,6 +2057,9 @@ impl Linker {
                         }
                     }
                     Use::Import { start, .. } => {
+                        if self.noisy.contains(&(m, *start)) {
+                            self.reach_tried(&self.modules[m].imports[start].tried, &mut reach);
+                        }
                         for a in self.modules[m].imports.get(start).into_iter().flat_map(|i| &i.aliases) {
                             a.loads.iter().for_each(|x| self.import_module(*x, &mut reach));
                         }
@@ -1432,10 +2078,74 @@ impl Linker {
     /// Whether importing the module, and what it imports, does nothing
     fn quiet(&self, m: usize, seen: &mut HashSet<usize>) -> bool {
         !seen.insert(m)
-            || self.modules[m].body.iter().all(|s| match s {
-                Stmt::Import(_) | Stmt::ImportFrom(_) => self.modules[m].imports.get(&start_of(s)).into_iter().flat_map(|i| &i.aliases).all(|a| a.loads.iter().all(|x| self.quiet(*x, seen))),
-                _ => self.effect_free(m, s),
-            })
+            || self.modules[m].loaded && self.modules[m].body.iter().all(|s| self.quiet_statement(m, s, seen))
+    }
+
+    fn quiet_statement(&self, m: usize, s: &'static Stmt, seen: &mut HashSet<usize>) -> bool {
+        match s {
+            Stmt::Import(_) | Stmt::ImportFrom(_) => self.modules[m].imports.get(&start_of(s)).is_none_or(|i| {
+                i.aliases.iter().flat_map(|a| &a.loads).chain(&i.tried).all(|x| self.quiet(*x, seen))
+                    // a copy is of what it is then
+                    && self.copied(m, i).iter().all(|(_, x, name)| !self.modules[*x].changing.contains(name))
+            }),
+            Stmt::Try(x) => {
+                // what it falls back on may never run
+                let settled = self.settled.iter().any(|(of, from, _)| *of == m && x.body.first().is_some_and(|s| start_of(s) == *from));
+                let caught = x.handlers.iter().any(catches);
+                let raised = |s: &Stmt| caught && matches!(s, Stmt::Raise(r) if r.exc.as_deref().is_some_and(|e| matches!(e, Expr::Call(c) if matches!(crate::model::name_of(&c.func), Some("ImportError" | "ModuleNotFoundError")) && c.args.iter().all(|a| matches!(a, Expr::Constant(_))))));
+                let handled = x.handlers.iter().filter(|_| !settled).flat_map(|h| {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    &h.body
+                });
+                x.body.iter().filter(|s| !raised(s)).chain(handled).chain(&x.orelse).chain(&x.finalbody).all(|s| self.quiet_statement(m, s, seen))
+            }
+            _ => self.effect_free(m, s) && self.timeless(m, s),
+        }
+    }
+
+    /// Whether a statement without effects makes the same whenever it runs: it
+    /// reads nothing of another module that can change before that
+    fn timeless(&self, m: usize, s: &'static Stmt) -> bool {
+        let decorated = |list: &'static [Expr]| list.iter().all(|d| self.steady(m, d));
+        let defaults = |args: &'static ast::Arguments| params(args).iter().filter_map(|p| p.default).all(|d| self.steady(m, d));
+        match s {
+            Stmt::FunctionDef(f) => decorated(&f.decorator_list) && defaults(&f.args),
+            Stmt::ClassDef(c) => decorated(&c.decorator_list) && c.body.iter().all(|s| self.timeless(m, s)),
+            Stmt::Assign(a) => self.steady(m, &a.value),
+            Stmt::AnnAssign(a) => a.value.as_deref().is_none_or(|v| self.steady(m, v)),
+            _ => true,
+        }
+    }
+
+    fn steady(&self, m: usize, e: X) -> bool {
+        match e {
+            Expr::Lambda(l) => params(&l.args).iter().filter_map(|p| p.default).all(|d| self.steady(m, d)),
+            Expr::Name(_) | Expr::Attribute(_) => {
+                let Some(name) = crate::model::dotted(e) else { return false };
+                let mut pieces = name.split('.');
+                let mut found = self.resolve(m, pieces.next().unwrap_or(""), 0);
+                while let Some(Found::Module(x)) = found {
+                    let Some(piece) = pieces.next() else { return true };
+                    found = self.member(x, piece, 0);
+                }
+                let Some(Found::Own(x, name)) = found else { return true };
+                x == m || !self.modules[x].changing.contains(&name) && !pieces.any(|p| self.sets_attribute(p))
+            }
+            Expr::Call(c) => {
+                // a new container holds what the other has at that moment
+                let now = |a: &'static Expr| self.written_out(m, a).is_none_or(|(x, changes)| x == m || !changes);
+                c.args.iter().all(now) && crate::model::parts(e).into_iter().all(|e| self.steady(m, e))
+            }
+            _ => crate::model::parts(e).into_iter().all(|e| self.steady(m, e)),
+        }
+    }
+
+    /// Whether anything in the program gives an attribute of this name a value
+    fn sets_attribute(&self, name: &str) -> bool {
+        let operators = ["", "+", "-", "*", "/", "%", "&", "|", "^", "@", "**", "//", "<<", ">>"];
+        let sets = |text: &str| operators.iter().any(|o| text.trim_start().strip_prefix(o).is_some_and(|rest| rest.starts_with('=') && !rest.starts_with("==")));
+        let dotted = format!(".{name}");
+        self.modules.iter().any(|m| m.source.match_indices(&dotted).any(|(at, _)| sets(&m.source[at + dotted.len()..])))
     }
 }
 
@@ -1459,9 +2169,9 @@ impl Linker {
             External(String),
             Own,
         }
-        let mut taken: HashMap<String, Holder> = reach.builtins.iter().map(|n| (n.clone(), Holder::Builtin)).collect();
+        let mut taken: HashMap<String, Holder> = reach.builtins.iter().chain(&self.variables).map(|n| (n.clone(), Holder::Builtin)).collect();
         let mut names = Names::default();
-        for &m in &reach.imported {
+        for &m in reach.imported.union(&reach.tried) {
             let module = &self.modules[m];
             let mut imports: Vec<(&usize, &Import)> = module.imports.iter().collect();
             imports.sort_by_key(|i| *i.0);
@@ -1486,7 +2196,7 @@ impl Linker {
             bound(&self.modules[m].body[i], &mut list);
             own.extend(list.into_iter().map(|n| (m, n)));
         }
-        for &m in &reach.imported {
+        for &m in reach.imported.union(&reach.tried) {
             let mut global = HashSet::new();
             declared_global(self.modules[m].body, &mut global);
             own.extend(global.into_iter().map(|n| (m, n)));
@@ -1510,9 +2220,12 @@ impl Linker {
         if import.from.as_deref() == Some("__future__") && m != 0 {
             return None;
         }
+        let failed = import.from.as_deref().is_some_and(|f| f.starts_with(FAILED));
+        let there = |a: &&Alias| failed && matches!(&a.target, Raw::External(spec) if !spec.starts_with(FAILED_NAME));
         let list: Vec<String> = import
             .aliases
             .iter()
+            .filter(|a| !there(a))
             .filter_map(|a| {
                 let written = a.written.as_ref()?;
                 let last = names.and_then(|n| n.external.get(&(m, a.bind.clone()))).unwrap_or(&a.bind);
@@ -1528,15 +2241,27 @@ impl Linker {
         };
         let copies = names.into_iter().flat_map(|names| {
             self.copied(m, import).into_iter().filter_map(move |(bind, x, name)| {
-                Some(format!("{} = {}", names.own.get(&(m, bind))?, names.own.get(&(x, name))?))
+                let last = if import.locals.contains(&bind) { &bind } else { names.own.get(&(m, bind.clone()))? };
+                Some(format!("{last} = {}", names.own.get(&(x, name))?))
             })
         });
-        let all: Vec<String> = external.into_iter().chain(copies).collect();
+        let mut all: Vec<String> = copies.collect();
+        if failed {
+            let libraries = import.aliases.iter().filter(there).filter_map(|a| {
+                let written = a.written.as_ref()?;
+                let last = names.and_then(|n| n.external.get(&(m, a.bind.clone()))).unwrap_or(&a.bind);
+                Some(if written.split('.').next() == Some(last.as_str()) { format!("import {written}") } else { format!("import {written} as {last}") })
+            });
+            all.extend(libraries);
+            all.extend(external);
+        } else {
+            all.splice(0..0, external);
+        }
         (!all.is_empty()).then(|| all.join("; "))
     }
 
     /// The statement as it reads in the joined program
-    fn write(&self, m: usize, i: usize, reach: &Reach, names: &Names) -> Result<String, Problem> {
+    fn write(&self, m: usize, i: usize, reach: &Reach, names: &Names, written: &lazy::Output) -> Result<String, Problem> {
         let module = &self.modules[m];
         let s = &module.body[i];
         let source = module.source;
@@ -1557,11 +2282,12 @@ impl Linker {
                         Found::Own(x, name) => names.own.get(&(x, name)),
                         Found::External(x, name) => names.external.get(&(x, name)),
                         // a variable holds it: a literal here could end an f-string
-                        Found::Builtin if m != 0 && chain[0].0 == "__name__" => {
+                        Found::Builtin if m != 0 && matches!(chain[0].0.as_str(), "__name__" | "__file__") => {
+                            let name = &chain[0].0;
                             if *shown {
-                                return Err(self.problem(m, start, "{__name__=} in an imported module"));
+                                return Err(self.problem(m, start, format!("{{{name}=}} in an imported module")));
                             }
-                            edits.push((*from, chain[0].1, format!("__name__{MARK}{m}")));
+                            edits.push((*from, chain[0].1, format!("{name}{MARK}{m}")));
                             None
                         }
                         _ => None,
@@ -1584,9 +2310,12 @@ impl Linker {
                     edits.push((at, at + name.len(), last.clone()));
                 }
                 Use::Import { start: from, end: to, .. } => {
-                    let text = module.imports.get(from).and_then(|x| self.write_import(m, x, Some(names)));
-                    edits.push((*from, *to, text.unwrap_or_else(|| "pass".to_string())));
+                    let mut text = self.calls(m, *from, written);
+                    text.extend(module.imports.get(from).and_then(|x| self.write_import(m, x, Some(names))));
+                    edits.push((*from, *to, if text.is_empty() { "pass".to_string() } else { text.join("; ") }));
                 }
+                Use::Look { start: from, .. } => return Err(self.problem(m, *from, "getattr() with a module")),
+                Use::Default { start: from, end: to } => edits.push((*from, *to, "(".to_string())),
                 Use::Global { start: from, end: to, names: list } => {
                     let list: Vec<String> = list.iter().map(|n| names.own.get(&(m, n.clone())).unwrap_or(n).clone()).collect();
                     edits.push((*from, *to, format!("global {}", list.join(", "))));
@@ -1623,61 +2352,6 @@ impl Linker {
         out.push_str(&source[done..end]);
         Ok(out)
     }
-
-    fn emit(&self, m: usize, reach: &Reach, names: &Names, done: &mut HashSet<usize>, out: &mut Linked, line: &mut usize) -> Result<(), Problem> {
-        if !done.insert(m) {
-            return Ok(());
-        }
-        let module = &self.modules[m];
-        let push = |out: &mut Linked, line: &mut usize, text: String, offset: usize| {
-            out.lines.push((*line, module.label.clone(), line_of(module.source, offset as u32)));
-            *line += text.matches('\n').count() + 1;
-            out.source.push_str(&text);
-            out.source.push('\n');
-        };
-        let named = m != 0
-            && reach.uses.iter().any(|((of, _), uses)| {
-                *of == m && uses.iter().any(|u| matches!(u, Use::Name { chain, local: None, .. } if chain[0].0 == "__name__"))
-            });
-        if named {
-            push(out, line, format!("__name__{MARK}{m} = \"{}\"", module.name), 0);
-        }
-        for (i, s) in module.body.iter().enumerate() {
-            if matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)) {
-                let Some(import) = module.imports.get(&start_of(s)) else { continue };
-                for x in import.aliases.iter().flat_map(|a| &a.loads) {
-                    self.emit(*x, reach, names, done, out, line)?;
-                }
-                if let Some(text) = self.write_import(m, import, Some(names)) {
-                    push(out, line, text, start_of(s));
-                }
-                continue;
-            }
-            if !reach.kept.contains(&(m, i)) {
-                continue;
-            }
-            for u in reach.uses.get(&(m, i)).into_iter().flatten() {
-                let Use::Import { start, in_function, .. } = u else { continue };
-                for x in module.imports.get(start).into_iter().flat_map(|x| &x.aliases).flat_map(|a| &a.loads) {
-                    if done.contains(x) {
-                        continue;
-                    }
-                    // it would have to run when the function or block does
-                    if !self.quiet(*x, &mut HashSet::new()) {
-                        let place = if *in_function { "inside a function" } else { "inside a block" };
-                        return Err(self.problem(m, *start, format!("importing {}, which runs code, {place}", self.modules[*x].name)));
-                    }
-                    self.emit(*x, reach, names, done, out, line)?;
-                }
-            }
-            let docstring = m != 0 && matches!(s, Stmt::Expr(e) if matches!(*e.value, Expr::Constant(_)));
-            if !docstring {
-                let text = self.write(m, i, reach, names)?;
-                push(out, line, text, start_of(s));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Join `entry` and the local modules it imports. A program that imports none
@@ -1698,14 +2372,16 @@ pub fn link(entry: &Path, libraries: Option<&Path>) -> Result<Linked, Problem> {
     if statements.is_empty() {
         return whole();
     }
-    let mut linker = Linker { root, libraries: libraries.map(Path::to_path_buf), failures: Vec::new(), lacks_own: false, modules: Vec::new(), ids: HashMap::new() };
+    let mut linker = Linker { root, libraries: libraries.map(Path::to_path_buf), failures: Vec::new(), lacks_own: false, modules: Vec::new(), ids: HashMap::new(), settled: Vec::new(), replaced: Vec::new(), variables: HashSet::new(), noisy: HashSet::new() };
     linker.load("__main__", Some(&entry), false)?;
     if linker.modules.len() == 1 && !linker.lacks_own {
         return whole();
     }
+    linker.inner_imports()?;
+    linker.noisy = linker.in_order()?;
     let reach = linker.reach()?;
     let names = linker.names(&reach)?;
-    let mut out = Linked { source: String::new(), lines: Vec::new(), failures: linker.failures.clone() };
-    linker.emit(0, &reach, &names, &mut HashSet::new(), &mut out, &mut 1)?;
-    Ok(out)
+    let mut out = lazy::Output::default();
+    linker.emit(0, &reach, &names, &mut out)?;
+    Ok(out.finish(linker.failures.clone()))
 }
