@@ -305,9 +305,66 @@ pub fn load(file: &super::files::File) -> Res<Value> {
     if !file.is_binary() {
         return loads(&file.read(None)?);
     }
-    let data = file.read_data(None)?;
-    let plain = data.strip_prefix(b"\xef\xbb\xbf").map_or(data.clone(), Bytes::from);
-    loads(&plain.decode("utf-8", "strict")?)
+    loads_bytes(&file.read_data(None)?)
+}
+
+/// JSON in bytes, which says by its first bytes how the text is written, as
+/// `json.detect_encoding` reads them
+pub fn loads_bytes(data: &Bytes) -> Res<Value> {
+    let b = &data[..];
+    let zero = |i: usize| b[i] == 0;
+    let (skip, unit, big) = if b.starts_with(&[0, 0, 0xfe, 0xff]) {
+        (4, 4, true)
+    } else if b.starts_with(&[0xff, 0xfe, 0, 0]) {
+        (4, 4, false)
+    } else if b.starts_with(&[0xfe, 0xff]) {
+        (2, 2, true)
+    } else if b.starts_with(&[0xff, 0xfe]) {
+        (2, 2, false)
+    } else if b.starts_with(&[0xef, 0xbb, 0xbf]) {
+        (3, 1, false)
+    } else if b.len() >= 4 && zero(0) {
+        (0, if zero(1) { 4 } else { 2 }, true)
+    } else if b.len() >= 4 && zero(1) {
+        (0, if zero(2) && zero(3) { 4 } else { 2 }, false)
+    } else if b.len() == 2 && (zero(0) || zero(1)) {
+        (0, 2, zero(0))
+    } else {
+        (0, 1, false)
+    };
+    if unit == 1 {
+        return loads(&Bytes::from(&b[skip..]).decode("utf-8", "strict")?);
+    }
+    let number = |part: &[u8]| {
+        let add = |n: u32, byte: &u8| n << 8 | u32::from(*byte);
+        if big { part.iter().fold(0, add) } else { part.iter().rev().fold(0, add) }
+    };
+    let rest = &b[skip..];
+    let units: Vec<u32> = rest.chunks_exact(unit).map(number).collect();
+    let text: Option<String> = if unit == 4 {
+        units.iter().map(|n| char::from_u32(*n)).collect()
+    } else {
+        char::decode_utf16(units.iter().map(|n| *n as u16)).map(|c| c.ok()).collect()
+    };
+    match text {
+        Some(text) if rest.len() % unit == 0 => loads(&Str::from(text)),
+        _ => cannot("JSON in damaged utf-16 or utf-32"),
+    }
+}
+
+/// `json.loads` of a value whose type is only known at run time
+pub fn loads_value(value: &Value) -> Res<Value> {
+    match value {
+        Value::Str(text) => loads(text),
+        Value::Bytes(data) => loads_bytes(data),
+        other => match ByteArray::from_value(other) {
+            Ok(data) => loads_bytes(&data.bytes()),
+            Err(_) => {
+                let text = format!("the JSON object must be str, bytes or bytearray, not {}", other.type_name());
+                Err(Exc::new("TypeError", &text))
+            }
+        },
+    }
 }
 
 pub fn loads(text: &Str) -> Res<Value> {

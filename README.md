@@ -95,7 +95,7 @@ When a Python script does `import <package>`, `depyler-engine` parses `libraries
 
 | Suite | Result | Notes |
 |-------|--------|-------|
-| **`depyler-engine` end-to-end tests** | **118 / 118 passed (100%)** | Run on 2027-01-01. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
+| **`depyler-engine` end-to-end tests** | **121 / 121 passed (100%)** | Run on 2027-01-02. Transpiles, compiles with `rustc`, and matches what Python 3.12 prints, or checks that something unsupported is refused with a clear message |
 | **`depyler-core` unit test suite** | **23,412 / 23,420 executed passed (99.97%)** | Not rerun since the latest engine work. 23,436 total (16 ignored; with `rustfmt` on PATH). Remaining 8 are 3 `cargo_first` environment checks + 5 pre-existing/format assertions |
 
 ### GitHub & Stress-Test Benchmarks
@@ -180,7 +180,7 @@ What these numbers do and do not say:
 
 - **DepylerPlus had a head start.** It was improved while working on scripts from this same app. Before that, it converted 2 of the 116. The others were used as they come.
 - **The app itself does not convert.** The 20 are standalone scripts of 75 to 636 lines.
-- **Built is not the same as correct.** Eight of the 20 were run on Windows and compared with Python, on made-up files: all 405 command lines matched, output files included. Some needed fixes to the converter before they did. The server launcher was run with made-up stand-ins for `git`, `uv` and the server, so it downloaded nothing. The other twelve have not been run. Nuitka's builds of the first three matched as well, on 27 command lines.
+- **Built is not the same as correct.** All 20 were run on Windows and compared with Python, on made-up files. Of 1,048 command lines, 1,037 matched, output files included. In the other 11, all on damaged input, both versions stopped with an error, but the messages differed. Some scripts needed fixes to the converter before they matched. Whole numbers over 64 bits are a known limit and were left out of the random input. The server launcher was run with made-up stand-ins for `git`, `uv` and the server, so it downloaded nothing. Nuitka's builds of the first three matched as well, on 27 command lines.
 - **Nuitka does a different job.** It keeps Python underneath, so it need not understand every feature. 51 of the 116 also use outside libraries, which must still be installed, and the app's own modules were left out of its builds (`--nofollow-imports`).
 - **Codon and Shed Skin** mostly stopped at parts of Python's standard library they do not have: `argparse` stopped Shed Skin on 81 files. Codon stopped on 68 at `from __future__ import ...`, so it was tried again on copies without that line, and still built none. Each built a small test program correctly.
 
@@ -411,9 +411,9 @@ Python AST ─┬─► depyler-engine (untyped/dynamic apps, shared objects, ex
 
 | Metric | Value |
 |--------|-------|
-| **`depyler-engine` End-to-End Tests** | **118 / 118 passing (100%)** |
+| **`depyler-engine` End-to-End Tests** | **121 / 121 passing (100%)** |
 | **`depyler-core` Unit Tests** | **23,412 / 23,420 executed passing (99.97%)** |
-| **Total Unit + Engine Tests** | **23,554** |
+| **Total Unit + Engine Tests** | **23,557** |
 | **Untyped App Verification** | `examples/mini_sql.py` (1,272 lines) — exact byte-for-byte match vs Python |
 
 Run coverage locally:

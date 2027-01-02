@@ -34,6 +34,20 @@ what Python gives.
 
 Test: `p88_paths_of_any_type`.
 
+Running the other twelve showed these, all fixed on 2027-01-02:
+
+- `json.loads` took only a str. It now takes `bytes` and `bytearray` too, in UTF-8, UTF-16 or
+  UTF-32, which it tells apart as Python does (`runtime/json.rs`). Damaged UTF-16 or UTF-32 is
+  refused while running. Test: `p89_json_from_bytes`.
+- A pattern worked out while running could not have `(?<=...)` or `(?<!...)`. Both work now, and
+  need a fixed width, as in Python (`runtime/regex.rs`). Test: `p90_looking_behind`.
+- An error in a pattern could not be caught, not even by `except Exception`. It can now, also as
+  `re.error`. `[z-a]` and `[\w-z]` are errors now too. Same test.
+- A function that checks its own annotation, as in `def f(x: dict): if not isinstance(x, dict)`,
+  stopped at the call when given something else. An input that is tested with `isinstance`, or
+  passed to `str()`, `int()`, `float()` or `bool()` although it is annotated as that, now takes
+  any value (`model.rs`, `gen/module.rs`). Test: `p91_types_asked_about`.
+
 ## Not checked
 
 - Making a symbolic link that works. The computer used has no right to make one, so only the

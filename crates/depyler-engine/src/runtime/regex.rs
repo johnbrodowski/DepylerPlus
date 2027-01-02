@@ -16,6 +16,8 @@ enum Node {
     Or(Vec<Node>),
     Repeat(Box<Node>, usize, usize, bool),
     Look(Box<Node>, bool),
+    /// What is before this place, and how many characters that is
+    Behind(Box<Node>, usize, bool),
     Back(usize),
 }
 
@@ -51,7 +53,7 @@ const LACKING: &str = "Unsupported";
 
 impl Parser {
     fn fail<T>(&self, what: &str) -> Res<T> {
-        Err(Exc::new("error", &format!("{what} at position {}", self.at)))
+        Err(Exc::new("re.error", &format!("{what} at position {}", self.at)))
     }
     fn lacks<T>(&self, what: &str) -> Res<T> {
         Err(Exc::new(LACKING, what))
@@ -82,6 +84,7 @@ impl Parser {
     fn repeat(&mut self, mut atom: Node) -> Res<Node> {
         let mut repeated = false;
         loop {
+            let start = self.at;
             let (low, high) = match self.peek() {
                 Some('*') => (0, usize::MAX),
                 Some('+') if repeated => return self.lacks("possessive repeats in a pattern"),
@@ -94,9 +97,11 @@ impl Parser {
                 _ => return Ok(atom),
             };
             if repeated {
+                self.at = start;
                 return self.fail("multiple repeat");
             }
             if matches!(atom, Node::Start | Node::End | Node::TextStart | Node::TextEnd | Node::Word(_)) {
+                self.at = start;
                 return self.fail("nothing to repeat");
             }
             self.at += 1;
@@ -201,7 +206,7 @@ impl Parser {
     /// What may follow `(?` other than the groups handled here
     fn extension<T>(&mut self) -> Res<T> {
         let rest: String = self.chars[self.at + 1..].iter().collect();
-        let named = [("<=", "lookbehind"), ("<!", "lookbehind"), ("#", "comments"), ("P=", "(?P=name)"), ("(", "conditional groups"), (">", "atomic groups")];
+        let named = [("#", "comments"), ("P=", "(?P=name)"), ("(", "conditional groups"), (">", "atomic groups")];
         if let Some((_, what)) = named.iter().find(|(start, _)| rest.starts_with(start)) {
             return self.lacks(&format!("{what} in a pattern"));
         }
@@ -246,11 +251,16 @@ impl Parser {
                 return Ok(Node::Set(items, negated));
             }
             first = false;
+            let start = self.at - 1;
             let mut low = c;
             if c == '\\' {
                 let e = self.peek().unwrap_or('\\');
                 self.at += 1;
                 if "dDwWsS".contains(e) {
+                    if self.peek() == Some('-') && self.chars.get(self.at + 1).is_some_and(|c| *c != ']') {
+                        self.at += if self.chars[self.at + 1] == '\\' { 3 } else { 2 };
+                        return self.bad_range(start);
+                    }
                     items.push(Item::Class(e));
                     continue;
                 }
@@ -264,14 +274,54 @@ impl Parser {
                 if high == '\\' {
                     let e = self.peek().unwrap_or('\\');
                     self.at += 1;
+                    if "dDwWsS".contains(e) {
+                        return self.bad_range(start);
+                    }
                     high = self.class_escape(e)?;
+                }
+                if high < low {
+                    return self.bad_range(start);
                 }
             }
             items.push(Item::Range(low, high));
         }
     }
+    /// `[z-a]`, or a range from or to a class such as `\d`
+    fn bad_range<T>(&mut self, start: usize) -> Res<T> {
+        let range: String = self.chars[start..self.at.min(self.chars.len())].iter().collect();
+        self.at = start;
+        self.fail(&format!("bad character range {range}"))
+    }
+    fn behind(&mut self, want: bool) -> Res<Node> {
+        let inner = self.either()?;
+        match self.width(&inner)? {
+            Some(width) => Ok(Node::Behind(Box::new(inner), width, want)),
+            None => Err(Exc::new("re.error", "look-behind requires fixed-width pattern")),
+        }
+    }
+    /// How many characters a part always matches, if it is always as many
+    fn width(&self, node: &Node) -> Res<Option<usize>> {
+        Ok(match node {
+            Node::Char(_) | Node::Any | Node::Set(..) => Some(1),
+            Node::Group(inner, _) => self.width(inner)?,
+            Node::Seq(nodes) => {
+                let all = nodes.iter().map(|n| self.width(n)).collect::<Res<Vec<_>>>()?;
+                all.into_iter().sum()
+            }
+            Node::Or(options) => {
+                let all = options.iter().map(|n| self.width(n)).collect::<Res<Vec<_>>>()?;
+                let first = all.first().copied().flatten();
+                first.filter(|_| all.iter().all(|w| *w == first))
+            }
+            Node::Repeat(_, _, 0, _) => Some(0),
+            Node::Repeat(inner, low, high, _) => self.width(inner)?.filter(|w| low == high || *w == 0).map(|w| w * low),
+            Node::Back(_) => return self.lacks("a group repeated in a lookbehind in a pattern"),
+            _ => Some(0),
+        })
+    }
     fn atom(&mut self) -> Res<Node> {
         let c = self.chars[self.at];
+        let start = self.at;
         self.at += 1;
         Ok(match c {
             '.' => Node::Any,
@@ -286,6 +336,10 @@ impl Parser {
                     Node::Look(Box::new(self.either()?), true)
                 } else if self.eat("?!") {
                     Node::Look(Box::new(self.either()?), false)
+                } else if self.eat("?<=") {
+                    self.behind(true)?
+                } else if self.eat("?<!") {
+                    self.behind(false)?
                 } else {
                     let name = if self.eat("?P<") {
                         let start = self.at;
@@ -308,11 +362,15 @@ impl Parser {
                     Node::Group(Box::new(inner), Some(number))
                 };
                 if !self.eat(")") {
+                    self.at = start;
                     return self.fail("missing ), unterminated subpattern");
                 }
                 node
             }
-            '*' | '+' | '?' => return self.fail("nothing to repeat"),
+            '*' | '+' | '?' => {
+                self.at = start;
+                return self.fail("nothing to repeat");
+            }
             c => Node::Char(c),
         })
     }
@@ -437,6 +495,17 @@ impl Run<'_> {
             Node::Look(inner, want) => {
                 let mut trial = state.clone();
                 let hit = self.go(inner, at, &mut trial, &mut |to, _| Some(to)).is_some();
+                if hit && *want {
+                    *state = trial;
+                }
+                hit == *want
+            }
+            Node::Behind(inner, width, want) => {
+                let mut trial = state.clone();
+                let start = at.checked_sub(*width);
+                let hit = start.is_some_and(|start| {
+                    self.go(inner, start, &mut trial, &mut |to, _| (to == at).then_some(to)).is_some()
+                });
                 if hit && *want {
                     *state = trial;
                 }
